@@ -342,6 +342,7 @@ pub fn bootstrap() {
                     load_mailboxes();
                     load_status();
                     reload_mail_list(true);
+                    load_calendar();
                 }
                 Event::Chat => {
                     load_chat_spaces();
@@ -1722,24 +1723,250 @@ pub fn start_chat_with(person: String) {
 
 // MARK: - Calendar
 
+/// Days back from today loaded into the calendar store (matches `GPUI/src/calendar.rs::PAST_DAYS`).
+pub const CALENDAR_PAST_DAYS: u64 = 7;
+/// Days ahead from today loaded into the calendar store (matches `GPUI/src/calendar.rs::DAYS`).
+pub const CALENDAR_FUTURE_DAYS: u64 = 60;
+
 pub fn load_calendar() {
     spawn_app(async move {
-        if let Ok(agenda) = engine::engine().calendar_events(None, 14).await {
-            let first_id = agenda.events.first().map(|e| e.id.clone());
-            store().calendar.set(Some(agenda));
-            if store().selected_event_id.get_untracked().is_none() {
-                store().selected_event_id.set(first_id);
+        let today = chrono::Local::now().date_naive();
+        let from = (today - chrono::Days::new(CALENDAR_PAST_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        let days = (CALENDAR_PAST_DAYS + CALENDAR_FUTURE_DAYS + 1) as u32;
+        match engine::engine().calendar_events(Some(from), days).await {
+            Ok(agenda) => {
+                let was_empty = store().calendar.with_untracked(|c| c.is_none());
+                let first_upcoming = agenda
+                    .events
+                    .iter()
+                    .find(|e| {
+                        if let Some(day) = e.start_day.as_deref().and_then(|d| d.parse::<chrono::NaiveDate>().ok()) {
+                            let end_day = e
+                                .end_day
+                                .as_deref()
+                                .and_then(|d| d.parse::<chrono::NaiveDate>().ok())
+                                .and_then(|d| d.pred_opt())
+                                .unwrap_or(day);
+                            end_day >= today
+                        } else {
+                            chrono::DateTime::parse_from_rfc3339(&e.end)
+                                .map(|dt| dt.with_timezone(&chrono::Local).date_naive() >= today)
+                                .unwrap_or(true)
+                        }
+                    })
+                    .or_else(|| agenda.events.first())
+                    .map(|e| e.id.clone());
+                let current_sel = store().selected_event_id.get_untracked();
+                let sel_still_exists = current_sel
+                    .as_deref()
+                    .is_some_and(|id| agenda.events.iter().any(|e| e.id == id));
+                store().calendar.set(Some(agenda));
+                if !sel_still_exists {
+                    if was_empty {
+                        store().selected_event_id.set(first_upcoming);
+                    } else if current_sel.is_some() {
+                        store().selected_event_id.set(None);
+                    }
+                }
+            }
+            Err(err) => {
+                show_toast(format!("Could not read the calendar: {err}"), None, true);
             }
         }
     });
 }
 
-pub fn toggle_calendar_visibility(account: String, calendar: String, shown: bool) {
+pub fn refresh_calendar() {
     spawn_app(async move {
-        match engine::engine().calendar_show(account, calendar, shown).await {
+        match engine::engine().calendar_refresh().await {
             Ok(()) => load_calendar(),
-            Err(err) => show_toast(format!("Calendar update failed: {err}"), None, true),
+            Err(err) => show_toast(format!("Could not refresh the calendar: {err}"), None, true),
         }
+    });
+}
+
+pub fn toggle_calendar_visibility(account: String, calendar: String, shown: bool) {
+    set_calendars_visibility(vec![(account, calendar, shown)]);
+}
+
+pub fn set_calendars_visibility(changes: Vec<(String, String, bool)>) {
+    if changes.is_empty() {
+        return;
+    }
+    store().calendar.update(|cal| {
+        if let Some(agenda) = cal {
+            for (acc_id, cal_id, shown) in &changes {
+                if let Some(acc) = agenda.accounts.iter_mut().find(|a| a.id == *acc_id)
+                    && let Some(c) = acc.calendars.iter_mut().find(|c| c.id == *cal_id)
+                {
+                    c.shown = *shown;
+                }
+            }
+        }
+    });
+    spawn_app(async move {
+        for (account, calendar, shown) in changes {
+            if let Err(err) = engine::engine().calendar_show(account, calendar, shown).await {
+                show_toast(format!("Calendar update failed: {err}"), None, true);
+                load_calendar();
+                return;
+            }
+        }
+        load_calendar();
+    });
+}
+
+pub fn add_shared_calendar(
+    account: String,
+    calendar: String,
+    on_done: impl FnOnce(Result<mailstream::CalendarInfo, String>) + 'static,
+) {
+    spawn_app(async move {
+        let res = engine::engine()
+            .calendar_add(account, calendar)
+            .await
+            .map_err(|e| e.to_string());
+        if res.is_ok() {
+            load_calendar();
+        }
+        on_done(res);
+    });
+}
+
+pub fn remove_shared_calendar(account: String, calendar: String, name: String) {
+    store().calendar.update(|cal| {
+        if let Some(agenda) = cal
+            && let Some(acc) = agenda.accounts.iter_mut().find(|a| a.id == account)
+        {
+            acc.calendars.retain(|c| c.id != calendar);
+        }
+    });
+    spawn_app(async move {
+        match engine::engine().calendar_remove(account, calendar, true).await {
+            Ok(()) => {
+                show_toast(format!("Removed {name}"), None, false);
+                load_calendar();
+            }
+            Err(err) => {
+                show_toast(format!("Could not remove {name}: {err}"), None, true);
+                load_calendar();
+            }
+        }
+    });
+}
+
+pub fn respond_calendar_event(
+    account: String,
+    calendar: String,
+    id: String,
+    title: String,
+    response: &'static str,
+    on_done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    spawn_app(async move {
+        let res = engine::engine()
+            .calendar_respond(account, Some(calendar), id, response.to_owned(), true)
+            .await
+            .map_err(|e| e.to_string());
+        match &res {
+            Ok(()) => load_calendar(),
+            Err(err) => show_toast(format!("Could not answer \"{title}\": {err}"), None, true),
+        }
+        on_done(res);
+    });
+}
+
+pub fn create_calendar_event(
+    account: String,
+    calendar: String,
+    draft: mailstream::CalendarDraft,
+    on_done: impl FnOnce(Result<CalendarItem, String>) + 'static,
+) {
+    spawn_app(async move {
+        let res = engine::engine()
+            .calendar_create(account, Some(calendar), draft)
+            .await
+            .map_err(|e| e.to_string());
+        if let Ok(item) = &res {
+            store().selected_event_id.set(Some(item.id.clone()));
+            show_toast("Event created", None, false);
+            load_calendar();
+        }
+        on_done(res);
+    });
+}
+
+pub fn update_calendar_event(
+    account: String,
+    calendar: String,
+    id: String,
+    draft: mailstream::CalendarDraft,
+    on_done: impl FnOnce(Result<CalendarItem, String>) + 'static,
+) {
+    spawn_app(async move {
+        let res = engine::engine()
+            .calendar_update(account, calendar, id, draft)
+            .await
+            .map_err(|e| e.to_string());
+        if let Ok(item) = &res {
+            store().selected_event_id.set(Some(item.id.clone()));
+            show_toast("Event saved", None, false);
+            load_calendar();
+        }
+        on_done(res);
+    });
+}
+
+pub fn delete_calendar_event(
+    account: String,
+    calendar: String,
+    id: String,
+    title: String,
+    on_done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    spawn_app(async move {
+        let res = engine::engine()
+            .calendar_delete(account, calendar, id.clone(), true)
+            .await
+            .map_err(|e| e.to_string());
+        match &res {
+            Ok(()) => {
+                if store().selected_event_id.get_untracked().as_deref() == Some(id.as_str()) {
+                    store().selected_event_id.set(None);
+                }
+                show_toast(format!("Deleted \"{title}\""), None, false);
+                load_calendar();
+            }
+            Err(err) => {
+                show_toast(format!("Could not delete \"{title}\": {err}"), None, true);
+            }
+        }
+        on_done(res);
+    });
+}
+
+pub fn connect_calendar_account(
+    account: String,
+    on_done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    spawn_app(async move {
+        let res = engine::engine()
+            .connect_account(account, "calendar".to_owned())
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        match &res {
+            Ok(()) => {
+                show_toast("Calendar connected", None, false);
+                load_calendar();
+            }
+            Err(err) => {
+                show_toast(format!("Could not connect calendar: {err}"), None, true);
+            }
+        }
+        on_done(res);
     });
 }
 

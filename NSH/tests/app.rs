@@ -81,7 +81,7 @@ fn inbox_bundle_reader_chat_calendar_settings_flow() {
 
     // 7. Calendar tab shows upcoming events and detail pane.
     app.press("id:tab-calendar").expect("switch to Calendar");
-    app.wait_for("Upcoming 14 Days").expect("Calendar agenda renders");
+    app.wait_for("Agenda").expect("Calendar view switcher renders");
     app.wait_for("NSH Architecture Review").expect("Calendar event renders");
 
     // 8. Settings tab shows accounts, theme switcher, and engine settings.
@@ -760,4 +760,107 @@ fn chat_search_thread_island_media_reactions_mail_with_and_compact_flow() {
         .expect("select suggested person");
     app.wait_for("id:new-chat-chip-0")
         .expect("selected person chip renders");
+}
+
+#[test]
+fn calendar_agenda_day_week_rsvp_editor_and_shared_calendars() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.press("id:tab-calendar").expect("switch to Calendar");
+
+    // 1. 60-day Agenda view with grouped days, Up Next card, and My/Other calendars
+    app.wait_for("id:calendar-up-next").expect("Up Next card renders for upcoming meeting");
+    app.wait_for("NSH Architecture Review").expect("today event renders");
+    app.wait_for("Q1 Launch Readiness Review")
+        .expect("event 35 days out renders inside 60-day window");
+    app.wait_for("My calendars").expect("owned calendars group renders");
+    app.wait_for("Other calendars").expect("shared calendars group renders");
+    app.wait_for("Northwind Team").expect("shared calendar row renders");
+
+    // 2. Detail pane shows RSVP buttons for needsAction invitation + Join video button
+    app.press("id:calendar-event-row-ev-3").expect("select invited event");
+    app.wait_for("id:calendar-rsvp-accepted").expect("RSVP Going button renders");
+    app.wait_for("id:calendar-rsvp-tentative").expect("RSVP Maybe button renders");
+    app.wait_for("id:calendar-rsvp-declined").expect("RSVP Decline button renders");
+    app.wait_for("id:calendar-detail-join").expect("Join video call button renders");
+    app.press("id:calendar-rsvp-accepted").expect("RSVP Going");
+    app.wait(Duration::from_millis(250)).expect("RSVP settles");
+
+    // 3. Expand to full-window event page and return via Back / Esc
+    app.press("id:calendar-expand").expect("open full-window event page");
+    app.wait_for("id:calendar-event-page").expect("full-window event page renders");
+    app.press("id:calendar-page-back").expect("close full-window event page");
+    app.wait_for_gone("id:calendar-event-page", Duration::from_secs(2))
+        .expect("full-window event page closes");
+
+    // 4. Switch between Day, Week, and Agenda via Google Calendar shortcuts (`d`, `w`, `a`, `t`)
+    app.press_key("d").expect("shortcut d switches to Day view");
+    app.wait_for("id:calendar-day-grid").expect("Day time grid renders");
+    app.wait_for("id:calendar-now-line").expect("Current time red line renders in Day view");
+    app.wait_for("id:calendar-all-day-band").expect("All-day event band renders in Day view");
+    app.wait_for("id:calendar-grid-event-ev-1").expect("Day grid event card renders");
+    app.wait_for("id:calendar-grid-event-ev-overlap").expect("Overlapping event card renders");
+
+    app.press_key("w").expect("shortcut w switches to Week view");
+    app.wait_for("id:calendar-week-grid").expect("Week time grid renders");
+    app.wait_for("id:calendar-now-line").expect("Current time red line renders in Week view");
+    app.press("id:calendar-grid-event-ev-1").expect("click event in Week view");
+    app.wait_for("id:calendar-week-popover").expect("Week floating event popover renders");
+    app.press_key("escape").expect("Esc closes Week popover");
+    app.wait_for_gone("id:calendar-week-popover", Duration::from_secs(2))
+        .expect("Week popover closes on Escape");
+
+    // Page next/prev and Today (`n`/`right`, `left`, `t`)
+    app.press_key("right").expect("advance next week");
+    app.wait(Duration::from_millis(80)).expect("week advances");
+    app.press_key("t").expect("shortcut t returns to Today");
+    app.wait_for("id:calendar-now-line").expect("Today returns to current week with red line");
+    app.press_key("a").expect("shortcut a returns to Agenda");
+    app.wait_for("id:calendar-up-next").expect("Agenda view restored");
+
+    // 5. Create a new event via Event Editor (`calendar_create`)
+    app.press("id:calendar-new").expect("open New event editor");
+    app.wait_for("id:calendar-editor-modal").expect("event editor opens");
+    app.type_text("id:event-editor-title", "NSH Calendar Parity Demo")
+        .expect("type event title");
+    app.type_text("id:event-editor-location", "Room 404")
+        .expect("type location");
+    app.press("id:event-editor-save").expect("save new event");
+    app.wait_for_gone("id:calendar-editor-modal", Duration::from_secs(3))
+        .expect("editor closes after create");
+    app.wait_for("NSH Calendar Parity Demo")
+        .expect("newly created event appears in agenda");
+
+    // 6. Edit and then delete the newly created event (`calendar_update` + `calendar_delete`)
+    app.press("id:calendar-detail-edit").expect("open Edit event dialog");
+    app.wait_for("id:calendar-editor-modal").expect("edit dialog opens");
+    app.type_text("id:event-editor-location", " · Updated")
+        .expect("append location");
+    app.press("id:event-editor-save").expect("save edited event");
+    app.wait_for_gone("id:calendar-editor-modal", Duration::from_secs(3))
+        .expect("edit dialog closes");
+
+    app.press("id:calendar-detail-delete").expect("open Delete confirmation");
+    app.wait_for("id:calendar-delete-modal").expect("delete confirmation renders");
+    app.press("id:event-delete-confirm").expect("confirm event delete");
+    app.wait_for_gone("id:calendar-delete-modal", Duration::from_secs(3))
+        .expect("delete confirmation closes");
+
+    // 7. Add and remove a shared Google calendar (`calendar_add` + `calendar_remove`)
+    app.press("id:side-add-calendar").expect("open Add calendar form");
+    app.type_text("id:side-add-calendar-input", "alex@northwind.example")
+        .expect("type shared calendar email");
+    app.press("id:side-add-calendar-confirm").expect("submit Add calendar");
+    app.wait_for("alex@northwind.example")
+        .expect("added shared calendar appears in sidebar");
+
+    app.press("id:side-remove-btn-alex@northwind.example")
+        .expect("click remove on shared calendar");
+    app.wait_for("id:side-remove-confirm-alex@northwind.example")
+        .expect("remove calendar confirm shows");
+    app.press("id:side-remove-confirm-alex@northwind.example")
+        .expect("confirm remove shared calendar");
+    app.wait_for_gone("id:side-cal-alex@northwind.example", Duration::from_secs(3))
+        .expect("removed shared calendar disappears from sidebar");
 }

@@ -962,7 +962,8 @@ fn write_calendar(db: &MailCache) {
         "format": 2,
         "calendars": [
             { "id": "work", "name": "Work", "color": "#007aff", "primary": true, "writable": true, "access": "owner", "selected": true, "shown": true },
-            { "id": "personal", "name": "Personal", "color": "#34c759", "writable": true, "access": "owner", "selected": true, "shown": true }
+            { "id": "personal", "name": "Personal", "color": "#34c759", "writable": true, "access": "owner", "selected": true, "shown": true },
+            { "id": "team@northwind.example", "name": "Northwind Team", "color": "#af52de", "writable": false, "access": "reader", "selected": true, "shown": true }
         ],
         "parts": {
             "work": {
@@ -971,12 +972,29 @@ fn write_calendar(db: &MailCache) {
                 "sync": "shots",
                 "events": [
                     {
+                        "id": "ev-upnext",
+                        "calendar": "work",
+                        "title": "Quick Standup",
+                        "start": t + 12.0 * 60.0,
+                        "end": t + 42.0 * 60.0,
+                        "location": "Google Meet",
+                        "meetingUrl": "https://meet.google.com/nsh-standup-live",
+                        "notes": "Daily engineering sync and demo check-in.",
+                        "mine": true,
+                        "response": "accepted",
+                        "attendees": [
+                            { "name": "Jordan Park", "email": "jordan.park@northwind.example", "response": "accepted" }
+                        ]
+                    },
+                    {
                         "id": "ev-1",
                         "calendar": "work",
                         "title": "NSH Architecture Review",
                         "start": at(0, 10, 0),
                         "end": at(0, 11, 0),
                         "location": "Studio B · Video Call",
+                        "meetingUrl": "https://meet.google.com/nsh-arch-rev",
+                        "link": "https://calendar.google.com/event?eid=ev-1",
                         "notes": "Walk through Native Shell AppKit frontend, FFI bridge, and cross-platform roadmap.",
                         "mine": true,
                         "response": "accepted",
@@ -992,6 +1010,7 @@ fn write_calendar(db: &MailCache) {
                         "start": at(0, 14, 30),
                         "end": at(0, 15, 15),
                         "location": "Meet",
+                        "meetingUrl": "https://meet.google.com/frame-budget",
                         "response": "accepted",
                         "mine": false
                     },
@@ -1002,8 +1021,14 @@ fn write_calendar(db: &MailCache) {
                         "start": at(1, 11, 0),
                         "end": at(1, 12, 0),
                         "location": "Main Conference Room",
+                        "meetingUrl": "https://zoom.us/j/987654321",
                         "response": "needsAction",
-                        "mine": false
+                        "mine": false,
+                        "organizer": { "name": "Jordan Park", "email": "jordan.park@northwind.example" },
+                        "attendees": [
+                            { "name": "Jordan Park", "email": "jordan.park@northwind.example", "response": "accepted" },
+                            { "name": "Sam Lee", "email": GMAIL, "response": "needsAction" }
+                        ]
                     },
                     {
                         "id": "ev-walkthrough",
@@ -1016,6 +1041,16 @@ fn write_calendar(db: &MailCache) {
                         "organizer": { "name": "Alex Rivera", "email": "alex.rivera@example.org" },
                         "response": "needsAction",
                         "mine": false
+                    },
+                    {
+                        "id": "ev-future",
+                        "calendar": "work",
+                        "title": "Q1 Launch Readiness Review",
+                        "start": at(35, 10, 0),
+                        "end": at(35, 11, 0),
+                        "location": "Boardroom",
+                        "mine": true,
+                        "response": "accepted"
                     }
                 ]
             },
@@ -1024,6 +1059,17 @@ fn write_calendar(db: &MailCache) {
                 "until": day_str(61),
                 "sync": "shots",
                 "events": [
+                    {
+                        "id": "ev-overlap",
+                        "calendar": "personal",
+                        "title": "Design System Crit",
+                        "start": at(0, 10, 30),
+                        "end": at(0, 11, 30),
+                        "location": "Zoom",
+                        "meetingUrl": "https://zoom.us/j/112233445",
+                        "mine": true,
+                        "response": "accepted"
+                    },
                     {
                         "id": "ev-4",
                         "calendar": "personal",
@@ -1038,12 +1084,29 @@ fn write_calendar(db: &MailCache) {
                         "id": "ev-5",
                         "calendar": "personal",
                         "title": "Design Offsite",
-                        "start": at(3, 0, 0),
-                        "end": at(4, 0, 0),
+                        "start": at(0, 0, 0),
+                        "end": at(2, 0, 0),
                         "allDay": true,
-                        "startDay": day_str(3),
-                        "endDay": day_str(4),
+                        "startDay": day_str(0),
+                        "endDay": day_str(2),
                         "mine": true
+                    }
+                ]
+            },
+            "team@northwind.example": {
+                "from": day_str(-7),
+                "until": day_str(61),
+                "sync": "shots",
+                "events": [
+                    {
+                        "id": "ev-shared",
+                        "calendar": "team@northwind.example",
+                        "title": "All-Hands Town Hall",
+                        "start": at(0, 16, 0),
+                        "end": at(0, 17, 0),
+                        "location": "Main Auditorium",
+                        "mine": false,
+                        "response": "accepted"
                     }
                 ]
             }
@@ -1052,6 +1115,7 @@ fn write_calendar(db: &MailCache) {
     mailstream_engine::shots::set_google_calendars(vec![
         json!({ "id": "work", "summary": "Work", "backgroundColor": "#007aff", "primary": true, "accessRole": "owner", "selected": true }),
         json!({ "id": "personal", "summary": "Personal", "backgroundColor": "#34c759", "primary": false, "accessRole": "owner", "selected": true }),
+        json!({ "id": "team@northwind.example", "summary": "Northwind Team", "backgroundColor": "#af52de", "primary": false, "accessRole": "reader", "selected": true }),
     ]);
     db.save_calendar(&parse(cal), GMAIL);
 }
