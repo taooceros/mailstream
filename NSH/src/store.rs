@@ -6,8 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
-
+use std::time::{Duration, Instant};
 use nsh_core::file_dialog::SaveDialog;
 use nsh_core::prelude::*;
 
@@ -24,8 +23,28 @@ pub enum Section {
     Settings,
 }
 
+/// Conversations requested per page (matching `GPUI/src/state.rs::PAGE`).
+pub const PAGE_SIZE: u32 = 100;
+/// Maximum cached first-page re-read size (engine's max `limit` is 200).
+const MAX_REFRESH_LIMIT: usize = 200;
+/// A mailbox fetched within this window is served from memory on navigation without refetching.
+const LIST_FRESH: Duration = Duration::from_secs(90);
+/// Consecutive older-mail pages that add no visible rows (e.g. all folded into Smart Bundles)
+/// before automatic paging pauses and leaves further loading to the "Load older mail" footer.
+const AUTO_EMPTY_PAGES: u8 = 3;
+/// Minimum visible rows in Smart Inbox before initial load automatically fetches older pages
+/// when `next` is available (prevents an inbox mostly folded into bundles from looking truncated).
+const MIN_INITIAL_VISIBLE_ROWS: usize = 24;
+
+/// Which scrolling view requested the next older page of the active mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagedView {
+    List,
+    Bundle,
+}
+
 /// Which mailbox is currently selected in the Mail section.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MailboxTarget {
     Unified(MailboxRole),
     AccountFolder {
@@ -55,23 +74,12 @@ impl MailboxTarget {
         )
     }
 
-    pub fn to_query(&self, cached: bool) -> ListQuery {
+    pub fn to_query(&self, limit: u32, cursor: Option<String>, cached: bool) -> ListQuery {
         match self {
-            Self::Unified(MailboxRole::Starred) => ListQuery {
-                starred: true,
-                limit: 60,
-                cached,
-                ..Default::default()
-            },
-            Self::Unified(MailboxRole::Inbox) => ListQuery {
-                mailboxes: vec!["inbox".to_owned()],
-                limit: 60,
-                cached,
-                ..Default::default()
-            },
             Self::Unified(role) => ListQuery {
                 mailboxes: vec![role_query_name(*role).to_owned()],
-                limit: 60,
+                limit,
+                cursor,
                 cached,
                 ..Default::default()
             },
@@ -82,11 +90,129 @@ impl MailboxTarget {
             } => ListQuery {
                 account: Some(account.clone()),
                 mailboxes: vec![mailbox_id.clone()],
-                limit: 60,
+                limit,
+                cursor,
                 cached,
                 ..Default::default()
             },
         }
+    }
+}
+
+/// Per-mailbox cached listing and pagination state (mirrors `GPUI/src/state.rs::List`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CachedMailboxList {
+    pub conversations: Vec<Conversation>,
+    pub next: Option<String>,
+    pub fetched: Option<Instant>,
+    pub loading: bool,
+    pub stale: bool,
+    pub fetching: bool,
+    pub loading_more: bool,
+    pub empty_pages: Option<(PagedView, usize, u8)>,
+    pub more_error: Option<String>,
+    pub error: Option<String>,
+}
+
+impl CachedMailboxList {
+    /// Whether `view` (currently `shown` rows) may ask for the next older page automatically
+    /// (`manual = false`) or on explicit footer click (`manual = true`).
+    pub fn next_cursor(&self, view: PagedView, shown: usize, manual: bool) -> Option<String> {
+        let cursor = self.next.as_ref()?;
+        if self.loading_more {
+            return None;
+        }
+        if !manual {
+            if self.more_error.is_some() {
+                return None;
+            }
+            if matches!(
+                self.empty_pages,
+                Some((v, len, count)) if v == view && len == shown && count >= AUTO_EMPTY_PAGES
+            ) {
+                return None;
+            }
+        }
+        Some(cursor.clone())
+    }
+
+    /// Merges a refreshed first page while preserving already-loaded older pages when `keep_tail`
+    /// is true (full page with `next.is_some()`), mirroring `GPUI/src/state.rs::apply_first_page`.
+    pub fn apply_first_page(
+        &mut self,
+        conversations: Vec<Conversation>,
+        next: Option<String>,
+        asked: bool,
+        keep_tail: bool,
+    ) {
+        let tail: Vec<Conversation> = if keep_tail {
+            let oldest = conversations
+                .last()
+                .and_then(|c| c.date.as_deref());
+            let fresh: HashSet<String> = conversations.iter().map(|c| c.id.clone()).collect();
+            std::mem::take(&mut self.conversations)
+                .into_iter()
+                .filter(|c| {
+                    !fresh.contains(&c.id)
+                        && oldest.is_some_and(|oldest| {
+                            c.date.as_deref().is_none_or(|d| d <= oldest)
+                        })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.conversations = conversations;
+        self.empty_pages = None;
+        self.more_error = None;
+        if asked {
+            self.fetched = Some(Instant::now());
+        }
+        if tail.is_empty() {
+            self.next = next;
+        } else {
+            self.conversations.extend(tail);
+            if self.next.is_none() {
+                self.next = next;
+            }
+        }
+    }
+
+    /// Appends an older page (`cursor` pagination), deduplicating by conversation id.
+    pub fn apply_more_page(
+        &mut self,
+        conversations: Vec<Conversation>,
+        next: Option<String>,
+        failures: &[String],
+    ) -> bool {
+        let known: HashSet<String> = self.conversations.iter().map(|c| c.id.clone()).collect();
+        let before = self.conversations.len();
+        self.conversations
+            .extend(conversations.into_iter().filter(|c| !known.contains(&c.id)));
+        let added = self.conversations.len() > before;
+        self.next = next;
+        self.more_error = (!added && !failures.is_empty()).then(|| failures.join("; "));
+        added
+    }
+
+    /// Updates consecutive-empty-page tracking after an older page arrives; returns whether
+    /// automatic paging should immediately continue with the next page.
+    pub fn finish_more_view(
+        &mut self,
+        view: PagedView,
+        before_shown: usize,
+        after_shown: usize,
+    ) -> bool {
+        if after_shown > before_shown || self.next.is_none() {
+            self.empty_pages = None;
+            return false;
+        }
+        let count = match self.empty_pages {
+            Some((v, len, count)) if v == view && len == after_shown => count.saturating_add(1),
+            _ => 1,
+        };
+        self.empty_pages = Some((view, after_shown, count));
+        self.more_error.is_none() && count < AUTO_EMPTY_PAGES
     }
 }
 
@@ -193,9 +319,12 @@ pub struct AppStore {
     pub status: Signal<Option<Status>>,
 
     pub conversations: Signal<Vec<Conversation>>,
+    pub list_cache: Signal<HashMap<MailboxTarget, CachedMailboxList>>,
+    pub next_cursor: Signal<Option<String>>,
     pub loading_list: Signal<bool>,
+    pub loading_more: Signal<bool>,
+    pub more_error: Signal<Option<String>>,
     pub list_error: Signal<Option<String>>,
-
     pub search_query: Signal<String>,
     pub search_active: Signal<bool>,
     pub search_results: Signal<Vec<Conversation>>,
@@ -251,9 +380,12 @@ impl Default for AppStore {
             status: signal(None),
 
             conversations: signal(Vec::new()),
+            list_cache: signal(HashMap::new()),
+            next_cursor: signal(None),
             loading_list: signal(true),
+            loading_more: signal(false),
+            more_error: signal(None),
             list_error: signal(None),
-
             search_query: signal(String::new()),
             search_active: signal(false),
             search_results: signal(Vec::new()),
@@ -370,7 +502,7 @@ pub fn bootstrap() {
     load_accounts();
     load_mailboxes();
     load_status();
-    reload_mail_list(true);
+    load_mail_list(false);
     load_chat_spaces();
     load_calendar();
     load_settings();
@@ -400,30 +532,263 @@ pub fn load_mailboxes() {
     });
 }
 
-pub fn reload_mail_list(cached: bool) {
+/// Syncs the active reactive signals from `list_cache` for `target` if it is currently selected.
+fn sync_active_list_signals(target: &MailboxTarget) {
+    let s = store();
+    if s.mailbox.get_untracked() != *target {
+        return;
+    }
+    let snapshot = s
+        .list_cache
+        .with_untracked(|map| map.get(target).cloned().unwrap_or_default());
+    batch(|| {
+        s.conversations.set(snapshot.conversations);
+        s.next_cursor.set(snapshot.next);
+        s.loading_list.set(snapshot.loading || snapshot.fetching);
+        s.loading_more.set(snapshot.loading_more);
+        s.more_error.set(snapshot.more_error);
+        s.list_error.set(snapshot.error);
+    });
+}
+
+/// Whether the process is running in synthetic `--seed` / `shots` mode whose stand-in HTTP
+/// provider intentionally refuses live reads (`cached: false`).
+fn is_shots_mode() -> bool {
+    #[cfg(any(feature = "seed", test))]
+    {
+        mailstream_engine::shots::running()
+    }
+    #[cfg(not(any(feature = "seed", test)))]
+    {
+        false
+    }
+}
+
+/// Loads the active mailbox: serves cached memory immediately, reads what the engine holds
+/// (`cached: true`), and fetches live provider updates (`cached: false`) unless freshly fetched.
+pub fn load_mail_list(force: bool) {
     let s = store();
     let target = s.mailbox.get_untracked();
-    if s.conversations.with_untracked(|c| c.is_empty()) {
+    let fresh = s.list_cache.with_untracked(|map| {
+        map.get(&target)
+            .and_then(|list| list.fetched)
+            .is_some_and(|at| at.elapsed() < LIST_FRESH)
+    });
+    if !force && fresh {
+        sync_active_list_signals(&target);
+        return;
+    }
+    read_mail_list(target.clone());
+    if !is_shots_mode() {
+        fetch_mail_list(target);
+    }
+}
+
+/// Re-reads the active mailbox from local engine cache (`cached: true`), or forces a live fetch
+/// when `cached == false`. Preserves already-loaded older pages on refresh.
+pub fn reload_mail_list(cached: bool) {
+    let target = store().mailbox.get_untracked();
+    if cached || is_shots_mode() {
+        read_mail_list(target);
+    } else {
+        read_mail_list(target.clone());
+        fetch_mail_list(target);
+    }
+}
+
+fn read_mail_list(target: MailboxTarget) {
+    let s = store();
+    let mut limit = PAGE_SIZE;
+    let mut should_start = true;
+    s.list_cache.update(|map| {
+        let entry = map.entry(target.clone()).or_default();
+        if entry.loading {
+            entry.stale = true;
+            should_start = false;
+            return;
+        }
+        limit = entry
+            .conversations
+            .len()
+            .max(PAGE_SIZE as usize)
+            .min(MAX_REFRESH_LIMIT) as u32;
+        entry.loading = true;
+        entry.stale = false;
+    });
+    if !should_start {
+        return;
+    }
+    if s.mailbox.get_untracked() == target
+        && s.conversations.with_untracked(|c| c.is_empty())
+    {
         s.loading_list.set(true);
     }
     spawn_app(async move {
-        let query = target.to_query(cached);
-        match engine::engine().list(query).await {
+        let query = target.to_query(limit, None, true);
+        let result = engine::engine().list(query).await;
+        apply_first_page_result(target, result, limit, false);
+    });
+}
+
+fn fetch_mail_list(target: MailboxTarget) {
+    let s = store();
+    let mut should_start = true;
+    s.list_cache.update(|map| {
+        let entry = map.entry(target.clone()).or_default();
+        if entry.fetching {
+            should_start = false;
+            return;
+        }
+        entry.fetching = true;
+    });
+    if !should_start {
+        return;
+    }
+    spawn_app(async move {
+        let query = target.to_query(PAGE_SIZE, None, false);
+        let result = engine::engine().list(query).await;
+        apply_first_page_result(target, result, PAGE_SIZE, true);
+    });
+}
+
+fn apply_first_page_result(
+    target: MailboxTarget,
+    result: Result<crate::engine::Listing, crate::engine::MailError>,
+    limit: u32,
+    asked: bool,
+) {
+    let s = store();
+    let mut rerun_read = false;
+    s.list_cache.update(|map| {
+        let entry = map.entry(target.clone()).or_default();
+        if asked {
+            entry.fetching = false;
+        } else {
+            entry.loading = false;
+            rerun_read = std::mem::take(&mut entry.stale);
+        }
+        match result {
             Ok(listing) => {
-                // Only apply if the user hasn't switched mailboxes while fetching.
-                if store().mailbox.get_untracked() == target {
-                    batch(|| {
-                        store().conversations.set(listing.conversations);
-                        store().loading_list.set(false);
-                        store().list_error.set(None);
-                    });
-                }
+                let raw_len = listing.conversations.len();
+                let keep_tail = listing.next.is_some() && raw_len >= limit as usize;
+                entry.apply_first_page(listing.conversations, listing.next, asked, keep_tail);
+                entry.error = None;
             }
             Err(err) => {
-                batch(|| {
-                    store().loading_list.set(false);
-                    store().list_error.set(Some(err.to_string()));
+                if asked || entry.conversations.is_empty() {
+                    entry.error = Some(err.to_string());
+                }
+            }
+        }
+    });
+    sync_active_list_signals(&target);
+    if rerun_read {
+        read_mail_list(target.clone());
+    }
+    // In Smart Inbox, if bundling collapsed most of page 1 so fewer than a screenful of rows are
+    // visible while older pages remain, automatically fetch the next page (bounded by AUTO_EMPTY_PAGES).
+    if s.mailbox.get_untracked() == target
+        && target.is_inbox()
+        && !s.search_active.get_untracked()
+        && s.open_bundle.get_untracked().is_none()
+    {
+        let shown = view_row_count(PagedView::List);
+        let has_more = s.next_cursor.with_untracked(|n| n.is_some());
+        if has_more && shown < MIN_INITIAL_VISIBLE_ROWS {
+            load_more_mail(PagedView::List, false);
+        }
+    }
+}
+
+/// Visible row count of `view` for pagination progress tracking (untracked).
+pub fn view_row_count(view: PagedView) -> usize {
+    let s = store();
+    match view {
+        PagedView::List => {
+            let target = s.mailbox.get_untracked();
+            let search_active = s.search_active.get_untracked();
+            let list = if search_active {
+                s.search_results.get_untracked()
+            } else {
+                s.conversations.get_untracked()
+            };
+            build_mail_rows_from(&list, !search_active && target.is_inbox()).len()
+        }
+        PagedView::Bundle => match s.open_bundle.get_untracked() {
+            Some(cat) => s.conversations.with_untracked(|list| {
+                list.iter()
+                    .filter(|c| !c.waiting && c.bundle() == Some(cat))
+                    .count()
+            }),
+            None => 0,
+        },
+    }
+}
+
+/// Loads the next older page of conversations for the active mailbox using `next_cursor`.
+pub fn load_more_mail(view: PagedView, manual: bool) {
+    let s = store();
+    if s.search_active.get_untracked() {
+        return;
+    }
+    let target = s.mailbox.get_untracked();
+    let shown = view_row_count(view);
+    let mut cursor_to_fetch: Option<String> = None;
+    s.list_cache.update(|map| {
+        let Some(entry) = map.get_mut(&target) else {
+            return;
+        };
+        let Some(cursor) = entry.next_cursor(view, shown, manual) else {
+            return;
+        };
+        entry.loading_more = true;
+        entry.more_error = None;
+        if manual {
+            entry.empty_pages = None;
+        }
+        cursor_to_fetch = Some(cursor);
+    });
+    let Some(cursor) = cursor_to_fetch else {
+        return;
+    };
+    sync_active_list_signals(&target);
+    spawn_app(async move {
+        let query = target.to_query(PAGE_SIZE, Some(cursor), is_shots_mode());
+        let result = engine::engine().list(query).await;
+        let mut succeeded = false;
+        store().list_cache.update(|map| {
+            let Some(entry) = map.get_mut(&target) else {
+                return;
+            };
+            entry.loading_more = false;
+            match result {
+                Ok(listing) => {
+                    entry.apply_more_page(
+                        listing.conversations,
+                        listing.next,
+                        &listing.failures,
+                    );
+                    succeeded = true;
+                }
+                Err(err) => {
+                    entry.more_error = Some(err.to_string());
+                }
+            }
+        });
+        sync_active_list_signals(&target);
+        if succeeded && store().mailbox.get_untracked() == target {
+            let after_shown = view_row_count(view);
+            let keep_going = {
+                let mut next = false;
+                store().list_cache.update(|map| {
+                    if let Some(entry) = map.get_mut(&target) {
+                        next = entry.finish_more_view(view, shown, after_shown);
+                    }
                 });
+                next
+            };
+            if keep_going {
+                load_more_mail(view, false);
             }
         }
     });
@@ -442,6 +807,9 @@ pub fn select_section(section: Section) {
 
 pub fn select_mailbox(target: MailboxTarget) {
     let s = store();
+    let cached_snapshot = s
+        .list_cache
+        .with_untracked(|map| map.get(&target).cloned());
     batch(|| {
         s.section.set(Section::Mail);
         s.mailbox.set(target);
@@ -450,12 +818,24 @@ pub fn select_mailbox(target: MailboxTarget) {
         s.search_query.set(String::new());
         s.selected_id.set(None);
         s.active_thread.set(None);
-        s.conversations.set(Vec::new());
-        s.loading_list.set(true);
+        if let Some(snap) = cached_snapshot {
+            s.conversations.set(snap.conversations);
+            s.next_cursor.set(snap.next);
+            s.loading_list.set(snap.loading || snap.fetching);
+            s.loading_more.set(snap.loading_more);
+            s.more_error.set(snap.more_error);
+            s.list_error.set(snap.error);
+        } else {
+            s.conversations.set(Vec::new());
+            s.next_cursor.set(None);
+            s.loading_list.set(true);
+            s.loading_more.set(false);
+            s.more_error.set(None);
+            s.list_error.set(None);
+        }
     });
-    reload_mail_list(true);
+    load_mail_list(false);
 }
-
 pub fn open_bundle(category: Category) {
     store().open_bundle.set(Some(category));
 }
@@ -475,16 +855,39 @@ pub fn build_mail_rows() -> Vec<MailListRow> {
     } else {
         s.conversations.get()
     };
+    build_mail_rows_from(&list, !search_active && target.is_inbox())
+}
 
+/// Pure row builder for Smart Inbox or flat date-grouped mailbox lists (testable without UI state).
+pub fn build_mail_rows_from(list: &[Conversation], smart_inbox: bool) -> Vec<MailListRow> {
     if list.is_empty() {
         return Vec::new();
     }
 
     let mut rows = Vec::new();
-    let smart_inbox = !search_active && target.is_inbox();
 
     if smart_inbox {
-        let waiting: Vec<Conversation> = list.iter().filter(|c| c.waiting).cloned().collect();
+        let mut waiting: Vec<Conversation> = Vec::new();
+        let mut bundle_order: Vec<Category> = Vec::new();
+        let mut bundle_members: HashMap<Category, Vec<&Conversation>> = HashMap::new();
+        let mut people: Vec<Conversation> = Vec::new();
+
+        for c in list {
+            if c.waiting {
+                waiting.push(c.clone());
+                continue;
+            }
+            if let Some(cat) = c.bundle() {
+                let members = bundle_members.entry(cat).or_default();
+                if members.is_empty() {
+                    bundle_order.push(cat);
+                }
+                members.push(c);
+            } else {
+                people.push(c.clone());
+            }
+        }
+
         if !waiting.is_empty() {
             rows.push(MailListRow::SectionHeader {
                 key: "waiting".to_owned(),
@@ -497,36 +900,34 @@ pub fn build_mail_rows() -> Vec<MailListRow> {
             }
         }
 
-        // Group service categories (Notification, Newsletter, Invitation) into Smart Bundles.
+        // Group service categories (Notification, Newsletter, Invitation) newest-bundle-first.
         let mut bundle_rows = Vec::new();
-        for cat in [
-            Category::Notification,
-            Category::Newsletter,
-            Category::Invitation,
-        ] {
-            let matching: Vec<&Conversation> =
-                list.iter().filter(|c| c.bundle() == Some(cat)).collect();
-            if !matching.is_empty() {
-                let unread = matching.iter().filter(|c| c.unread).count();
-                let mut seen_senders: Vec<String> = Vec::new();
-                for c in &matching {
-                    let name = engine::conversation_sender(c);
-                    if !seen_senders.contains(&name) && seen_senders.len() < 4 {
-                        seen_senders.push(name);
-                    }
-                }
-                let latest_when = matching
-                    .first()
-                    .map(|c| c.when.clone())
-                    .unwrap_or_default();
-                bundle_rows.push(MailListRow::Bundle {
-                    category: cat,
-                    count: matching.len(),
-                    unread,
-                    senders: seen_senders.join(", "),
-                    latest_when,
-                });
+        for cat in bundle_order {
+            let Some(matching) = bundle_members.get(&cat) else {
+                continue;
+            };
+            if matching.is_empty() {
+                continue;
             }
+            let unread = matching.iter().filter(|c| c.unread).count();
+            let mut seen_senders: Vec<String> = Vec::new();
+            for c in matching {
+                let name = engine::conversation_sender(c);
+                if !seen_senders.contains(&name) && seen_senders.len() < 4 {
+                    seen_senders.push(name);
+                }
+            }
+            let latest_when = matching
+                .first()
+                .map(|c| c.when.clone())
+                .unwrap_or_default();
+            bundle_rows.push(MailListRow::Bundle {
+                category: cat,
+                count: matching.len(),
+                unread,
+                senders: seen_senders.join(", "),
+                latest_when,
+            });
         }
 
         if !bundle_rows.is_empty() {
@@ -539,59 +940,56 @@ pub fn build_mail_rows() -> Vec<MailListRow> {
             rows.extend(bundle_rows);
         }
 
-        // Remaining People / untagged conversations grouped by date section.
-        let people: Vec<Conversation> = list
-            .iter()
-            .filter(|c| !c.waiting && c.bundle().is_none())
-            .cloned()
-            .collect();
         append_date_grouped(&mut rows, &people);
     } else {
-        append_date_grouped(&mut rows, &list);
+        append_date_grouped(&mut rows, list);
     }
 
     rows
 }
 
 fn append_date_grouped(rows: &mut Vec<MailListRow>, list: &[Conversation]) {
-    let mut current_section = String::new();
-    for conv in list {
-        let sec = if conv.section.is_empty() {
-            "Messages".to_owned()
+    let mut idx = 0;
+    let mut group_idx = 0usize;
+    while idx < list.len() {
+        let sec = if list[idx].section.is_empty() {
+            "Messages"
         } else {
-            conv.section.clone()
+            list[idx].section.as_str()
         };
-        if sec != current_section {
-            let count = list
-                .iter()
-                .filter(|c| {
-                    let s = if c.section.is_empty() {
-                        "Messages"
-                    } else {
-                        c.section.as_str()
-                    };
-                    s == sec
-                })
-                .count();
-            rows.push(MailListRow::SectionHeader {
-                key: format!("date-{sec}"),
-                title: sec.clone(),
-                count,
-                waiting: false,
-            });
-            current_section = sec;
+        let start = idx;
+        while idx < list.len() {
+            let cur = if list[idx].section.is_empty() {
+                "Messages"
+            } else {
+                list[idx].section.as_str()
+            };
+            if cur != sec {
+                break;
+            }
+            idx += 1;
         }
-        rows.push(MailListRow::Conversation(conv.clone()));
+        let count = idx - start;
+        rows.push(MailListRow::SectionHeader {
+            key: format!("date-{sec}-{group_idx}"),
+            title: sec.to_owned(),
+            count,
+            waiting: false,
+        });
+        group_idx += 1;
+        for conv in &list[start..idx] {
+            rows.push(MailListRow::Conversation(conv.clone()));
+        }
     }
 }
 
-/// Conversations inside the currently open Smart Bundle layer.
+/// Conversations inside the currently open Smart Bundle layer (excludes Waiting items, matching GPUI).
 pub fn bundle_conversations(category: Category) -> Vec<Conversation> {
     store()
         .conversations
         .get()
         .into_iter()
-        .filter(|c| c.bundle() == Some(category))
+        .filter(|c| !c.waiting && c.bundle() == Some(category))
         .collect()
 }
 
@@ -1172,6 +1570,13 @@ fn mutate_conversation(id: &str, f: impl Fn(&mut Conversation)) {
             f(c);
         }
     });
+    s.list_cache.update(|map| {
+        for cached in map.values_mut() {
+            if let Some(c) = cached.conversations.iter_mut().find(|c| c.id == id) {
+                f(c);
+            }
+        }
+    });
     s.search_results.update(|list| {
         if let Some(c) = list.iter_mut().find(|c| c.id == id) {
             f(c);
@@ -1193,6 +1598,12 @@ fn remove_conversation_preserving_reader(id: &str) {
                 let idx = pos.min(list.len() - 1);
                 next_selection = Some(list[idx].id.clone());
             }
+        }
+    });
+    let active_target = s.mailbox.get_untracked();
+    s.list_cache.update(|map| {
+        if let Some(cached) = map.get_mut(&active_target) {
+            cached.conversations.retain(|c| c.id != id);
         }
     });
     s.search_results.update(|list| list.retain(|c| c.id != id));
@@ -2166,4 +2577,145 @@ pub fn setting_entry(key: &str) -> Option<SettingEntry> {
     store()
         .settings
         .with(|s| s.as_ref()?.settings.iter().find(|e| e.key == key).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_conv(
+        id: &str,
+        date: &str,
+        section: &str,
+        category: Option<Category>,
+        waiting: bool,
+    ) -> Conversation {
+        Conversation {
+            id: id.to_owned(),
+            account: "sam@example.com".to_owned(),
+            subject: format!("Subject {id}"),
+            date: Some(date.to_owned()),
+            from: None,
+            from_me: false,
+            peers: Vec::new(),
+            participants: vec!["Sender".to_owned()],
+            message_count: 1,
+            unread: false,
+            starred: false,
+            has_attachment: false,
+            mailboxes: vec![MailboxRole::Inbox],
+            snippet: Some("Preview".to_owned()),
+            category,
+            waiting,
+            labels: Vec::new(),
+            started: false,
+            tag: String::new(),
+            title: format!("Subject {id}"),
+            when: "10:00".to_owned(),
+            section: section.to_owned(),
+            avatar: Default::default(),
+        }
+    }
+
+    #[test]
+    fn first_page_keeps_loaded_tail_and_more_page_deduplicates() {
+        let mut list = CachedMailboxList::default();
+        let page1: Vec<Conversation> = (0..100)
+            .map(|i| {
+                fake_conv(
+                    &format!("c-{i:03}"),
+                    &format!("2026-12-09T{:02}:{:02}:00Z", 23 - (i / 60), 59 - (i % 60)),
+                    "Today",
+                    Some(Category::People),
+                    false,
+                )
+            })
+            .collect();
+        list.apply_first_page(page1.clone(), Some("cursor-2".to_owned()), true, false);
+        assert_eq!(list.conversations.len(), 100);
+        assert_eq!(list.next.as_deref(), Some("cursor-2"));
+
+        let page2: Vec<Conversation> = (95..150)
+            .map(|i| {
+                fake_conv(
+                    &format!("c-{i:03}"),
+                    &format!("2026-12-08T{:02}:{:02}:00Z", 23 - (i / 60), 59 - (i % 60)),
+                    "Yesterday",
+                    Some(Category::People),
+                    false,
+                )
+            })
+            .collect();
+        assert!(list.apply_more_page(page2, Some("cursor-3".to_owned()), &[]));
+        assert_eq!(list.conversations.len(), 150, "older page appends without duplicates");
+        assert_eq!(list.next.as_deref(), Some("cursor-3"));
+
+        // Refreshing page 1 with keep_tail=true preserves the 50 older conversations.
+        list.apply_first_page(page1, Some("cursor-2".to_owned()), false, true);
+        assert_eq!(
+            list.conversations.len(),
+            150,
+            "background refresh must not truncate previously loaded older pages"
+        );
+        assert_eq!(list.next.as_deref(), Some("cursor-3"));
+    }
+
+    #[test]
+    fn auto_empty_pages_pauses_after_limit_and_manual_resumes() {
+        let mut list = CachedMailboxList {
+            next: Some("cur".to_owned()),
+            ..Default::default()
+        };
+        assert!(list.finish_more_view(PagedView::List, 10, 10));
+        assert!(list.finish_more_view(PagedView::List, 10, 10));
+        assert!(
+            !list.finish_more_view(PagedView::List, 10, 10),
+            "pauses auto paging after AUTO_EMPTY_PAGES empty pages"
+        );
+        assert!(list.next_cursor(PagedView::List, 10, false).is_none());
+        assert_eq!(
+            list.next_cursor(PagedView::List, 10, true).as_deref(),
+            Some("cur"),
+            "manual click still loads older mail"
+        );
+    }
+
+    #[test]
+    fn smart_inbox_does_not_drop_or_duplicate_waiting_and_bundles() {
+        let convs = vec![
+            fake_conv("w1", "2026-12-09T12:00:00Z", "Today", Some(Category::Notification), true),
+            fake_conv("n1", "2026-12-09T11:00:00Z", "Today", Some(Category::Notification), false),
+            fake_conv("p1", "2026-12-09T10:00:00Z", "Today", Some(Category::People), false),
+            fake_conv("u1", "2026-12-09T09:00:00Z", "Today", None, false),
+        ];
+        let rows = build_mail_rows_from(&convs, true);
+        let conv_ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                MailListRow::Conversation(c) => Some(c.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conv_ids, vec!["w1", "p1", "u1"]);
+        let notif_bundle = rows.iter().find_map(|r| match r {
+            MailListRow::Bundle {
+                category: Category::Notification,
+                count,
+                ..
+            } => Some(*count),
+            _ => None,
+        });
+        assert_eq!(
+            notif_bundle,
+            Some(1),
+            "waiting notification stays in Waiting on you and is not duplicated in bundle"
+        );
+    }
+
+    #[test]
+    fn starred_unified_query_targets_starred_mailbox() {
+        let q = MailboxTarget::Unified(MailboxRole::Starred).to_query(PAGE_SIZE, None, true);
+        assert_eq!(q.mailboxes, vec!["starred"]);
+        assert_eq!(q.limit, PAGE_SIZE);
+    }
 }

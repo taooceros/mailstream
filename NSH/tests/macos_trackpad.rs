@@ -186,7 +186,6 @@ mod macos {
         let pt = window_point_in(window, &view, 0.5, 0.5);
         click_point(window, pt);
     }
-
     /// Synthesizes a real macOS CoreGraphics -> `NSEvent` trackpad scroll event attached to `window`
     /// and routes it through `NSApplication::sendEvent:` (which runs our installed local monitor
     /// first, then forwards unconsumed events into `NSWindow::sendEvent:` -> `NshView::scrollWheel:`).
@@ -363,22 +362,26 @@ mod macos {
             find_view_by_prefix(&content, "swipe-row-").is_some()
         });
         pump(200);
-
         let content = window.contentView().unwrap();
         let (first_row_id, first_row_view) =
             find_view_by_prefix(&content, "swipe-row-").expect("at least one swipeable inbox row");
         eprintln!("[macos_trackpad] inbox loaded, first row = {first_row_id}");
-
         // --- TEST 1: Open Reader, verify vertical scroll passes through (even over WKWebView),
         //     then verify two-finger rightward flick closes Reader immediately on Ended and
         //     swallows trailing momentum! ---
-        let row_pt = window_point_in(&window, &first_row_view, 0.5, 0.5);
+        let row_pt = window_point_in(&window, &first_row_view, 0.35, 0.5);
         click_point(&window, row_pt);
         until("reader-swipe mounts", 5, || {
             find_view_by_id(&window.contentView().unwrap(), "reader-swipe").is_some()
         });
         pump(350);
-
+        let list_before = find_view_by_id(&window.contentView().unwrap(), "mail-list")
+            .expect("mail-list present in split mode");
+        let list_w_split = list_before.bounds().size.width;
+        assert!(
+            list_w_split < 600.0,
+            "expected narrowed split list width before swipe, got {list_w_split}"
+        );
         let reader_view =
             find_view_by_id(&window.contentView().unwrap(), "reader-swipe").expect("reader-swipe");
         let reader_pt = if let Some(web) = find_wk_webview(&reader_view) {
@@ -405,6 +408,7 @@ mod macos {
         //     relying on real flick velocity > 400 pt/s!) closes Reader and swallows momentum!
         let (horiz_consumed, mom_consumed) =
             send_two_finger_swipe(mtm, &app, &window, reader_pt, 16, 1, 6, true);
+        let after_swipe_release = Instant::now();
         assert!(
             horiz_consumed,
             "rightward two-finger swipe over Reader must be consumed"
@@ -413,11 +417,26 @@ mod macos {
             mom_consumed,
             "trailing momentum after Reader swipe release must be swallowed"
         );
+        // Verify the underlying Inbox list already expanded immediately as soon as the swipe engaged
+        // (well before the reader finishes sliding off and unmounts).
+        pump(25);
+        if let Some(list_during) = find_view_by_id(&window.contentView().unwrap(), "mail-list") {
+            let list_w_during = list_during.bounds().size.width;
+            assert!(
+                list_w_during > 900.0,
+                "Inbox list must expand to full width immediately during reader swipe (was {list_w_split}, got {list_w_during})"
+            );
+            eprintln!("[macos_trackpad] Inbox expanded immediately during swipe: {list_w_split:.0}pt -> {list_w_during:.0}pt");
+        }
         until("reader-swipe closes after rightward flick", 3, || {
             find_view_by_id(&window.contentView().unwrap(), "reader-swipe").is_none()
         });
-        eprintln!("[macos_trackpad] PASS 1: Reader vertical pass + rightward flick close + momentum swallowed");
-
+        let dismiss_ms = after_swipe_release.elapsed().as_millis();
+        assert!(
+            dismiss_ms < 450,
+            "Reader must finish dismissing promptly after trackpad release (got {dismiss_ms} ms)"
+        );
+        eprintln!("[macos_trackpad] PASS 1: Reader vertical pass + rightward flick close ({dismiss_ms}ms) + live Inbox expand + momentum swallowed");
         // --- TEST 2: Reopen Reader and verify LEFTWARD two-finger flick ALSO closes Reader
         //     (matching GPUI & native AppKit) ---
         let (_, row_again) =

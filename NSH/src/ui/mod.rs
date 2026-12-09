@@ -325,54 +325,78 @@ fn mail_workspace() -> View {
         }
     };
 
+    // Tracks whether the open reader is actively being swiped/dismissed so wide split mode expands
+    // the underlying Inbox immediately (one single layout pass, zero per-frame reflow) while the
+    // reader glides off at 120Hz on the GPU.
+    let reader_swipe_active = signal(false);
+    effect(move || {
+        let _ = s.selected_id.get();
+        reader_swipe_active.set(false);
+    });
+
     view()
         .flex_1()
         .min_w(px(0.0))
-        .flex_row()
         .relative()
-        // Single-column default (`flex_1()`); when a thread is open on a wide viewport, size the
-        // list island by the persisted split share (`gpui.listWidth`) with a draggable gap handle.
+        .overflow_hidden()
+        // Inbox list stays mounted continuously underneath the reader:
+        // - Single-column (no thread open) or compact or while reader is being swiped/dismissed:
+        //   fills full `mail_width()` so swiping the reader away reveals the live full-width inbox
+        //   immediately with zero blank gap and zero snap-jump on close.
+        // - Wide two-pane at rest: takes `split_list_width(mail_width())` beside the reader.
         .child(
             view()
-                .min_w(px(0.0))
-                .flex_grow(move || {
-                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-                    if s.selected_id.get().is_none() || compact {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                })
-                .flex_shrink(move || {
-                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-                    if s.selected_id.get().is_none() || compact {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                })
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
                 .w(move || {
                     let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-                    if s.selected_id.get().is_some() && !compact {
-                        Length::from(px(list::split_list_width(mail_width())))
+                    let total = mail_width();
+                    if s.selected_id.get().is_none() || compact || reader_swipe_active.get() {
+                        Length::from(px(total))
                     } else {
-                        Length::Auto
+                        Length::from(px(list::split_list_width(total)))
                     }
                 })
                 .child(list::mail_list_island()),
         )
+        // Draggable split handle between list and reader (wide mode at rest only, matching GPUI).
+        .child(dynamic(move || {
+            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            if s.selected_id.get().is_none() || compact || reader_swipe_active.get() {
+                return None;
+            }
+            Some(
+                list::split_handle(mail_width)
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(move || px(list::split_list_width(mail_width())))
+                    .into_element(),
+            )
+        }))
+        // Reading pane island layered above the list so sliding right or left reveals the live
+        // full-width Inbox underneath at 120Hz with zero reflow of either pane during the gesture.
         .child(dynamic(move || {
             if s.selected_id.get().is_none() {
                 return None;
             }
             let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let on_progress = move |progress: swipe::SwipeProgress| {
+                let active = !matches!(progress, swipe::SwipeProgress::Idle);
+                if reader_swipe_active.get_untracked() != active {
+                    reader_swipe_active.set(active);
+                }
+            };
             if compact {
                 Some(
-                    swipe::swipe_back_page(
+                    swipe::swipe_back_page_with_progress(
                         "reader-swipe",
                         || true,
                         || window().width.0.max(360.0),
                         true,
+                        on_progress,
                         store::close_reader,
                         reader::reader_island(),
                     )
@@ -383,15 +407,27 @@ fn mail_workspace() -> View {
             } else {
                 Some(
                     view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .child(list::split_handle(mail_width))
-                        .child(swipe::swipe_back_page(
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(move || {
+                            px(list::split_list_width(mail_width()) + list::SPLIT_GAP)
+                        })
+                        .w(move || {
+                            let total = mail_width();
+                            let lw = list::split_list_width(total);
+                            px((total - lw - list::SPLIT_GAP).max(0.0))
+                        })
+                        .child(swipe::swipe_back_page_with_progress(
                             "reader-swipe",
                             || true,
-                            || (window().width.0 * 0.52).max(420.0),
+                            move || {
+                                let total = mail_width();
+                                let lw = list::split_list_width(total);
+                                (total - lw - list::SPLIT_GAP).max(380.0)
+                            },
                             false,
+                            on_progress,
                             store::close_reader,
                             reader::reader_island(),
                         ))

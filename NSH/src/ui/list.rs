@@ -228,14 +228,12 @@ fn ui_state() -> ListUiState {
 fn visible_conversation_ids() -> Vec<String> {
     let s = store::store();
     if let Some(cat) = s.open_bundle.get_untracked() {
-        return s
-            .conversations
-            .with_untracked(|list| {
-                list.iter()
-                    .filter(|c| c.bundle() == Some(cat))
-                    .map(|c| c.id.clone())
-                    .collect()
-            });
+        return s.conversations.with_untracked(|list| {
+            list.iter()
+                .filter(|c| !c.waiting && c.bundle() == Some(cat))
+                .map(|c| c.id.clone())
+                .collect()
+        });
     }
     store::build_mail_rows()
         .into_iter()
@@ -252,7 +250,7 @@ fn navigable_row_ids() -> Vec<String> {
     if let Some(cat) = s.open_bundle.get_untracked() {
         return s.conversations.with_untracked(|list| {
             list.iter()
-                .filter(|c| c.bundle() == Some(cat))
+                .filter(|c| !c.waiting && c.bundle() == Some(cat))
                 .map(|c| c.id.clone())
                 .collect()
         });
@@ -315,7 +313,7 @@ fn selected_ids_tracked() -> Vec<String> {
         s.conversations
             .get()
             .into_iter()
-            .filter(|c| c.bundle() == Some(cat))
+            .filter(|c| !c.waiting && c.bundle() == Some(cat))
             .map(|c| c.id)
             .collect()
     } else {
@@ -695,14 +693,19 @@ pub fn mail_list_island() -> impl IntoElement {
                             return empty_state(title, detail).into_element();
                         }
 
-                        virtual_list(
+                        list(
                             move || rows.with(|r| r.len()),
                             move |at| mail_row_cell(rows, at),
                         )
-                        .keys(move || rows.with(|r| r.iter().map(MailListRow::key).collect::<Vec<_>>()))
+                        .key_at(move |i| {
+                            rows.with(|r| r.get(i).map(MailListRow::key).unwrap_or_default())
+                        })
                         .estimated_item_size(px(62.0))
                         .content_padding_x(px(6.0))
                         .content_padding_y(px(4.0))
+                        .load_more_threshold(1.5)
+                        .on_load_more(|| store::load_more_mail(store::PagedView::List, false))
+                        .footer(load_more_footer(store::PagedView::List))
                         .flex_1()
                         .test_id("mail-list")
                         .into_element()
@@ -1085,10 +1088,12 @@ fn list_header() -> View {
                                         c.iter().filter(|conv| conv.unread).count()
                                     });
                                     let total = s.conversations.with(|c| c.len());
+                                    let more = s.next_cursor.with(|n| n.is_some());
+                                    let suffix = if more { "+" } else { "" };
                                     if unread > 0 {
-                                        format!("{unread} unread · {total} threads")
+                                        format!("{unread} unread · {total}{suffix} threads")
                                     } else {
-                                        format!("{total} threads")
+                                        format!("{total}{suffix} threads")
                                     }
                                 }
                             })
@@ -1892,7 +1897,7 @@ fn bundle_layer(category: Category) -> View {
                 }
             }))
         .child(
-            virtual_list(
+            list(
                 move || items.with(|list| list.len()),
                 move |at| {
                     view().child(dynamic(move || {
@@ -1903,10 +1908,15 @@ fn bundle_layer(category: Category) -> View {
                     }))
                 },
             )
-            .keys(move || items.with(|list| list.iter().map(|c| c.id.clone()).collect::<Vec<_>>()))
+            .key_at(move |i| {
+                items.with(|list| list.get(i).map(|c| c.id.clone()).unwrap_or_default())
+            })
             .estimated_item_size(px(62.0))
             .content_padding_x(px(6.0))
             .content_padding_y(px(6.0))
+            .load_more_threshold(1.5)
+            .on_load_more(|| store::load_more_mail(store::PagedView::Bundle, false))
+            .footer(load_more_footer(store::PagedView::Bundle))
             .flex_1()
             .test_id("bundle-list"),
         ),
@@ -1915,6 +1925,72 @@ fn bundle_layer(category: Category) -> View {
     .inset_0()
 }
 
+
+/// Bottom pagination footer shown in both the main list and open Smart Bundle while older mail
+/// can still be loaded (matches `GPUI/src/ui/list.rs::render_more_footer`).
+fn load_more_footer(paged_view: store::PagedView) -> View {
+    let s = store::store();
+    let tid = match paged_view {
+        store::PagedView::List => "list-load-more",
+        store::PagedView::Bundle => "bundle-load-more",
+    };
+
+    view().child(dynamic(move || {
+        if s.search_active.get() || s.next_cursor.with(|n| n.is_none()) {
+            return None;
+        }
+        if s.loading_more.get() {
+            return Some(
+                view()
+                    .py(px(12.0))
+                    .items_center()
+                    .justify_center()
+                    .test_id(tid)
+                    .child(
+                        text("Loading older mail…")
+                            .text_size(px(12.0))
+                            .text_color(Colors::muted()),
+                    )
+                    .into_element(),
+            );
+        }
+        let err = s.more_error.get();
+        Some(
+            view()
+                .py(px(10.0))
+                .gap(px(6.0))
+                .items_center()
+                .justify_center()
+                .when_some(err, |v, msg| {
+                    v.child(
+                        text(msg)
+                            .px(px(12.0))
+                            .text_size(px(11.5))
+                            .text_color(Colors::muted()),
+                    )
+                })
+                .child(
+                    view()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .cursor(Cursor::Pointer)
+                        .test_id(tid)
+                        .role(AccessibilityRole::Button)
+                        .hover(|st| st.bg(Colors::hover()))
+                        .active(|st| st.bg(Colors::pressed()))
+                        .on_press(move || store::load_more_mail(paged_view, true))
+                        .child(
+                            text("Load older mail")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::accent()),
+                        ),
+                )
+                .into_element(),
+        )
+    }))
+}
 fn empty_state(title: &'static str, detail: impl Into<SharedString>) -> View {
     let detail: SharedString = detail.into();
     view()

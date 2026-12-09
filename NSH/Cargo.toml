@@ -18,29 +18,29 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 log = "0.4"
 mailstream = { path = "../FFI", default-features = false }
 mailstream-engine = { path = "../Engine" }
-nsh-base = { version = "0.8.1", default-features = false }
-nsh-core = { version = "0.8.1", default-features = false, features = ["svg"] }
+nsh-base = { version = "0.9", default-features = false }
+nsh-core = { version = "0.9", default-features = false, features = ["svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
-nsh-platform-macos = { version = "0.8.1", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.8.1", default-features = false, features = ["svg"] }
+nsh-platform-linux = { version = "0.9", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.8.1", default-features = false, features = ["svg"] }
+nsh-platform-windows = { version = "0.9", default-features = false, features = ["svg"] }
 
 [dev-dependencies]
 mailstream-engine = { path = "../Engine", features = ["shots"] }
-nsh-engine = { version = "0.8.1", default-features = false }
-nsh-testing = { version = "0.8.1", default-features = false }
+nsh-engine = { version = "0.9", default-features = false }
+nsh-testing = { version = "0.9", default-features = false }
 
 [[test]]
 name = "app"

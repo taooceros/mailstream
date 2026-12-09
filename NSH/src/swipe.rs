@@ -82,6 +82,14 @@ pub fn page_spring(velocity: Option<f32>) -> Spring {
     s
 }
 
+/// Snappy critically damped spring for dismissing a page off-screen (220 ms response):
+/// carries release velocity naturally while clearing the viewport edge in ~160–260 ms.
+pub fn dismiss_spring(velocity: Option<f32>) -> Spring {
+    let mut s = Spring::new(220.0).damping_ratio(1.0);
+    s.velocity = velocity;
+    s
+}
+
 /// Critically damped drawer spring matching `GPUI::design::motion::DRAWER` (280 ms response).
 pub fn drawer_spring(velocity: Option<f32>) -> Spring {
     let mut s = Spring::new(280.0).damping_ratio(1.0);
@@ -96,6 +104,48 @@ pub fn row_spring(velocity: Option<f32>) -> Spring {
     s
 }
 
+/// Computes when a critically damped spring (`response_ms`) moving from `from` to `to` with
+/// initial `velocity` (pt/s) visually clears the edge: either crossing `to` (fast flick) or
+/// coming within `4.0 pt` of `to` (already past the island's rounded rim).
+///
+/// NSH's `AnimationEnd` waits for `REST_DISPLACEMENT = 0.001` & `REST_VELOCITY = 0.001` (~900–1100ms
+/// for a 600pt page slide, ~700ms AFTER the page is already off-screen). Closing at visual arrival
+/// makes page/drawer dismissal feel immediate (~140–260ms) while the native 120Hz spring glides smoothly.
+pub fn spring_dismiss_duration(from: f32, to: f32, velocity: f32, response_ms: f32) -> Duration {
+    let x0 = from - to;
+    if x0.abs() <= 4.0 {
+        return Duration::from_millis(16);
+    }
+    let response_s = (response_ms / 1000.0).max(0.05);
+    let omega = std::f32::consts::TAU / response_s;
+    let v0 = if velocity.is_finite() { velocity } else { 0.0 };
+    let c2 = v0 + omega * x0;
+    const STEP_S: f32 = 0.004;
+    const MAX_S: f32 = 0.28;
+    let mut t = STEP_S;
+    while t < MAX_S {
+        let decay = (-omega * t).exp();
+        let x = (x0 + c2 * t) * decay;
+        // Arrived once it crosses `to` (fast flick) or is within 4pt of clearing the viewport edge.
+        if x * x0 <= 0.0 || x.abs() <= 4.0 {
+            return Duration::from_secs_f32(t.max(0.04));
+        }
+        t += STEP_S;
+    }
+    Duration::from_secs_f32(MAX_S)
+}
+
+/// Live swipe lifecycle reported by [`swipe_back_page_with_progress`] so wide split layouts
+/// (e.g. `mail_workspace`) can expand the underlying Inbox immediately without per-frame reflow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SwipeProgress {
+    /// Resting in place (`offset == 0`).
+    Idle,
+    /// Actively dragged/swiped by trackpad or mouse.
+    Dragging(f32),
+    /// Released past threshold or flicked: gliding off-screen to dismiss.
+    Dismissing,
+}
 /// Result of feeding one input sample to [`BackSwipe`] or [`MouseDrag`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
@@ -847,9 +897,12 @@ pub fn close_compact_drawer() {
     }
     let next_epoch = d.epoch.get_untracked().wrapping_add(1);
     d.epoch.set(next_epoch);
-    let end = d.x.spring(-DRAWER_WIDTH, drawer_spring(None));
+    let _ = d.x.spring(-DRAWER_WIDTH, drawer_spring(None));
+    let wait = spring_dismiss_duration(0.0, -DRAWER_WIDTH, 0.0, 280.0);
     spawn(async move {
-        if end.await && d.epoch.get_untracked() == next_epoch {
+        timer(wait).await;
+        if d.epoch.get_untracked() == next_epoch {
+            d.x.stop();
             d.visible.set(false);
         }
     });
@@ -871,9 +924,12 @@ fn settle_drawer_animation(d: DrawerState, pos: f32, velocity: f32, started_open
         d.visible.set(true);
         let _ = d.x.spring(0.0, drawer_spring(Some(velocity)));
     } else {
-        let end = d.x.spring(-DRAWER_WIDTH, drawer_spring(Some(velocity)));
+        let _ = d.x.spring(-DRAWER_WIDTH, drawer_spring(Some(velocity)));
+        let wait = spring_dismiss_duration(pos, -DRAWER_WIDTH, velocity, 280.0);
         spawn(async move {
-            if end.await && d.epoch.get_untracked() == next_epoch {
+            timer(wait).await;
+            if d.epoch.get_untracked() == next_epoch {
+                d.x.stop();
                 d.visible.set(false);
             }
         });
@@ -1034,14 +1090,36 @@ fn is_blocking_overlay(id: &str) -> bool {
 // MARK: - Reusable Swipe-Back Page Container
 
 /// Wraps a dismissible page/layer (Reader, Smart Bundle, Search view, Chat timeline, Calendar
-/// event detail) with unified two-finger trackpad swipe (`on_wheel`) and horizontal mouse/touch
-/// drag (`pan_values` + `PanActivation::direction(PanDirection::Right)`), driving a native 120Hz
-/// `AnimatedValue` + `Spring` (`PAGE` 300ms).
+/// event detail) with unified two-finger trackpad swipe (`on_wheel` / AppKit local monitor) and
+/// horizontal mouse/touch drag (`pan_values` + `PanActivation::direction(PanDirection::Right)`),
+/// driving a native 120Hz `AnimatedValue` + `Spring` (`PAGE` 300ms).
 pub fn swipe_back_page(
     test_id: &'static str,
     enabled: impl Fn() -> bool + Copy + 'static,
     width_hint: impl Fn() -> f32 + Copy + 'static,
     open_from_right: bool,
+    on_close: impl Fn() + Clone + 'static,
+    child: impl IntoElement,
+) -> View {
+    swipe_back_page_with_progress(
+        test_id,
+        enabled,
+        width_hint,
+        open_from_right,
+        |_| {},
+        on_close,
+        child,
+    )
+}
+
+/// Like [`swipe_back_page`], also notifying `on_progress` as gestures begin, drag, dismiss, or
+/// settle back to rest so the underlying split pane can expand live underneath the sliding page.
+pub fn swipe_back_page_with_progress(
+    test_id: &'static str,
+    enabled: impl Fn() -> bool + Copy + 'static,
+    width_hint: impl Fn() -> f32 + Copy + 'static,
+    open_from_right: bool,
+    on_progress: impl Fn(SwipeProgress) + Clone + 'static,
     on_close: impl Fn() + Clone + 'static,
     child: impl IntoElement,
 ) -> View {
@@ -1066,6 +1144,7 @@ pub fn swipe_back_page(
         let measured_width = measured_width.clone();
         let closing_gen = closing_gen.clone();
         let on_close = on_close.clone();
+        let on_progress = on_progress.clone();
         move |pos: f32, velocity: f32| {
             let width = measured_width.get().max(1.0);
             let pos = pos.clamp(-width, width);
@@ -1073,28 +1152,44 @@ pub fn swipe_back_page(
             let epoch = closing_gen.get().wrapping_add(1);
             closing_gen.set(epoch);
             if dismiss {
+                on_progress(SwipeProgress::Dismissing);
                 let dest = if target < 0.0 {
                     target.min(-width)
                 } else {
                     target.max(width)
                 };
-                let end = offset.spring(dest, page_spring(Some(velocity)));
+                let _ = offset.spring(dest, dismiss_spring(Some(velocity)));
+                let wait = spring_dismiss_duration(pos, dest, velocity, 220.0);
                 let on_close = on_close.clone();
+                let on_progress = on_progress.clone();
                 let closing_gen = closing_gen.clone();
                 spawn(async move {
-                    if end.await && closing_gen.get() == epoch {
+                    timer(wait).await;
+                    if closing_gen.get() == epoch {
+                        offset.stop();
                         on_close();
+                        on_progress(SwipeProgress::Idle);
                         offset.set(0.0);
                     }
                 });
             } else {
                 let _ = offset.spring(0.0, page_spring(Some(velocity)));
+                let wait = spring_dismiss_duration(pos, 0.0, velocity, 300.0);
+                let on_progress = on_progress.clone();
+                let closing_gen = closing_gen.clone();
+                spawn(async move {
+                    timer(wait).await;
+                    if closing_gen.get() == epoch {
+                        on_progress(SwipeProgress::Idle);
+                    }
+                });
             }
         }
     };
 
     let finish_trackpad = finish_settle.clone();
     let closing_gen_trackpad = closing_gen.clone();
+    let progress_trackpad = on_progress.clone();
     let trackpad_width = register_trackpad_target(
         test_id.to_owned(),
         SwipeKind::Page,
@@ -1103,13 +1198,24 @@ pub fn swipe_back_page(
         move |cmd| match cmd {
             TrackpadCommand::Drag(x) => {
                 closing_gen_trackpad.set(closing_gen_trackpad.get().wrapping_add(1));
+                progress_trackpad(SwipeProgress::Dragging(x));
                 offset.set(x);
             }
             TrackpadCommand::Release { offset: pos, velocity } => {
                 finish_trackpad(pos, velocity);
             }
             TrackpadCommand::Cancel => {
+                let epoch = closing_gen_trackpad.get().wrapping_add(1);
+                closing_gen_trackpad.set(epoch);
                 let _ = offset.spring(0.0, page_spring(None));
+                let progress = progress_trackpad.clone();
+                let closing_gen = closing_gen_trackpad.clone();
+                spawn(async move {
+                    timer(Duration::from_millis(240)).await;
+                    if closing_gen.get() == epoch {
+                        progress(SwipeProgress::Idle);
+                    }
+                });
             }
         },
     );
@@ -1119,6 +1225,10 @@ pub fn swipe_back_page(
     let wheel_for_pan_start = wheel_swipe.clone();
     let wheel_gen_for_pan_start = wheel_gen.clone();
     let closing_gen_for_pan = closing_gen.clone();
+    let closing_gen_for_pan_end = closing_gen.clone();
+    let progress_for_pan_start = on_progress.clone();
+    let progress_for_pan_end = on_progress.clone();
+    let progress_for_wheel = on_progress;
     let width_for_layout = measured_width.clone();
 
     view()
@@ -1145,14 +1255,26 @@ pub fn swipe_back_page(
             wheel_gen_for_pan_start.set(wheel_gen_for_pan_start.get().wrapping_add(1));
             closing_gen_for_pan.set(closing_gen_for_pan.get().wrapping_add(1));
             offset.stop();
+            progress_for_pan_start(SwipeProgress::Dragging(8.0));
         })
         .on_pan_end(move |e: &PanEvent| {
             if !enabled() {
                 offset.set(0.0);
+                progress_for_pan_end(SwipeProgress::Idle);
                 return;
             }
             if e.cancelled {
+                let epoch = closing_gen_for_pan_end.get().wrapping_add(1);
+                closing_gen_for_pan_end.set(epoch);
                 let _ = offset.spring(0.0, page_spring(None));
+                let progress = progress_for_pan_end.clone();
+                let closing_gen = closing_gen_for_pan_end.clone();
+                spawn(async move {
+                    timer(Duration::from_millis(240)).await;
+                    if closing_gen.get() == epoch {
+                        progress(SwipeProgress::Idle);
+                    }
+                });
                 return;
             }
             let pos = e.value_x.unwrap_or(e.translation.x.0).max(0.0);
@@ -1177,6 +1299,7 @@ pub fn swipe_back_page(
                     match step {
                         Step::Drag(x) => {
                             closing_gen.set(closing_gen.get().wrapping_add(1));
+                            progress_for_wheel(SwipeProgress::Dragging(x));
                             offset.set(x);
                             let epoch = wheel_gen.get().wrapping_add(1);
                             wheel_gen.set(epoch);
@@ -1200,6 +1323,7 @@ pub fn swipe_back_page(
                         }
                         Step::Cancel(_) => {
                             let _ = offset.spring(0.0, page_spring(None));
+                            progress_for_wheel(SwipeProgress::Idle);
                         }
                         Step::Pass | Step::Consume => {}
                     }
@@ -2818,5 +2942,26 @@ mod tests {
             }
             other => panic!("expected Release, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod spring_arrival_tests {
+    use super::*;
+
+    #[test]
+    fn brisk_flick_dismisses_rapidly_instead_of_waiting_for_subpixel_rest() {
+        // Brisk two-finger flick on a 650pt reader (~100pt travel, 1800 pt/s velocity).
+        let dur = spring_dismiss_duration(100.0, 650.0, 1800.0, 220.0);
+        assert!(
+            dur <= Duration::from_millis(260),
+            "brisk flick should clear edge quickly, got {dur:?}"
+        );
+        // Drag past 1/3 with zero release velocity still settles well under 290ms (vs ~950ms).
+        let slow = spring_dismiss_duration(260.0, 650.0, 0.0, 220.0);
+        assert!(
+            slow <= Duration::from_millis(290),
+            "slow release should settle promptly, got {slow:?}"
+        );
     }
 }

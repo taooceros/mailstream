@@ -104,7 +104,20 @@ fn swipe_gestures_close_reader_bundle_search_chat_and_calendar() {
         .expect("drag reader right to close");
     app.wait_for_gone("id:reader-swipe", Duration::from_secs(2))
         .expect("reader should close after rightward drag past 1/3 width");
-
+    // Fast settle check: post-release reader dismiss must complete well under 450ms (not wait ~1s for subpixel spring rest).
+    app.press("Native Shell prototype review & Friday demo")
+        .expect("reopen thread for timing check");
+    app.wait_for("nsh-architecture.pdf").expect("reader reopens");
+    app.drag("id:reader-swipe", point(px(320.0), px(0.0)), DragOptions::default())
+        .expect("drag reader right to close (timed)");
+    let after_release = std::time::Instant::now();
+    app.wait_for_gone("id:reader-swipe", Duration::from_millis(450))
+        .expect("reader should close promptly after release without stalling ~1s");
+    assert!(
+        after_release.elapsed() < Duration::from_millis(450),
+        "post-release reader dismiss took too long: {:?}",
+        after_release.elapsed()
+    );
     // 2. Reader swipe-back via two-finger trackpad horizontal wheel swipe
     app.press("Native Shell prototype review & Friday demo")
         .expect("reopen thread");
@@ -357,6 +370,26 @@ fn multi_select_context_menu_tags_split_shortcuts_and_sidebar_folding() {
         "sidebar sync status footer renders"
     );
     app.wait_for("Design Reviews").expect("account folder visible initially");
+    // Mailstream's own internal / AI-synced labels must NEVER be shown as sidebar folders.
+    for forbidden in [
+        "Mailstream",
+        "Mailstream/Finance",
+        "Mailstream/Engineering",
+        "People",
+        "Notifications",
+        "Newsletters",
+        "Invitations",
+        "Waiting on you",
+    ] {
+        let in_sidebar = app
+            .screen()
+            .layout(&format!("id:sidebar >> {forbidden}"))
+            .unwrap_or(None);
+        assert!(
+            in_sidebar.is_none(),
+            "Mailstream internal tag `{forbidden}` should not appear as a sidebar folder"
+        );
+    }
     app.press("id:account-toggle-0").expect("collapse Personal account");
     assert!(
         !app.screen().texts().iter().any(|t| *t == "Design Reviews"),
@@ -864,7 +897,7 @@ fn calendar_agenda_day_week_rsvp_editor_and_shared_calendars() {
     app.type_text("id:side-add-calendar-input", "alex@northwind.example")
         .expect("type shared calendar email");
     app.press("id:side-add-calendar-confirm").expect("submit Add calendar");
-    app.wait_for("alex@northwind.example")
+    app.wait_for("id:side-remove-btn-alex@northwind.example")
         .expect("added shared calendar appears in sidebar");
 
     app.press("id:side-remove-btn-alex@northwind.example")

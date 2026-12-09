@@ -298,6 +298,15 @@ fn write_mail(db: &MailCache, cache_dir: &Path) {
         parse(json!({ "account": GMAIL, "id": "SPAM", "name": "Spam", "role": "junk" })),
         parse(json!({ "account": GMAIL, "id": "TRASH", "name": "Trash", "role": "trash" })),
         parse(json!({ "account": GMAIL, "id": "Design Reviews", "name": "Design Reviews", "role": "other", "unread": 1, "total": 2 })),
+        // Mailstream's own synced AI category / waiting / topic labels — must be filtered out of sidebar folders.
+        parse(json!({ "account": GMAIL, "id": "Label_ms_root", "name": "Mailstream", "role": "other" })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_fin", "name": "Mailstream/Finance", "role": "other", "unread": 2, "total": 5 })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_work", "name": "Mailstream/Engineering", "role": "other", "unread": 1, "total": 3 })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_people", "name": "People", "role": "other" })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_notif", "name": "Notifications", "role": "other" })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_news", "name": "Newsletters", "role": "other" })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_inv", "name": "Invitations", "role": "other" })),
+        parse(json!({ "account": GMAIL, "id": "Label_ms_wait", "name": "Waiting on you", "role": "other" })),
     ];
     db.save_mailboxes(&gmail_boxes, GMAIL);
 

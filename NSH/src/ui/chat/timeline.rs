@@ -29,7 +29,7 @@ fn copy_text(content: String) {
         return;
     }
     store::spawn_app(async move {
-        let _ = set_clipboard(content).await;
+        let _ = set_clipboard_text(content).await;
         store::show_toast("Copied", None, false);
     });
 }

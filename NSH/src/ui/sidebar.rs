@@ -22,6 +22,31 @@ const UNIFIED_ROLES: [MailboxRole; 7] = [
     MailboxRole::Junk,
     MailboxRole::Trash,
 ];
+/// Returns `true` for Mailstream's own internal / AI-synced labels (`People`, `Notifications`,
+/// `Newsletters`, `Invitations`, `Waiting on you`, `Mailstream`, and `Mailstream/<topic>`),
+/// matching `Engine/src/tagsync.rs`. These are Mailstream tags rather than user mail folders
+/// and must never be listed as folders in the sidebar.
+pub fn is_mailstream_tag_label(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("Mailstream") {
+        return true;
+    }
+    const TOPIC_PREFIX: &str = "Mailstream/";
+    if trimmed
+        .get(..TOPIC_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TOPIC_PREFIX))
+    {
+        return true;
+    }
+    const MANAGED: [&str; 5] = [
+        "People",
+        "Notifications",
+        "Newsletters",
+        "Invitations",
+        "Waiting on you",
+    ];
+    MANAGED.iter().any(|m| trimmed.eq_ignore_ascii_case(m))
+}
 
 #[derive(Clone)]
 struct SidebarUiState {
@@ -109,6 +134,7 @@ pub fn sidebar() -> View {
     view()
         .w(px(220.0))
         .flex_shrink_0()
+        .test_id("sidebar")
         // Top draggable band aligned with macOS traffic lights + sidebar collapse button
         .child(
             view()
@@ -209,13 +235,10 @@ pub fn sidebar() -> View {
                                 .cloned()
                                 .unwrap_or_default()
                                 .into_iter()
-                                .filter(|b| {
-                                    matches!(
-                                        b.role,
-                                        MailboxRole::Inbox
-                                            | MailboxRole::Other
-                                            | MailboxRole::Important
-                                    )
+                                .filter(|b| match b.role {
+                                    MailboxRole::Inbox | MailboxRole::Important => true,
+                                    MailboxRole::Other => !is_mailstream_tag_label(&b.name),
+                                    _ => false,
                                 })
                                 .collect();
 
@@ -866,4 +889,45 @@ fn badge_pill(count: u32) -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(Colors::muted()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_mailstream_tag_label;
+
+    #[test]
+    fn filters_mailstream_internal_and_ai_synced_tags_only() {
+        for internal in [
+            "Mailstream",
+            "mailstream",
+            "Mailstream/Finance",
+            "mailstream/Work",
+            "Mailstream/Receipts/2026",
+            "People",
+            "people",
+            "Notifications",
+            "Newsletters",
+            "Invitations",
+            "Waiting on you",
+            "WAITING ON YOU",
+        ] {
+            assert!(
+                is_mailstream_tag_label(internal),
+                "expected `{internal}` to be hidden as a Mailstream tag"
+            );
+        }
+        for user_folder in [
+            "Design Reviews",
+            "Receipts",
+            "Work",
+            "Projects/2026",
+            "Mailstream Notes",
+            "Important",
+        ] {
+            assert!(
+                !is_mailstream_tag_label(user_folder),
+                "expected user folder `{user_folder}` to remain visible"
+            );
+        }
+    }
 }
