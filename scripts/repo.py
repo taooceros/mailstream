@@ -9,19 +9,40 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# C build scripts (ring, simsimd) rebuild, and everything above them with them, whenever one of
-# these differs from the build being reused. Shells pick them up unevenly (the warm build of
-# 11-09 had SDKROOT and CPATH, agents' shells don't: every checkout rebuilt 15 crates twice,
-# MS-159); on macOS the C compiler finds the SDK through xcrun without them. Elsewhere (nix on
-# Linux) the toolchain needs them, so they stay.
+# C build scripts (ring, simsimd) and Metal shader builds (gpui-fast-apple) record
+# `rerun-if-env-changed=SDKROOT` (and CPATH / C_INCLUDE_PATH / CPLUS_INCLUDE_PATH / LIBRARY_PATH)
+# in Cargo's fingerprint. Agents' shells leave them unset, and on macOS `rustc`, the `cc` crate,
+# `xcrun --sdk macosx` and `swift` all resolve the active Xcode macOS SDK automatically when
+# SDKROOT is unset. Apple's `/usr/bin/python3` shim injects CommandLineTools's `SDKROOT`, `CPATH`
+# and `LIBRARY_PATH` whenever SDKROOT is unset (which on macOS beta CLT can point at an SDK
+# Xcode's ld/swiftc rejects, MS-485). Dropping DRIFTING here and undoing the shim's injection in
+# `scripts/build-budget.py` keeps warm builds, script builds and bare checkout `cargo` commands on
+# the same SDK environment without triggering C/sys crate rebuilds (MS-159, MS-485). Elsewhere
+# (nix on Linux) the toolchain needs them, so they stay.
 DRIFTING = ["SDKROOT", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH"]
+
+
+def macos_sdk():
+    """Active Xcode/toolchain macOS SDK path via `xcrun --sdk macosx --show-sdk-path`, ignoring
+    any ambient SDKROOT (such as `/usr/bin/python3`'s CommandLineTools fallback, MS-485).
+    Returns None off macOS or if xcrun fails."""
+    if sys.platform != "darwin":
+        return None
+    env = {k: v for k, v in os.environ.items() if k != "SDKROOT"}
+    try:
+        sdk = subprocess.run(
+            ["xcrun", "--sdk", "macosx", "--show-sdk-path"],
+            check=True, text=True, capture_output=True, env=env,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return sdk or None
 
 
 def build_env(**extra):
     """os.environ for a cargo build, without DRIFTING on macOS, plus `extra`."""
     drop = DRIFTING if sys.platform == "darwin" else []
     return {**{k: v for k, v in os.environ.items() if k not in drop}, **extra}
-
 
 def capped(argv):
     """argv run under the machine's compile limit (`scripts/capped`, MS-268); unchanged on Windows,

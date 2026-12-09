@@ -6,12 +6,13 @@ Cargo.toml's) into `target/`, in every configuration the scripts and agents buil
 unifies dependencies' features per build, over the packages it selects, so each configuration is
 built the way its users run it: the release engine, command line and Apple Intelligence tagger
 (`CONFIG=release scripts/ffi.py`); on the Mac every member's tests (`cargo test -p MEMBER
---no-run`, as `cargo test` in its folder) and GPUI in release (install.sh, bench.sh), release
-with `shots` (shots.py) and debug (GPUI/run.sh; MS-273); on Linux the engine's tests and, in
-`devenv shell` as install-linux.py and shots.py build it, GPUI in release and release with
-`shots` (MS-294). Flutter is paused (MS-300): neither its Dart bindings nor their
-generator (`FFI/bindgen`) are built. A crate added to the workspace gets its tests warmed with
-no change here; a new build configuration (a feature, a profile) is a new step.
+--no-run`, as `cargo test` in its folder), NSH in release, debug and seed tests (MS-482, MS-485),
+and GPUI in release (install.sh, bench.sh), release with `shots` (shots.py) and debug
+(GPUI/run.sh; MS-273); on Linux the engine's tests and, in `devenv shell` as install-linux.py and
+shots.py build it, GPUI in release and release with `shots` (MS-294). Flutter is paused (MS-300):
+neither its Dart bindings nor their generator (`FFI/bindgen`) are built. A crate added to the
+workspace gets its tests warmed with no change here; a new build configuration (a feature, a profile)
+is a new step.
 Crate-level `*/target` folders, from before the workspace, are deleted. On the Mac it first
 installs main's compile budget (`scripts/build-budget.py install`, MS-260). It builds without the
 toolchain variables scripts/repo.py drops on macOS (SDKROOT, CPATH, …): agents' shells don't set
@@ -26,9 +27,10 @@ dependencies' artifacts change only with INPUTS below and the toolchain; their d
 STAMP after each build (failed steps included: the dependencies are built before a member fails),
 and a run whose digest matches, within MAX_AGE of that build, only moves the source. MAX_AGE
 bounds how stale the repo's own crates get (and anything INPUTS misses, such as the shell's
-environment). --force builds anyway; so does a missing STAMP (a deleted `target/`).
+environment). --force builds anyway; --clean wipes target/ contents before rebuilding (implies
+--force); so does a missing STAMP (a deleted `target/`).
 
-Usage: python3 scripts/warm-build.py [--force] [--allow CHECKOUT ...]
+Usage: python3 scripts/warm-build.py [--force] [--clean] [--allow CHECKOUT ...]
 
 Runs only in the default checkout, with no source changes there. It fetches `main` and moves the
 default checkout's empty working-copy change onto it, always; then it builds only while every
@@ -42,6 +44,7 @@ checkout's source for its run and locks it again when it ends, failed or not
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -50,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from repo import ROOT, build_env, capped, checkouts_of, is_default_checkout, jj  # noqa: E402
+from repo import ROOT, build_env, capped, checkouts_of, is_default_checkout, jj, macos_sdk  # noqa: E402
 from checkout import frozen  # noqa: E402
 import source_lock  # noqa: E402
 
@@ -63,7 +66,8 @@ MAX_AGE = 12 * 3600
 # environment in repo.py, the Turso version in turso.sh).
 INPUTS = ('Cargo.lock | glob:"**/Cargo.toml" | glob:"**/build.rs" | .cargo | Engine/vendor | '
           'GPUI/vendor | glob:"devenv.*" | glob:"rust-toolchain*" | scripts/warm-build.py | '
-          'scripts/repo.py | scripts/ffi.py | scripts/turso.sh')
+          'scripts/repo.py | scripts/ffi.py | scripts/turso.sh | scripts/build-budget.py | '
+          'scripts/capped')
 
 
 def fail(message):
@@ -86,8 +90,9 @@ def inputs_digest():
         digest.update(name.encode() + b"\0" + (ROOT / name).read_bytes() + b"\0")
     for tool in (["rustc", "-vV"], ["cargo", "-V"]):
         digest.update(subprocess.run(tool, cwd=ROOT, check=True, capture_output=True).stdout)
+    if sdk := macos_sdk():
+        digest.update(b"macos-sdk\0" + sdk.encode() + b"\0")
     return digest.hexdigest()
-
 
 def still_warm(digest):
     """The last build's stamp when it serves `digest`, else None."""
@@ -105,7 +110,10 @@ def main():
                         help="an open checkout that builds nothing and may stay open")
     parser.add_argument("--force", action="store_true",
                         help="build even when no input changed since the last build")
+    parser.add_argument("--clean", action="store_true",
+                        help="wipe target/ contents before rebuilding (implies --force)")
     args = parser.parse_args()
+    force = args.force or args.clean
     allowed = set(args.allow)
 
     if not is_default_checkout():
@@ -124,9 +132,15 @@ def main():
         # are never locked.
         for path in OUTPUT:
             (ROOT / path).mkdir(exist_ok=True)
+        self_files = ("scripts/warm-build.py", "scripts/repo.py")
+        before_scripts = {p: (ROOT / p).read_bytes() for p in self_files}
         update_source()
+        if any((ROOT / p).read_bytes() != data for p, data in before_scripts.items()):
+            if locked:
+                source_lock.lock()
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
         digest = inputs_digest()
-        if not args.force and (stamp := still_warm(digest)):
+        if not force and (stamp := still_warm(digest)):
             hours = (time.time() - stamp["built"]) / 3600
             print(f"Moved the source to main; the warm build of {stamp['revision']} ({hours:.1f} h "
                   "ago) still serves it: no dependency input changed, nothing built", flush=True)
@@ -135,10 +149,16 @@ def main():
             fail("moved the source to main but built nothing: checkouts that read the build "
                  "folders live are open: " + ", ".join(blocking) + " (run it again once they are "
                  "removed, or --allow one that builds nothing)")
+        if args.clean:
+            clean_target()
         remove_stale()
-        failed = build([c["name"] for c in open_now])
+        failed, any_cargo_ok = build([c["name"] for c in open_now])
         revision = jj("log", "--no-graph", "-r", "@-", "-T", "commit_id.short()")
-        STAMP.write_text(json.dumps({"revision": revision, "inputs": digest, "built": time.time()}))
+        if any_cargo_ok:
+            stamp_data = {"revision": revision, "inputs": digest, "built": time.time()}
+            if failed:
+                stamp_data["failed"] = failed
+            STAMP.write_text(json.dumps(stamp_data))
         if failed:
             fail("these steps failed (the others are warm): " + ", ".join(failed))
     finally:
@@ -157,6 +177,22 @@ def update_source():
         fail("the default checkout's working copy is not on a revision of main")
     if jj("log", "--no-graph", "-r", "@-", "-T", "commit_id") != jj("log", "--no-graph", "-r", "main", "-T", "commit_id"):
         jj("new", "main")
+
+
+def clean_target():
+    """Empties the workspace `target/` folder (keeping `target/` itself and `.turso/`) so a
+    warm build starts free of accumulated stale hashes; open frozen checkouts hold independent
+    copy-on-write clones and are unaffected (MS-485)."""
+    target = ROOT / "target"
+    if not target.is_dir():
+        return
+    before = size("target")
+    for entry in list(target.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    print(f"Cleaned target/ (was {before})", flush=True)
 
 
 def remove_stale():
@@ -208,6 +244,7 @@ def build(open_before):
                   for member in members()]
         # NSH (primary, MS-482) and GPUI as their scripts build them (MS-273).
         steps += [
+            ("NSH seed tests", capped(["cargo", "test", "-p", "mailstream-nsh", "--features", "seed", "--no-run"]), {}),
             ("NSH release", capped([*nsh, "-p", "mailstream-engine", "--bin", "mailstream-nsh", "--bin", "mailstream", "--release"]), {}),
             ("NSH debug", capped(nsh), {}),
             ("GPUI release", capped([*gpui, "-p", "mailstream-engine", "--bin", "mailstream-gpui", "--bin", "mailstream", "--release"]), {}),
@@ -240,8 +277,9 @@ def build(open_before):
     if opened := [c["name"] for c in checkouts_of(ROOT) if c["name"] not in open_before]:
         print("warm-build: checkouts opened during the build and may hold half-built output: " +
               ", ".join(opened), file=sys.stderr)
-    return failed
-
+    cargo_steps = [name for name, _, _ in steps if name != "turso.sh"]
+    any_cargo_ok = any(name not in failed for name in cargo_steps)
+    return failed, any_cargo_ok
 
 try:
     main()

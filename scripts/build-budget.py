@@ -81,6 +81,55 @@ CARGO_CONFIG = Path.home() / ".cargo/config.toml"
 # Set for a job's command: rustc and `run` under it share that job.
 HELD = "BUILD_BUDGET_JOB"
 ON_MAC = sys.platform == "darwin"
+# Apple's `/usr/bin/python3` shim injects CommandLineTools's `SDKROOT`, `CPATH=/usr/local/include`
+# and `LIBRARY_PATH=/usr/local/lib` whenever `SDKROOT` is unset. When full Xcode is selected,
+# CommandLineTools's SDK can be a newer macOS beta SDK that Xcode's linker/swiftc rejects (MS-485).
+CLT_PREFIX = "/Library/Developer/CommandLineTools/"
+SHIM_SDKROOT = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+DRIFTING_MACOS = ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH")
+
+
+def active_developer_dir():
+    """Active Xcode developer dir on macOS without spawning a subprocess when possible."""
+    if dev := os.environ.get("DEVELOPER_DIR"):
+        return dev
+    link = Path("/var/db/xcode_select_link")
+    try:
+        if link.is_symlink():
+            return str(link.resolve())
+    except OSError:
+        pass
+    try:
+        return subprocess.run(
+            ["xcode-select", "-p"], check=True, text=True, capture_output=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
+def sanitize_macos_env(env, *, drop_drifting=False):
+    """Undoes Apple `/usr/bin/python3` shim's CommandLineTools SDKROOT/CPATH/LIBRARY_PATH
+    injection when full Xcode is selected (MS-485). With `drop_drifting=True` (for Cargo
+    drivers), drops macOS drifting toolchain vars so Cargo fingerprints match bare shells."""
+    if not ON_MAC:
+        return dict(env)
+    cleaned = dict(env)
+    sdk = cleaned.get("SDKROOT", "")
+    if sdk.startswith(CLT_PREFIX) and not active_developer_dir().startswith(CLT_PREFIX):
+        cleaned.pop("SDKROOT", None)
+        if sdk == SHIM_SDKROOT:
+            if cleaned.get("CPATH") == "/usr/local/include":
+                cleaned.pop("CPATH", None)
+            if cleaned.get("LIBRARY_PATH") == "/usr/local/lib":
+                cleaned.pop("LIBRARY_PATH", None)
+    if drop_drifting:
+        # Drop only macOS/CommandLineTools SDKROOT so explicit cross-SDK overrides (e.g. iOS) stay.
+        cur_sdk = cleaned.get("SDKROOT", "")
+        if not cur_sdk or "macosx" in cur_sdk.lower() or cur_sdk.startswith(CLT_PREFIX):
+            cleaned.pop("SDKROOT", None)
+        for var in DRIFTING_MACOS:
+            cleaned.pop(var, None)
+    return cleaned
 
 # Compile processes, counted wherever they run; everything under a driver counts too.
 COMPILERS = {
@@ -496,7 +545,7 @@ class Governor:
 
 def run_job(command, key, default, cpus, label, env=None, jobserver=False):
     """Runs command as one job and returns its exit status."""
-    env = dict(env or os.environ)
+    env = dict(os.environ if env is None else env)
     if not ON_MAC or env.get(HELD):
         return subprocess.run(command, env=env).returncode
     holder, slots = admit(key, estimate(key, default), cpus, label)
@@ -544,16 +593,16 @@ def arg_value(argv, flag):
 
 def rustc_wrapper(argv):
     """argv: rustc and its arguments, as cargo passes them to a rustc wrapper."""
+    env = sanitize_macos_env(os.environ)
     nxt = NEXT.read_text().strip() if NEXT.exists() else ""
     command = ([nxt] if nxt else []) + argv
     crate = arg_value(argv, "--crate-name")
-    if not ON_MAC or crate in (None, "___") or os.environ.get(HELD):
-        os.execvp(command[0], command)  # version and target probes, other machines, nested jobs
+    if not ON_MAC or crate in (None, "___") or env.get(HELD):
+        os.execvpe(command[0], command, env)  # version and target probes, other machines, nested jobs
     opt = next((a.split("=", 1)[1] for a in argv if a.removeprefix("-C").startswith("opt-level=")), "0")
     kind = "test" if "--test" in argv else arg_value(argv, "--crate-type") or "bin"
     key = f"rustc:{crate}:{kind}:O{opt}"
-    exit_like(run_job(command, key, DEFAULT_RUSTC, 1, f"rustc {crate}", jobserver=True))
-
+    exit_like(run_job(command, key, DEFAULT_RUSTC, 1, f"rustc {crate}", env=env, jobserver=True))
 
 JOB_CPUS = 4  # slots a `run` job holds, and the parallelism it passes on
 
@@ -588,17 +637,17 @@ def run_command(command):
     scripts that build) runs at once, every rustc under it in the budget through the wrapper,
     named in the environment as well so a checkout's own .cargo/config.toml can't turn it off.
     Inside a job everything runs at once, so nested calls never wait on themselves."""
-    if not ON_MAC or os.environ.get(HELD):
-        os.execvp(command[0], command)
+    env = sanitize_macos_env(os.environ, drop_drifting=(Path(command[0]).name == "cargo"))
+    if not ON_MAC or env.get(HELD):
+        os.execvpe(command[0], command, env)
     wrapper = INSTALLED / WRAPPER_NAME
     if not wrapper.exists():
         install()
     key, command = compile_job(command)
     if key is None:
-        os.environ["CARGO_BUILD_RUSTC_WRAPPER"] = str(wrapper)
-        os.execvp(command[0], command)
-    exit_like(run_job(command, f"run:{key}", DEFAULT_RUN, JOB_CPUS, key))
-
+        env["CARGO_BUILD_RUSTC_WRAPPER"] = str(wrapper)
+        os.execvpe(command[0], command, env)
+    exit_like(run_job(command, f"run:{key}", DEFAULT_RUN, JOB_CPUS, key, env=env))
 
 # --- install ---------------------------------------------------------------------------------
 

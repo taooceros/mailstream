@@ -48,7 +48,7 @@ def main():
     print(f"Built target/{CONFIG}/{LIBRARY} and target/{CONFIG}/mailstream", flush=True)
     if sys.platform == "darwin":
         tagger = ROOT / f"target/{CONFIG}/mailstream-apple-tagger"
-        subprocess.run([sys.executable, str(ROOT / "scripts/apple-tagger.py"), str(tagger)], check=True)
+        subprocess.run([sys.executable, str(ROOT / "scripts/apple-tagger.py"), str(tagger)], check=True, env=ENV)
         print(f"Built {tagger.relative_to(ROOT)}", flush=True)
     if os.environ.get("DART_OUT"):
         out = Path(os.environ["DART_OUT"])

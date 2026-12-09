@@ -83,7 +83,7 @@ import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from repo import clone_tree  # noqa: E402
+from repo import build_env, clone_tree  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 LINUX = platform.system() == "Linux"
@@ -122,7 +122,7 @@ def run(commands):
     Wayland's and fontconfig's libraries from there)."""
     script = " && ".join(commands)
     argv = ["devenv", "shell", "--", "sh", "-euc", script] if LINUX else ["sh", "-euc", script]
-    result = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, text=True, env=build_env())
     if result.returncode:
         fail(f"exited {result.returncode}")
     return result.stdout

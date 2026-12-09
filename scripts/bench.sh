@@ -56,7 +56,7 @@ fi
 
 HELPER=${TMPDIR:-/tmp}/mailstream-vdisplay
 if [ ! -x "$HELPER" ] || [ scripts/vdisplay.m -nt "$HELPER" ]; then
-  clang -fobjc-arc -framework Foundation -framework CoreGraphics -o "$HELPER" scripts/vdisplay.m
+  xcrun --sdk macosx clang -fobjc-arc -framework Foundation -framework CoreGraphics -o "$HELPER" scripts/vdisplay.m
 fi
 mkdir -p "$DIR"
 "$HELPER" 1480 920 "$HZ" > "$DIR/display" &
