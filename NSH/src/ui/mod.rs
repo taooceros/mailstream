@@ -60,6 +60,7 @@ pub fn shell() -> impl IntoElement {
     };
 
     on_key("cmd+n", |_| store::open_compose_new());
+    compose::bind_global_keys();
     on_key("cmd+r", |_| store::refresh_all());
     on_key("cmd+\\", |_| {
         let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
@@ -237,8 +238,8 @@ pub fn shell() -> impl IntoElement {
             tags::close();
         } else if swipe::is_compact_drawer_open() {
             swipe::close_compact_drawer();
-        } else if st.compose.get_untracked().is_some() {
-            st.compose.set(None);
+        } else if compose::handle_escape() {
+            // Handled by active compose column/popover
         } else if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
             list::blur_search();
             store::clear_search();
@@ -263,7 +264,9 @@ pub fn shell() -> impl IntoElement {
             if compact {
                 return None;
             }
-            if s.sidebar_open.get() {
+            let fold_for_compose =
+                compose::is_docked() && window().width.0 > 0.0 && window().width.0 < 1360.0;
+            if s.sidebar_open.get() && !fold_for_compose {
                 Some(sidebar::sidebar().into_element())
             } else {
                 Some(sidebar::rail().into_element())
@@ -281,21 +284,22 @@ pub fn shell() -> impl IntoElement {
                     if compact { px(10.0) } else { px(0.0) }
                 })
                 .flex_row()
-                .gap(px(10.0))
+                .child(compose::compose_docked_leading())
                 .child(dynamic(move || match s.section.get() {
                     Section::Mail => mail_workspace().into_element(),
                     Section::Chat => chat::chat_view().into_element(),
                     Section::Calendar => calendar::calendar_view().into_element(),
                     Section::Settings => settings::settings_view().into_element(),
-                })),
+                }))
+                .child(compose::compose_docked_trailing()),
         )
         // Compact left-edge gesture strip & slide-over navigation drawer
         .child(swipe::compact_drawer_edge())
         .child(swipe::compact_drawer_overlay(sidebar::sidebar))
         // Floating Tag & Category editor popover
         .child(tags::tag_editor_overlay())
-        // Floating Compose modal overlay
-        .child(compose::compose_modal())
+        // Floating / compact Compose sheet & minimized bottom-right capsule
+        .child(compose::compose_overlay())
         // Floating Toast banner with Undo
         .child(toast_banner())
 }
@@ -309,8 +313,15 @@ fn mail_workspace() -> View {
         if compact {
             (total - 20.0).max(0.0)
         } else {
-            let sidebar_w = if s.sidebar_open.get() { 220.0 } else { 68.0 };
-            (total - sidebar_w - 10.0).max(0.0)
+            let fold_for_compose =
+                compose::is_docked() && win_w > 0.0 && win_w < 1360.0;
+            let sidebar_w = if s.sidebar_open.get() && !fold_for_compose { 220.0 } else { 68.0 };
+            let compose_w = if compose::is_docked() {
+                compose::compose_store().width.get() + 10.0
+            } else {
+                0.0
+            };
+            (total - sidebar_w - compose_w - 10.0).max(0.0)
         }
     };
 

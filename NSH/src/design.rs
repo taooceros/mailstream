@@ -249,6 +249,20 @@ pub fn avatar_color(slot: u32) -> AdaptiveColor {
     adaptive(l, d)
 }
 
+/// Stable accent dot color per connected account index (matching `GPUI/src/design.rs`).
+pub fn account_color(index: usize) -> AdaptiveColor {
+    const ACCOUNT_DOTS: [(u32, u32); 6] = [
+        (0xFF007AFF, 0xFF0A84FF), // blue
+        (0xFF34C759, 0xFF30D158), // green
+        (0xFFFF9500, 0xFFFF9F0A), // orange
+        (0xFFAF52DE, 0xFFBF5AF2), // purple
+        (0xFFFF2D55, 0xFFFF375F), // pink
+        (0xFF5AC8FA, 0xFF64D2FF), // cyan
+    ];
+    let (l, d) = ACCOUNT_DOTS[index % ACCOUNT_DOTS.len()];
+    adaptive(l, d)
+}
+
 /// Parses a `#rrggbb` calendar color into an [`AdaptiveColor`], falling back to accent.
 pub fn hex_color(hex: Option<&str>) -> AdaptiveColor {
     let Some(s) = hex else { return Colors::accent() };
@@ -301,6 +315,11 @@ pub mod icons {
     pub const CHECK_CIRCLE: &str = include_str!("../../GPUI/assets/icons/check_circle.svg");
     pub const LAYERS: &str = include_str!("../../GPUI/assets/icons/layers.svg");
     pub const MENU: &str = include_str!("../../GPUI/assets/icons/menu.svg");
+    pub const MINIMIZE: &str = include_str!("../../GPUI/assets/icons/minimize.svg");
+    pub const FLOAT: &str = include_str!("../../GPUI/assets/icons/picture_in_picture.svg");
+    pub const DOCK: &str = include_str!("../../GPUI/assets/icons/right_panel_open.svg");
+    pub const SWAP: &str = include_str!("../../GPUI/assets/icons/swap_horiz.svg");
+    pub const OPEN_IN_NEW: &str = include_str!("../../GPUI/assets/icons/open_in_new.svg");
 }
 
 /// Encodes an inline Material SVG as a `data:image/svg+xml` URI with `fill="currentColor"` so

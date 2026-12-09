@@ -13,7 +13,7 @@ pub use mailstream::{
     CalendarPerson, Category, Change, ChatAccount, ChatMessage, ChatSpace, ChatSpaceKind,
     ChatSpaces, ChatThread, ChatUser, Conversation, Draft, Event, EventListener, InlineParts,
     InvitationStatus, ListQuery, Listing, MailError, MailWebView, Mailbox, MailboxRole, Mailstream,
-    MeetingInvitation, Message, Provider, RemoteContent, ReplyOverrides, SettingEntry,
+    MeetingInvitation, Message, Person, Provider, RemoteContent, ReplyOverrides, SettingEntry,
     SettingValue, Settings, Status, Thread,
 };
 

@@ -13,8 +13,8 @@ use nsh_core::prelude::*;
 
 use crate::engine::{
     self, Account, CalendarAgenda, CalendarItem, Category, ChatSpaces, ChatThread, ChatUser,
-    Conversation, Draft, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole, Message,
-    RemoteContent, ReplyOverrides, SettingEntry, SettingValue, Settings, Status, Thread,
+    Conversation, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole, Message, RemoteContent,
+    SettingEntry, SettingValue, Settings, Status, Thread,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -665,7 +665,7 @@ fn load_thread(id: String, max_chars: u32, silent: bool) {
     });
 }
 
-fn load_thread_silent(id: String) {
+pub fn load_thread_silent(id: String) {
     load_thread(id, 200_000, true);
 }
 
@@ -1492,125 +1492,29 @@ pub fn refresh_all() {
 }
 
 pub fn open_compose_new() {
-    let from = store()
-        .accounts
-        .with_untracked(|a| a.first().map(|acc| acc.id.clone()).unwrap_or_default());
-    store().compose.set(Some(ComposeDraft {
-        title: "New Message".to_owned(),
-        from,
-        to: String::new(),
-        cc: String::new(),
-        subject: String::new(),
-        body: String::new(),
-        reply_id: None,
-        reply_all: false,
-        forward_id: None,
-        sending: false,
-        error: None,
-    }));
+    crate::ui::compose::open_new();
 }
 
 pub fn open_compose_reply(thread: &Thread, all: bool) {
-    let latest = thread.messages.last();
-    let to = latest
-        .map(|m| m.sender().email.clone())
-        .unwrap_or_default();
-    let subject = mailstream::reply_subject(thread.conversation.subject.clone());
-    store().compose.set(Some(ComposeDraft {
-        title: if all { "Reply All" } else { "Reply" }.to_owned(),
-        from: thread.conversation.account.clone(),
-        to,
-        cc: String::new(),
-        subject,
-        body: String::new(),
-        reply_id: Some(thread.conversation.id.clone()),
-        reply_all: all,
-        forward_id: None,
-        sending: false,
-        error: None,
-    }));
+    crate::ui::compose::open_reply(thread, all);
 }
 
 pub fn open_compose_forward(thread: &Thread) {
-    let subject = mailstream::forward_subject(thread.conversation.subject.clone());
-    store().compose.set(Some(ComposeDraft {
-        title: "Forward".to_owned(),
-        from: thread.conversation.account.clone(),
-        to: String::new(),
-        cc: String::new(),
-        subject,
-        body: String::new(),
-        reply_id: None,
-        reply_all: false,
-        forward_id: Some(thread.conversation.id.clone()),
-        sending: false,
-        error: None,
-    }));
+    crate::ui::compose::open_forward(thread);
+}
+
+pub fn move_quick_reply_to_compose() {
+    let s = store();
+    let Some(thread) = s.active_thread.get_untracked() else {
+        return;
+    };
+    let body = s.quick_reply.get_untracked();
+    s.quick_reply.set(String::new());
+    crate::ui::compose::open_moved_reply(&thread, body, false);
 }
 
 pub fn send_compose() {
-    let Some(mut draft) = store().compose.get_untracked() else {
-        return;
-    };
-    if draft.sending {
-        return;
-    }
-    let to_list = mailstream::parse_recipients(draft.to.clone()).recipients;
-    let cc_list = mailstream::parse_recipients(draft.cc.clone()).recipients;
-    if to_list.is_empty() && draft.reply_id.is_none() {
-        draft.error = Some("Add at least one recipient.".to_owned());
-        store().compose.set(Some(draft));
-        return;
-    }
-    draft.sending = true;
-    draft.error = None;
-    store().compose.set(Some(draft.clone()));
-
-    spawn_app(async move {
-        let res = if let Some(reply_id) = draft.reply_id.clone() {
-            let overrides = ReplyOverrides {
-                from: (!draft.from.is_empty()).then_some(draft.from.clone()),
-                to: (!to_list.is_empty()).then_some(to_list),
-                cc: (!cc_list.is_empty()).then_some(cc_list),
-                bcc: None,
-                subject: (!draft.subject.is_empty()).then_some(draft.subject.clone()),
-                attachments: None,
-                message: None,
-            };
-            engine::engine()
-                .reply(reply_id, draft.body.clone(), draft.reply_all, Some(overrides), true)
-                .await
-        } else {
-            let mail_draft = Draft {
-                from: draft.from.clone(),
-                to: to_list,
-                cc: cc_list,
-                bcc: Vec::new(),
-                subject: draft.subject.clone(),
-                body: draft.body.clone(),
-                attachments: Vec::new(),
-                forward: draft.forward_id.clone(),
-                forward_message: None,
-            };
-            engine::engine().send(mail_draft, true).await
-        };
-
-        match res {
-            Ok(_) => {
-                store().compose.set(None);
-                show_toast("Message sent", None, false);
-                reload_mail_list(true);
-            }
-            Err(err) => {
-                store().compose.update(|slot| {
-                    if let Some(d) = slot {
-                        d.sending = false;
-                        d.error = Some(err.to_string());
-                    }
-                });
-            }
-        }
-    });
+    crate::ui::compose::send_active();
 }
 
 pub fn send_quick_reply() {

@@ -67,10 +67,10 @@ fn inbox_bundle_reader_chat_calendar_settings_flow() {
     app.wait_for("Waiting on you")
         .expect("underlying inbox list is still intact");
 
-    // 5. Compose modal opens cleanly and discards.
-    app.press("id:compose-button").expect("open compose modal");
-    app.wait_for("New Message").expect("compose modal header renders");
-    app.press("Discard").expect("close compose modal");
+    // 5. Compose column opens cleanly and closes empty draft.
+    app.press("id:compose-button").expect("open compose column");
+    app.wait_for("New Message").expect("compose column header renders");
+    app.press("id:compose-close").expect("close empty compose draft");
 
     // 6. Chat tab shows spaces, messages, and New Chat launcher.
     app.press("id:tab-chat").expect("switch to Chat");
@@ -454,4 +454,163 @@ fn multi_select_context_menu_tags_split_shortcuts_and_sidebar_folding() {
     app.press("id:reader-tag-button").expect("click Tag… in reader header");
     app.wait_for("Category").expect("tag editor opens from reader header");
     app.press_key("escape").expect("close tag editor from reader");
+}
+
+#[test]
+fn compose_column_multi_draft_from_bcc_discard_and_placement() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+
+    // Open docked Compose Column
+    app.press("id:compose-button").expect("open compose");
+    app.wait_for("id:compose-column").expect("docked compose column opens");
+    app.wait_for("New Message").expect("draft title renders");
+
+    // Switch From account via From picker
+    app.press("id:compose-from").expect("open From picker");
+    app.wait_for("id:compose-from-menu").expect("From dropdown opens");
+    app.press("id:compose-from-option-1").expect("pick Work account");
+    app.wait_for("sam.lee@contoso.example")
+        .expect("From reflects selected account");
+
+    // Reveal Bcc field
+    app.press("id:compose-show-bcc").expect("reveal Bcc");
+    app.wait_for("id:compose-bcc").expect("Bcc input renders");
+
+    // Edit subject so draft becomes dirty, then add a second draft tab
+    app.type_text("id:compose-subject", "Weekly Sync")
+        .expect("type subject");
+    app.press("id:compose-new").expect("open second draft tab");
+    app.wait_for("id:compose-tabs").expect("multi-draft tab bar renders");
+    app.wait_for("Weekly Sync").expect("first tab shows live subject title");
+
+    // Minimize to bottom-right capsule showing draft count, then restore
+    app.press("id:compose-minimize").expect("minimize compose column");
+    app.wait_for("id:compose-minimized")
+        .expect("minimized capsule renders");
+    app.wait_for("2 drafts").expect("capsule shows draft count");
+    app.press("id:compose-restore").expect("restore compose column");
+    app.wait_for("id:compose-column").expect("column restores");
+
+    // Float over window and dock back
+    app.press("id:compose-float").expect("float compose");
+    app.wait_for("id:compose-floating")
+        .expect("floating compose card renders");
+    app.press("id:compose-float").expect("dock compose back");
+    app.wait_for("id:compose-column").expect("docked column returns");
+
+    // Switch to dirty tab 0 -> closing asks for discard confirmation
+    app.press("id:compose-tab-0").expect("select dirty tab");
+    app.press("id:compose-close").expect("request close dirty tab");
+    app.wait_for("Discard this message?")
+        .expect("discard protection bar appears");
+    app.press("id:compose-keep").expect("keep editing");
+    app.wait_for_gone("id:compose-discard-confirm", Duration::from_secs(2))
+        .expect("confirm bar dismissed");
+
+    // Confirm discard closes dirty tab, then clean tab closes immediately
+    app.press("id:compose-close").expect("request close again");
+    app.wait_for("id:compose-confirm-discard")
+        .expect("confirm discard button visible");
+    app.press("id:compose-confirm-discard")
+        .expect("confirm discard dirty tab");
+    app.press("id:compose-close").expect("close remaining clean tab");
+    app.wait_for_gone("id:compose-column", Duration::from_secs(2))
+        .expect("compose column closes completely");
+}
+
+#[test]
+fn compose_contact_autocomplete_chips_and_backspace() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.press("id:compose-button").expect("open compose");
+    app.wait_for("id:compose-to").expect("To input ready");
+
+    // Typing matches seeded contacts via engine().search_contacts
+    app.type_text("id:compose-to", "jor").expect("type contact query");
+    app.wait_for("id:compose-suggestions")
+        .expect("contact suggestions dropdown opens");
+    app.wait_for("Jordan Park").expect("Jordan Park suggested");
+
+    // Pressing Enter turns highlighted contact into a recipient chip
+    app.press_key("enter").expect("accept highlighted contact");
+    app.wait_for("id:recipient-chip-to-0")
+        .expect("recipient chip created");
+    app.wait_for_gone("id:compose-suggestions", Duration::from_secs(2))
+        .expect("suggestions close after selection");
+
+    // Arrow navigation picks a second contact
+    app.type_text("id:compose-to", "d").expect("type second query");
+    app.wait_for("id:compose-suggestions")
+        .expect("second suggestions list opens");
+    app.press_key("down").expect("highlight next suggestion");
+    app.press_key("enter").expect("accept second contact");
+    app.wait_for("id:recipient-chip-to-1")
+        .expect("second recipient chip created");
+
+    // Backspace on empty input removes the last chip
+    app.press_key("backspace").expect("backspace deletes last chip");
+    app.wait_for_gone("id:recipient-chip-to-1", Duration::from_secs(2))
+        .expect("second chip removed by backspace");
+    app.wait_for("id:recipient-chip-to-0")
+        .expect("first chip stays intact");
+}
+
+#[test]
+fn compose_move_quick_reply_attachments_drop_format_and_send() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+
+    // Open a Today thread (leaving "Waiting on you" untouched for other tests),
+    // type quick reply, and move it into Compose Column.
+    app.press("Benchmark numbers from MacBook Pro M4")
+        .expect("open thread");
+    app.wait_for("id:quick-reply-input").expect("quick reply bar renders");
+    app.type_text("id:quick-reply-input", "Looks great, shipping today!")
+        .expect("type quick reply");
+    app.press("id:quick-reply-move")
+        .expect("move quick reply to compose column");
+    app.wait_for("id:compose-column")
+        .expect("compose column opens with moved reply");
+    app.wait_for("Reply").expect("Reply title renders");
+    app.wait_for("id:recipient-chip-to-0")
+        .expect("reply recipient chip populated");
+
+    // Markdown formatting toolbar / shortcut updates body
+    app.press("id:fmt-bold").expect("apply bold formatting");
+    app.press("id:fmt-link").expect("insert markdown link");
+
+    // Drag-and-drop a real temp file onto Compose Column
+    let tmp_file = std::env::temp_dir().join(format!(
+        "mailstream-nsh-drop-test-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_file, b"attachment payload for compose test").expect("write temp file");
+    let uri = format!("file://{}", tmp_file.to_string_lossy());
+    app.drop_files("id:compose-column", vec![uri])
+        .expect("drop file onto compose column");
+    app.wait_for("id:compose-attachment-0")
+        .expect("dropped attachment pill renders");
+
+    // Remove and re-drop to verify removal button works
+    app.press("id:compose-attachment-remove-0")
+        .expect("remove attachment");
+    app.wait_for_gone("id:compose-attachment-0", Duration::from_secs(2))
+        .expect("attachment pill removed");
+    let uri2 = format!("file://{}", tmp_file.to_string_lossy());
+    app.drop_files("id:compose-column", vec![uri2])
+        .expect("re-drop file for sending");
+    app.wait_for("id:compose-attachment-0")
+        .expect("attachment pill ready for send");
+
+    // Send with Cmd+Enter
+    app.press_key("cmd+enter").expect("send with Cmd+Enter");
+    app.wait_for("Message sent").expect("sent toast appears");
+    app.wait_for_gone("id:compose-column", Duration::from_secs(3))
+        .expect("compose column closes after send");
+
+    let _ = std::fs::remove_file(&tmp_file);
 }

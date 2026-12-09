@@ -1702,6 +1702,16 @@ fn quick_reply_bar() -> View {
                 .on_submit(move |_: &str| store::send_quick_reply())
                 .test_id("quick-reply-input"),
         )
+        .child(
+            icon_button(
+                icons::OPEN_IN_NEW,
+                15.0,
+                Colors::glyph(),
+                "Move to Compose Column (⇧⌘O)",
+                store::move_quick_reply_to_compose,
+            )
+            .test_id("quick-reply-move"),
+        )
         .child(pill_button(
             Some(icons::SEND),
             "Send",
