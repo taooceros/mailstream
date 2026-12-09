@@ -193,7 +193,8 @@ or a role (`@task`, `@smol`) names: config overrides change what actually runs. 
 - UI changes (a new or changed view, flow or interaction, in any front end): before handing
   over, the code agent attaches to the issue screenshots of its own build of the real app (a
   recording for motion) showing every state the change adds or alters, light and dark; without
-  them the work is not ready to install. For GPUI they come from `python3 scripts/shots.py`
+  them the work is not ready to install. For NSH (macOS) they come from
+  `python3 scripts/nsh-shots.py` and for GPUI from `python3 scripts/shots.py`
   ([Release delivery](#release-delivery)), not computer use.
 - Parents: whoever moves a sub-issue to In Review checks its siblings. Once none is left in
   Backlog, Todo or In Progress, it finishes the parent too: a summary comment listing each
@@ -419,6 +420,17 @@ The code agent:
    accounts or personal mail, like the fixtures `GPUI/README.md` lists);
    no sending mail, nothing destructive. It takes every screenshot or recording the change
    needs, UI states in light and dark, and attaches them to the issue.
+   - NSH, on the Mac: `python3 scripts/nsh-shots.py [SCRIPT] --upload` in its checkout (MS-486).
+     It builds `mailstream-nsh` with `--features seed` and runs it in the background
+     (`NSApplicationActivationPolicy::Prohibited`, `orderBack`) over the synthetic mail, chat and
+     calendar fixture of `NSH/src/seed.rs`, once light and once dark, capturing the window
+     server's composited 2x Retina surface (AppKit, CoreText, SVGs, shadows and `WKWebView` HTML
+     bodies) without stealing focus or requiring Screen Recording permission. Omitting `SCRIPT`
+     runs the built-in 7-view core suite (`inbox`, `bundle`, `reader`, `compose`, `chat`,
+     `calendar`, `settings`); pass a script file or `-` for custom UI states (`press id:…`,
+     `wait-for`, `click`, `scroll`, `key`, `type`, `size`, `shot NAME`; the script's header has
+     every command), and `--debug` for faster incremental iteration. `--upload` uploads the PNGs
+     to Linear and prints the Markdown for the hand-over comment.
    - GPUI, on the Mac and Linux: `python3 scripts/shots.py SCRIPT --upload` in its checkout
      (MS-243). It builds the app with the `shots` feature and runs it headless over the
      synthetic mail of `GPUI/src/shots/seed.rs`, light and dark, driven by SCRIPT (clicks,

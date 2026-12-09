@@ -2,11 +2,11 @@
 //!
 //! Flags:
 //! - `--seed` (requires `--features seed`): launch over isolated synthetic mail/chat/calendar data
+//! - `--shots SCRIPT` (requires `--features seed`, macOS): run scripted background screenshots
+//!   (`--out DIR`, `--size WxH`, `--light` / `--dark`, `--keep`)
 //! - `--light` / `--dark` / `-AppleInterfaceStyle Dark`: force initial appearance
 //! - `--fps`: enable NSH's built-in 120Hz performance HUD
 //! - `--background`: open the window without activating or stealing keyboard focus (macOS)
-
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -35,6 +35,52 @@ fn main() -> impl std::process::Termination {
     } else {
         platform::Appearance::System
     };
+
+    if let Some(pos) = args.iter().position(|a| a == "--shots") {
+        let script = args
+            .get(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                eprintln!("mailstream-nsh: --shots requires a script path");
+                std::process::exit(2);
+            });
+        let out = args
+            .iter()
+            .position(|a| a == "--out")
+            .and_then(|i| args.get(i + 1))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("mailstream-nsh-shots"));
+        let size = args
+            .iter()
+            .position(|a| a == "--size")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| {
+                let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+                Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+            })
+            .unwrap_or((1240, 800));
+        let keep = args.iter().any(|a| a == "--keep");
+        let dark = matches!(appearance, platform::Appearance::Dark);
+
+        #[cfg(all(target_os = "macos", feature = "seed"))]
+        {
+            return mailstream_nsh::shots::run(mailstream_nsh::shots::ShotsConfig {
+                script,
+                out,
+                size,
+                dark,
+                keep,
+            });
+        }
+        #[cfg(not(all(target_os = "macos", feature = "seed")))]
+        {
+            let _ = (script, out, size, keep, dark);
+            eprintln!(
+                "mailstream-nsh: --shots requires macOS and `--features seed`; rebuild with `--features seed`"
+            );
+            return std::process::ExitCode::from(2);
+        }
+    }
 
     #[cfg(feature = "seed")]
     let _seed_dir = if want_seed {

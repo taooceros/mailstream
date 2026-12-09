@@ -7,6 +7,8 @@ pub mod engine;
 pub mod notifications;
 #[cfg(any(feature = "seed", test))]
 pub mod seed;
+#[cfg(all(target_os = "macos", feature = "seed"))]
+pub mod shots;
 pub mod store;
 pub mod swipe;
 pub mod ui;
