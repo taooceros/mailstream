@@ -10,22 +10,68 @@ use crate::design::{
 };
 use crate::engine::{ChatMessage, ChatSpace, ChatSpaceKind};
 use crate::store;
+use crate::swipe::{self, COMPACT_WIDTH};
+
+fn close_active_chat() {
+    let s = store::store();
+    batch(|| {
+        s.active_chat.set(None);
+        s.chat_thread.set(None);
+    });
+}
 
 pub fn chat_view() -> impl IntoElement {
+    let s = store::store();
+
     view()
         .flex_1()
         .flex_row()
         .gap(px(10.0))
+        .relative()
         .child(spaces_island())
-        .child(chat_timeline_island())
+        .child(dynamic(move || {
+            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let has_chat = s.active_chat.get().is_some();
+            if compact {
+                if !has_chat {
+                    return None;
+                }
+                Some(
+                    swipe::swipe_back_page(
+                        "chat-swipe",
+                        || true,
+                        || window().width.0.max(360.0),
+                        true,
+                        close_active_chat,
+                        chat_timeline_island(),
+                    )
+                    .absolute()
+                    .inset_0()
+                    .into_element(),
+                )
+            } else {
+                Some(
+                    swipe::swipe_back_page(
+                        "chat-swipe",
+                        move || s.active_chat.get().is_some(),
+                        || (window().width.0 - 320.0).max(400.0),
+                        false,
+                        close_active_chat,
+                        chat_timeline_island(),
+                    )
+                    .into_element(),
+                )
+            }
+        }))
 }
 
 fn spaces_island() -> View {
     let s = store::store();
+    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
 
     view()
-        .w(px(310.0))
-        .flex_shrink_0()
+        .when(compact, |v| v.flex_1())
+        .when(!compact, |v| v.w(px(310.0)).flex_shrink_0())
         .rounded(px(14.0))
         .bg(Colors::tray())
         .border_1()
@@ -306,16 +352,33 @@ fn chat_timeline_island() -> View {
                 .border_b_1()
                 .border_color(Colors::line())
                 .child(
-                    text(move || {
-                        s.chat_thread.with(|t| {
-                            t.as_ref()
-                                .and_then(|th| th.title.clone())
-                                .unwrap_or_else(|| "Select a conversation".to_owned())
-                        })
-                    })
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(Colors::text()),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(dynamic(move || {
+                            s.active_chat.get().map(|_| {
+                                icon_button(
+                                    icons::CHEVRON_LEFT,
+                                    17.0,
+                                    Colors::glyph(),
+                                    "Back to spaces",
+                                    close_active_chat,
+                                )
+                            })
+                        }))
+                        .child(
+                            text(move || {
+                                s.chat_thread.with(|t| {
+                                    t.as_ref()
+                                        .and_then(|th| th.title.clone())
+                                        .unwrap_or_else(|| "Select a conversation".to_owned())
+                                })
+                            })
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Colors::text()),
+                        ),
                 )
                 .child(
                     text(move || {

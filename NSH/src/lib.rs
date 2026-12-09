@@ -6,6 +6,7 @@ pub mod engine;
 #[cfg(any(feature = "seed", test))]
 pub mod seed;
 pub mod store;
+pub mod swipe;
 pub mod ui;
 
 use nsh_core::{element::desktop::window as app_window, prelude::*};
@@ -21,6 +22,7 @@ fn native(registry: &mut Registry) {
 #[component]
 pub fn App() -> impl IntoElement {
     store::bootstrap();
+    swipe::prefetch_preferences();
     app_window()
         .id("main")
         .title("Mailstream")

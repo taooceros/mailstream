@@ -4,19 +4,65 @@ use chrono::{DateTime, Local};
 use nsh_core::prelude::*;
 
 use crate::design::{
-    Colors, card_shadow, hex_color, icon, icons, island_shadow, pill_button, tag_chip,
+    Colors, card_shadow, hex_color, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
 };
 use crate::engine::CalendarItem;
 use crate::store;
+use crate::swipe::{self, COMPACT_WIDTH};
+
+fn close_selected_event() {
+    store::store().selected_event_id.set(None);
+}
 
 pub fn calendar_view() -> impl IntoElement {
+    let s = store::store();
+
     view()
         .flex_1()
         .flex_row()
         .gap(px(10.0))
-        .child(calendars_sidebar())
+        .relative()
+        .child(dynamic(move || {
+            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            (!compact).then(calendars_sidebar)
+        }))
         .child(agenda_island())
-        .child(event_detail_island())
+        .child(dynamic(move || {
+            if s.selected_event_id.get().is_none() {
+                return None;
+            }
+            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            if compact {
+                Some(
+                    swipe::swipe_back_page(
+                        "calendar-detail-swipe",
+                        || true,
+                        || window().width.0.max(360.0),
+                        true,
+                        close_selected_event,
+                        event_detail_island(true),
+                    )
+                    .absolute()
+                    .inset_0()
+                    .into_element(),
+                )
+            } else {
+                Some(
+                    view()
+                        .w(px(340.0))
+                        .flex_shrink_0()
+                        .child(swipe::swipe_back_page(
+                            "calendar-detail-swipe",
+                            || true,
+                            || 340.0,
+                            false,
+                            close_selected_event,
+                            event_detail_island(false),
+                        ))
+                        .into_element(),
+                )
+            }
+        }))
 }
 
 fn calendars_sidebar() -> View {
@@ -270,10 +316,10 @@ fn event_card(ev: CalendarItem) -> View {
         })
 }
 
-fn event_detail_island() -> View {
+fn event_detail_island(compact: bool) -> View {
     view()
-        .w(px(340.0))
-        .flex_shrink_0()
+        .flex_1()
+        .when(!compact, |v| v.w(px(340.0)))
         .rounded(px(14.0))
         .bg(Colors::background())
         .border_1()
@@ -294,14 +340,27 @@ fn event_detail_island() -> View {
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(view().w(px(10.0)).h(px(10.0)).rounded_full().bg(stripe))
+                                    .justify_between()
                                     .child(
-                                        text(ev.calendar_name.unwrap_or(ev.calendar))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Colors::muted()),
-                                    ),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(view().w(px(10.0)).h(px(10.0)).rounded_full().bg(stripe))
+                                            .child(
+                                                text(ev.calendar_name.unwrap_or(ev.calendar))
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Colors::muted()),
+                                            ),
+                                    )
+                                    .child(icon_button(
+                                        icons::CLOSE,
+                                        15.0,
+                                        Colors::muted(),
+                                        "Close event details",
+                                        close_selected_event,
+                                    )),
                             )
                             .child(
                                 text(ev.title)

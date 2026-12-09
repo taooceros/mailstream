@@ -12,6 +12,7 @@ use crate::design::{
 use crate::engine::{self, Category, Conversation};
 use crate::store::{self, MailListRow};
 use crate::ui::sidebar::account_dot_color;
+use crate::swipe;
 
 fn bundle_icon(category: Category) -> &'static str {
     match category {
@@ -47,12 +48,19 @@ pub fn mail_list_island() -> impl IntoElement {
         .overflow_hidden()
         .relative()
         .child(
-            // Underlying list column (stays mounted while a Smart Bundle layer sits above it).
-            view()
-                .flex_1()
-                .child(list_header())
-                .child(search_bar())
-                .child(
+            // Underlying list column (stays mounted while a Smart Bundle layer sits above it;
+            // swipe right exits active Search back to the main list).
+            swipe::swipe_back_page(
+                "search-swipe",
+                move || s.search_active.get() && s.open_bundle.get().is_none(),
+                || 420.0,
+                false,
+                store::clear_search,
+                view()
+                    .flex_1()
+                    .child(list_header())
+                    .child(search_bar())
+                    .child(
                     view().flex_1().child(dynamic(move || {
                         let loading = s.loading_list.get();
                         let err = s.list_error.get();
@@ -93,7 +101,8 @@ pub fn mail_list_island() -> impl IntoElement {
                         .test_id("mail-list")
                         .into_element()
                     })),
-                ),
+                    ),
+            ),
         )
         // Layered Smart Bundle sheet floating above the inbox list.
         .child(dynamic(move || s.open_bundle.get().map(bundle_layer)))
@@ -118,15 +127,25 @@ fn list_header() -> View {
                 .gap(px(8.0))
                 .window_drag(false)
                 .child(dynamic(move || {
-                    s.search_active.get().then(|| {
-                        icon_button(
+                    if s.search_active.get() {
+                        Some(icon_button(
                             icons::CHEVRON_LEFT,
                             18.0,
                             Colors::glyph(),
                             "Back",
                             store::clear_search,
-                        )
-                    })
+                        ))
+                    } else if window().width.0 > 0.0 && window().width.0 < swipe::COMPACT_WIDTH {
+                        Some(icon_button(
+                            icons::SIDEBAR,
+                            17.0,
+                            Colors::glyph(),
+                            "Show Sidebar",
+                            swipe::toggle_compact_drawer,
+                        ))
+                    } else {
+                        None
+                    }
                 }))
                 .child(
                     view()
@@ -279,7 +298,20 @@ fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement
             }) => bundle_row(category, count, unread, senders, latest_when, has_rule)
                 .into_element(),
             Some(MailListRow::Conversation(conv)) => {
-                conversation_row(conv, has_rule).into_element()
+                let s = store::store();
+                let id = conv.id.clone();
+                let unread = conv.unread;
+                let starred = conv.starred;
+                let can_archive = conv.can_archive();
+                swipe::swipeable_row(
+                    id,
+                    unread,
+                    starred,
+                    can_archive,
+                    move || !s.search_active.get() && s.open_bundle.get().is_none(),
+                    conversation_row(conv, has_rule),
+                )
+                .into_element()
             }
             None => view().into_element(),
         }
@@ -751,10 +783,15 @@ fn bundle_layer(category: Category) -> View {
     let label = engine::category_label(category);
     let accent = bundle_accent(category);
 
-    view()
-        .absolute()
-        .inset_0()
-        .bg(Colors::tray())
+    swipe::swipe_back_page(
+        "bundle-swipe",
+        || true,
+        || 420.0,
+        true,
+        store::close_bundle,
+        view()
+            .flex_1()
+            .bg(Colors::tray())
         .child(
             view()
                 .h(px(50.0))
@@ -824,7 +861,10 @@ fn bundle_layer(category: Category) -> View {
             .content_padding_y(px(6.0))
             .flex_1()
             .test_id("bundle-list"),
-        )
+        ),
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn empty_state(title: &'static str, detail: impl Into<SharedString>) -> View {

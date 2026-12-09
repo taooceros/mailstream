@@ -22,8 +22,8 @@ use nsh_core::{
 
 use crate::design::{Colors, popover_shadow};
 use crate::store::{self, Section};
+use crate::swipe::{self, COMPACT_WIDTH};
 
-const COMPACT_WIDTH: f32 = 680.0;
 
 pub fn shell() -> impl IntoElement {
     let s = store::store();
@@ -39,16 +39,27 @@ pub fn shell() -> impl IntoElement {
     // Keyboard shortcuts matching GPUI/macOS mail conventions.
     on_key("cmd+n", |_| store::open_compose_new());
     on_key("cmd+r", |_| store::refresh_all());
-    on_key("cmd+\\", |_| store::store().sidebar_open.update(|v| *v = !*v));
+    on_key("cmd+\\", |_| {
+        let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+        if compact {
+            swipe::toggle_compact_drawer();
+        } else {
+            store::store().sidebar_open.update(|v| *v = !*v);
+        }
+    });
     on_key("cmd+,", |_| store::select_section(Section::Settings));
     on_key("escape", |_| {
         let st = store::store();
-        if st.compose.get_untracked().is_some() {
+        if swipe::is_compact_drawer_open() {
+            swipe::close_compact_drawer();
+        } else if st.compose.get_untracked().is_some() {
             st.compose.set(None);
         } else if st.open_bundle.get_untracked().is_some() {
             store::close_bundle();
         } else if st.selected_id.get_untracked().is_some() {
             store::close_reader();
+        } else if st.search_active.get_untracked() {
+            store::clear_search();
         }
     });
 
@@ -89,6 +100,9 @@ pub fn shell() -> impl IntoElement {
                     Section::Settings => settings::settings_view().into_element(),
                 })),
         )
+        // Compact left-edge gesture strip & slide-over navigation drawer
+        .child(swipe::compact_drawer_edge())
+        .child(swipe::compact_drawer_overlay(sidebar::sidebar))
         // Floating Compose modal overlay
         .child(compose::compose_modal())
         // Floating Toast banner with Undo
@@ -114,14 +128,30 @@ fn mail_workspace() -> View {
             let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
             if compact {
                 Some(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .child(reader::reader_island())
-                        .into_element(),
+                    swipe::swipe_back_page(
+                        "reader-swipe",
+                        || true,
+                        || window().width.0.max(360.0),
+                        true,
+                        store::close_reader,
+                        reader::reader_island(),
+                    )
+                    .absolute()
+                    .inset_0()
+                    .into_element(),
                 )
             } else {
-                Some(reader::reader_island().into_element())
+                Some(
+                    swipe::swipe_back_page(
+                        "reader-swipe",
+                        || true,
+                        || (window().width.0 * 0.52).max(420.0),
+                        false,
+                        store::close_reader,
+                        reader::reader_island(),
+                    )
+                    .into_element(),
+                )
             }
         }))
 }
