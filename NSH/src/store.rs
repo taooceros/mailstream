@@ -310,6 +310,7 @@ pub struct AppStore {
     pub booted: Signal<bool>,
     pub root_owner: Owner,
     pub section: Signal<Section>,
+    pub previous_section: Signal<Section>,
     pub sidebar_open: Signal<bool>,
     pub mailbox: Signal<MailboxTarget>,
     pub open_bundle: Signal<Option<Category>>,
@@ -373,6 +374,7 @@ impl Default for AppStore {
             booted: signal(false),
             root_owner: Owner::current(),
             section: signal(Section::Mail),
+            previous_section: signal(Section::Mail),
             sidebar_open: signal(true),
             mailbox: signal(MailboxTarget::Unified(MailboxRole::Inbox)),
             open_bundle: signal(None),
@@ -804,6 +806,10 @@ pub fn load_more_mail(view: PagedView, manual: bool) {
 
 pub fn select_section(section: Section) {
     let s = store();
+    let prev = s.section.get_untracked();
+    if section == Section::Settings && prev != Section::Settings {
+        s.previous_section.set(prev);
+    }
     s.section.set(section);
     match section {
         Section::Mail => {}
@@ -814,6 +820,17 @@ pub fn select_section(section: Section) {
             load_device_sync();
         }
     }
+}
+
+pub fn close_settings() {
+    let s = store();
+    let prev = s.previous_section.get_untracked();
+    let target = if prev == Section::Settings {
+        Section::Mail
+    } else {
+        prev
+    };
+    select_section(target);
 }
 
 pub fn select_mailbox(target: MailboxTarget) {
@@ -2186,7 +2203,7 @@ pub fn load_calendar() {
                     .is_some_and(|id| agenda.events.iter().any(|e| e.id == id));
                 store().calendar.set(Some(agenda));
                 if !sel_still_exists {
-                    if was_empty {
+                    if was_empty && !crate::ui::is_compact() {
                         store().selected_event_id.set(first_upcoming);
                     } else if current_sel.is_some() {
                         store().selected_event_id.set(None);

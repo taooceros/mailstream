@@ -9,7 +9,7 @@ use crate::design::{
 };
 use crate::engine::{ChatBlock, ChatBlockKind, ChatSpace, ChatSpaceKind, ChatSpan};
 use crate::store;
-use crate::swipe::{self, COMPACT_WIDTH};
+use crate::swipe;
 use crate::ui::chat::avatar::{chat_avatar, thread_face_stack};
 use crate::ui::chat::composer::chat_composer;
 use crate::ui::chat::media::{render_chat_attachment, render_local_attachment};
@@ -123,11 +123,11 @@ fn main_timeline_island() -> View {
     view()
         .flex_1()
         .min_w(px(0.0))
-        .rounded(px(14.0))
+        .rounded(crate::ui::island_radius)
         .bg(Colors::background())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .test_id("chat-timeline-island")
         // Header bar (Close/Back, title, Mail With button for DM, count)
@@ -150,8 +150,7 @@ fn main_timeline_island() -> View {
                         .min_w(px(0.0))
                         .child(dynamic(move || {
                             let active = s.active_chat.get();
-                            let compact =
-                                window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                            let compact = crate::ui::is_compact();
                             active.map(|_| {
                                 icon_button(
                                     if compact {

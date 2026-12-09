@@ -658,7 +658,10 @@ pub fn event_editor_overlay() -> impl IntoElement {
                         .bg(Colors::scrim())
                         .items_center()
                         .justify_center()
-                        .p(px(24.0))
+                        .pt(move || px(24.0 + safe_area().top.0))
+                        .pb(move || px(24.0 + safe_area().bottom.0.max(keyboard_height().0)))
+                        .pl(move || px(16.0 + safe_area().left.0))
+                        .pr(move || px(16.0 + safe_area().right.0))
                         .test_id("calendar-editor-modal")
                         .child(
                             view()
@@ -1380,7 +1383,10 @@ pub fn delete_confirm_overlay() -> impl IntoElement {
                         .bg(Colors::scrim())
                         .items_center()
                         .justify_center()
-                        .p(px(24.0))
+                        .pt(move || px(24.0 + safe_area().top.0))
+                        .pb(move || px(24.0 + safe_area().bottom.0.max(keyboard_height().0)))
+                        .pl(move || px(16.0 + safe_area().left.0))
+                        .pr(move || px(16.0 + safe_area().right.0))
                         .test_id("calendar-delete-modal")
                         .child(
                             view()

@@ -1199,3 +1199,132 @@ fn device_sync_group_create_pair_join_cloud_remove_pause_reset_flow() {
     app.wait_for("id:device-sync-card")
         .expect("Device sync card remains usable in compact viewport");
 }
+
+fn start_android_phone_app() -> (Headless, MutexGuard<'static, ()>) {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_seed();
+    let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
+    cfg.viewport = Size {
+        width: px(390.0),
+        height: px(844.0),
+    };
+    cfg.environment.os = Os::Android;
+    cfg.environment.safe_area = nsh_core::geometry::Edges {
+        top: px(52.0),
+        right: px(0.0),
+        bottom: px(24.0),
+        left: px(0.0),
+    };
+    #[cfg(target_os = "macos")]
+    let app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
+        .expect("headless android phone app starts with CoreText");
+    #[cfg(not(target_os = "macos"))]
+    let app = Headless::start(cfg).expect("headless android phone app starts");
+    (app, guard)
+}
+
+#[test]
+fn android_phone_layout_safe_area_and_settings_exit_flow() {
+    let (mut app, _guard) = start_android_phone_app();
+
+    // 1. Compact inbox loads with top bar positioned strictly below Android status bar safe area.
+    app.wait_for("Waiting on you").expect("mobile inbox loads");
+    let menu_layout = app
+        .screen()
+        .layout("id:mail-compact-menu")
+        .expect("query compact sidebar button")
+        .expect("compact sidebar button renders");
+    let menu_bounds = menu_layout.bounds;
+    assert!(
+        menu_bounds.origin.y.0 >= 52.0 && !menu_layout.clipped,
+        "header menu button must clear top safe_area (52pt) without clipping: {menu_layout:?}"
+    );
+    let compose_layout = app
+        .screen()
+        .layout("id:compose-button")
+        .expect("query compose button")
+        .expect("compose button renders");
+    let compose_bounds = compose_layout.bounds;
+    assert!(
+        compose_bounds.origin.y.0 >= 52.0
+            && compose_bounds.origin.x.0 + compose_bounds.size.width.0 <= 390.5
+            && !compose_layout.clipped,
+        "compose button must clear top safe_area and stay inside 390pt width: {compose_layout:?}"
+    );
+
+    // 2. Opening a conversation on 390pt phone fits within viewport (no 380pt min_w overflow)
+    //    and Android Back button closes reader back to Inbox.
+    app.press("Native Shell prototype review & Friday demo")
+        .expect("open thread on phone");
+    app.wait_for("id:reader-pane").expect("reader opens");
+    let reader_bounds = app
+        .screen()
+        .layout("id:reader-pane")
+        .expect("query reader bounds")
+        .expect("reader bounds")
+        .bounds;
+    assert!(
+        reader_bounds.size.width.0 <= 390.5 && reader_bounds.origin.y.0 >= 52.0,
+        "reader must fit 390pt phone width and clear top safe_area: {reader_bounds:?}"
+    );
+    app.back().expect("android back closes reader");
+    app.wait_for_gone("id:reader-pane", Duration::from_secs(2))
+        .expect("reader closed via Android Back");
+
+    // 3. Open compact drawer -> navigate to Settings -> exit via visible Back button.
+    app.press("id:mail-compact-menu").expect("open compact drawer");
+    app.wait_for("id:tab-settings").expect("drawer shows Settings");
+    app.press("id:tab-settings").expect("enter Settings");
+    app.wait_for("Appearance & Runtime").expect("Settings renders");
+    let settings_bounds = app
+        .screen()
+        .layout("id:settings-view")
+        .expect("query settings bounds")
+        .expect("settings bounds")
+        .bounds;
+    assert!(
+        settings_bounds.origin.y.0 >= 52.0
+            && settings_bounds.origin.y.0 + settings_bounds.size.height.0 <= 820.5
+            && settings_bounds.size.width.0 <= 390.5,
+        "settings must stay within safe area (y>=52, bottom<=820, w<=390): {settings_bounds:?}"
+    );
+    let back_layout = app
+        .screen()
+        .layout("id:settings-back")
+        .expect("query settings Back button")
+        .expect("settings Back button visible");
+    let back_bounds = back_layout.bounds;
+    assert!(
+        back_bounds.origin.y.0 >= 52.0 && !back_layout.clipped,
+        "settings Back button must clear status bar safe_area without clipping: {back_layout:?}"
+    );
+    app.press("id:settings-back").expect("tap Settings Back button");
+    app.wait_for("Waiting on you")
+        .expect("tapping Settings Back returns to Mail Inbox");
+
+    // 4. Re-enter Settings -> open OAuth form -> Android Back closes form first, then exits Settings.
+    app.press("id:mail-compact-menu").expect("reopen compact drawer");
+    app.wait_for("id:tab-settings").expect("drawer shows Settings");
+    app.press("id:tab-settings").expect("re-enter Settings");
+    app.wait_for("id:add-google-account").expect("Settings Accounts card renders");
+    app.press("id:add-google-account").expect("open Google OAuth form");
+    app.wait_for("id:oauth-client-form").expect("OAuth form renders");
+    app.back().expect("first Android Back closes OAuth form");
+    app.wait_for_gone("id:oauth-client-form", Duration::from_secs(2))
+        .expect("OAuth form closed by Android Back");
+    app.wait_for("id:settings-back")
+        .expect("still in Settings after closing inner form");
+    app.back().expect("second Android Back exits Settings");
+    app.wait_for("Waiting on you")
+        .expect("second Android Back returned from Settings to Mail Inbox");
+
+    // 5. Calendar on phone has compact sidebar menu button and Android Back returns to Mail.
+    app.press("id:mail-compact-menu").expect("open drawer for Calendar");
+    app.wait_for("id:tab-calendar").expect("drawer shows Calendar");
+    app.press("id:tab-calendar").expect("enter Calendar");
+    app.wait_for("id:calendar-compact-menu")
+        .expect("Calendar header shows compact sidebar menu button");
+    app.back().expect("Android Back exits Calendar to Mail");
+    app.wait_for("Waiting on you")
+        .expect("returned to Mail Inbox from Calendar");
+}

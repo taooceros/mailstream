@@ -132,27 +132,38 @@ pub fn sidebar() -> View {
     let s = store::store();
 
     view()
-        .w(px(220.0))
+        .w(move || px(220.0 + safe_area().left.0))
+        .pl(move || safe_area().left)
         .flex_shrink_0()
         .test_id("sidebar")
-        // Top draggable band aligned with macOS traffic lights + sidebar collapse button
+        // Top band aligned with macOS traffic lights (or below Android/iOS status bar safe area)
         .child(
             view()
-                .h(px(46.0))
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .window_drag(true)
-                .pl(move || title_bar().left + px(8.0))
-                .pr(px(8.0))
+                .pt(move || safe_area().top)
                 .child(
-                    view().window_drag(false).child(icon_button(
-                        icons::SIDEBAR,
-                        17.0,
-                        Colors::glyph(),
-                        "Hide Sidebar",
-                        move || s.sidebar_open.set(false),
-                    )),
+                    view()
+                        .h(px(46.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .window_drag(true)
+                        .pl(move || title_bar().left + px(8.0))
+                        .pr(px(8.0))
+                        .child(
+                            view().window_drag(false).child(icon_button(
+                                icons::SIDEBAR,
+                                17.0,
+                                Colors::glyph(),
+                                "Hide Sidebar",
+                                move || {
+                                    if crate::ui::is_compact() {
+                                        crate::swipe::close_compact_drawer();
+                                    } else {
+                                        s.sidebar_open.set(false);
+                                    }
+                                },
+                            )),
+                        ),
                 ),
         )
         .child(
@@ -333,7 +344,8 @@ fn sync_status_footer() -> View {
 
     view()
         .px(px(12.0))
-        .py(px(9.0))
+        .pt(px(9.0))
+        .pb(move || px(9.0 + safe_area().bottom.0))
         .border_t_1()
         .border_color(Colors::line())
         .test_id("sidebar-sync-status")

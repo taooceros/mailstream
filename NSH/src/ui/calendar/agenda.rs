@@ -11,7 +11,6 @@ use crate::design::{
     popover_shadow, tag_chip,
 };
 use crate::store;
-use crate::swipe::COMPACT_WIDTH;
 use crate::ui::avatars;
 
 use super::grid;
@@ -28,11 +27,11 @@ pub fn calendar_main_island() -> View {
     view()
         .flex_1()
         .min_w(px(0.0))
-        .rounded(px(14.0))
+        .rounded(crate::ui::island_radius)
         .bg(Colors::tray())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .child(header_bar())
         .child(dynamic(move || {
@@ -40,7 +39,7 @@ pub fn calendar_main_island() -> View {
             let _tick = st.clock_tick.get();
             let now = Local::now();
             let today = now.date_naive();
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             let raw_view = st.view.get();
             let mode = if compact && raw_view == CalendarViewMode::Week {
                 CalendarViewMode::Agenda
@@ -103,20 +102,40 @@ fn header_bar() -> View {
                 .gap(px(10.0))
                 .child(
                     view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(1.5))
+                        .child(dynamic(move || {
+                            crate::ui::is_compact().then(|| {
+                                icon_button(
+                                    icons::SIDEBAR,
+                                    17.0,
+                                    Colors::glyph(),
+                                    "Show Sidebar",
+                                    crate::swipe::toggle_compact_drawer,
+                                )
+                                .test_id("calendar-compact-menu")
+                                .into_element()
+                            })
+                        }))
                         .child(
                             view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(1.5))
                                 .child(
-                                    text("Calendar")
-                                        .text_size(px(16.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(Colors::text()),
-                                )
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text("Calendar")
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(Colors::text()),
+                                        )
                                 .child(dynamic(move || {
                                     let loading = s
                                         .calendar
@@ -147,6 +166,7 @@ fn header_bar() -> View {
                             .text_size(px(12.0))
                             .text_color(Colors::muted())
                             .number_of_lines(1),
+                                ),
                         ),
                 )
                 .child(
@@ -239,7 +259,7 @@ fn view_mode_switcher() -> View {
         .items_center()
         .gap(px(2.0))
         .child(dynamic(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             let active = st.view.get();
             let modes: &[CalendarViewMode] = if compact {
                 &[CalendarViewMode::Agenda, CalendarViewMode::Day]

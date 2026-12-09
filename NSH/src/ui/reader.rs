@@ -43,12 +43,18 @@ pub fn reader_island() -> impl IntoElement {
 
     view()
         .flex_1()
-        .min_w(px(380.0))
-        .rounded(px(14.0))
+        .min_w(move || {
+            if crate::ui::is_compact() {
+                px(0.0)
+            } else {
+                px(380.0)
+            }
+        })
+        .rounded(crate::ui::island_radius)
         .bg(Colors::background())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .test_id("reader-pane")
         .child(dynamic(move || {
@@ -184,24 +190,33 @@ fn thread_view(thread: Thread) -> View {
         .child(
             view()
                 .h(px(46.0))
-                .px(px(12.0))
+                .px(move || if crate::ui::is_compact() { px(8.0) } else { px(12.0) })
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(4.0))
                 .border_b_1()
                 .border_color(Colors::line())
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
-                        .child(icon_button(
-                            icons::CLOSE,
-                            16.0,
-                            Colors::glyph(),
-                            "Close reader",
-                            store::close_reader,
-                        ))
+                        .gap(px(2.0))
+                        .child(dynamic(move || {
+                            icon_button(
+                                if crate::ui::is_compact() {
+                                    icons::CHEVRON_LEFT
+                                } else {
+                                    icons::CLOSE
+                                },
+                                if crate::ui::is_compact() { 18.0 } else { 16.0 },
+                                Colors::glyph(),
+                                "Close reader",
+                                store::close_reader,
+                            )
+                            .test_id("reader-close")
+                            .into_element()
+                        }))
                         .child(icon_button(
                             if starred { icons::STAR_FILL } else { icons::STAR },
                             16.0,
@@ -248,31 +263,64 @@ fn thread_view(thread: Thread) -> View {
                             move || store::trash(id_trash.clone()),
                         )),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(pill_button(Some(icons::REPLY), "Reply", false, move || {
-                            store::open_compose_reply(&thread_reply, false);
-                        }))
-                        .child(pill_button(
-                            Some(icons::REPLY_ALL),
-                            "Reply All",
-                            false,
-                            move || {
-                                store::open_compose_reply(&thread_reply_all, true);
-                            },
-                        ))
-                        .child(pill_button(
-                            Some(icons::FORWARD),
-                            "Forward",
-                            false,
-                            move || {
-                                store::open_compose_forward(&thread_fwd);
-                            },
-                        )),
-                ),
+                .child(dynamic(move || {
+                    let t_reply = thread_reply.clone();
+                    let t_reply_all = thread_reply_all.clone();
+                    let t_fwd = thread_fwd.clone();
+                    if crate::ui::is_compact() {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(icon_button(
+                                icons::REPLY,
+                                16.0,
+                                Colors::glyph(),
+                                "Reply",
+                                move || store::open_compose_reply(&t_reply, false),
+                            ))
+                            .child(icon_button(
+                                icons::REPLY_ALL,
+                                16.0,
+                                Colors::glyph(),
+                                "Reply All",
+                                move || store::open_compose_reply(&t_reply_all, true),
+                            ))
+                            .child(icon_button(
+                                icons::FORWARD,
+                                16.0,
+                                Colors::glyph(),
+                                "Forward",
+                                move || store::open_compose_forward(&t_fwd),
+                            ))
+                            .into_element()
+                    } else {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(pill_button(Some(icons::REPLY), "Reply", false, move || {
+                                store::open_compose_reply(&t_reply, false);
+                            }))
+                            .child(pill_button(
+                                Some(icons::REPLY_ALL),
+                                "Reply All",
+                                false,
+                                move || {
+                                    store::open_compose_reply(&t_reply_all, true);
+                                },
+                            ))
+                            .child(pill_button(
+                                Some(icons::FORWARD),
+                                "Forward",
+                                false,
+                                move || {
+                                    store::open_compose_forward(&t_fwd);
+                                },
+                            ))
+                            .into_element()
+                    }
+                })),
         )
         // Scrollable subject + remote bar + messages
         .child(
@@ -281,7 +329,7 @@ fn thread_view(thread: Thread) -> View {
                 .flex_1()
                 .child(
                     view()
-                        .px(px(20.0))
+                        .px(move || if crate::ui::is_compact() { px(12.0) } else { px(20.0) })
                         .py(px(16.0))
                         .gap(px(14.0))
                         // Thread subject header
@@ -499,7 +547,7 @@ fn remote_content_bar(conv_id: String, msg_ids: Vec<String>) -> View {
                 .child(
                     text(message)
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(0.0))
                         .text_size(px(12.5))
                         .text_color(Colors::text()),
                 )

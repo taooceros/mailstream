@@ -29,18 +29,118 @@ use crate::design::{Colors, popover_shadow};
 use crate::store::{self, Section};
 use crate::swipe::{self, COMPACT_WIDTH};
 
+/// Whether the app runs on a mobile platform (Android / iOS) with edge-to-edge system bars.
+pub fn is_mobile() -> bool {
+    !os().is_desktop()
+}
+
+/// Whether the viewport is narrow enough for single-pane + slide-over drawer layout.
+/// On mobile, starts compact even before the first layout resize reports `window().width`.
+pub fn is_compact() -> bool {
+    let w = window().width.0;
+    if w <= 0.0 {
+        is_mobile()
+    } else {
+        w < COMPACT_WIDTH
+    }
+}
+
+/// Outer corner radius for top-level workspace islands (flush edge-to-edge on compact mobile).
+pub fn island_radius() -> Length {
+    if is_mobile() && is_compact() {
+        px(0.0).into()
+    } else {
+        px(14.0).into()
+    }
+}
+
+/// Outer border width for top-level workspace islands (borderless flush on compact mobile).
+pub fn island_border() -> AbsoluteLength {
+    if is_mobile() && is_compact() {
+        px(0.0).into()
+    } else {
+        px(1.0).into()
+    }
+}
+
+/// Unified hierarchical back/dismiss handler shared by Android hardware/gesture Back and Escape.
+/// Returns `true` when an overlay, subpage, detail pane, or non-root section was closed, and
+/// `false` only at the root Mail Inbox so Android can exit/minimize the app naturally.
+pub fn handle_back_action() -> bool {
+    let st = store::store();
+    if tags::is_open() {
+        tags::close();
+        return true;
+    }
+    if swipe::is_compact_drawer_open() {
+        swipe::close_compact_drawer();
+        return true;
+    }
+    if compose::is_open() && !compose::is_minimized() && compose::handle_escape() {
+        return true;
+    }
+    match st.section.get_untracked() {
+        Section::Settings => {
+            if settings::handle_back() {
+                return true;
+            }
+            store::close_settings();
+            true
+        }
+        Section::Chat => {
+            if chat::handle_back() {
+                return true;
+            }
+            if is_compact() {
+                store::select_section(Section::Mail);
+                return true;
+            }
+            false
+        }
+        Section::Calendar => {
+            if calendar::handle_back() {
+                return true;
+            }
+            if is_compact() {
+                store::select_section(Section::Mail);
+                return true;
+            }
+            false
+        }
+        Section::Mail => {
+            if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
+                list::blur_search();
+                store::clear_search();
+                return true;
+            }
+            if list::clear_selection() {
+                return true;
+            }
+            if st.open_bundle.get_untracked().is_some() {
+                store::close_bundle();
+                return true;
+            }
+            if st.selected_id.get_untracked().is_some() {
+                store::close_reader();
+                return true;
+            }
+            false
+        }
+    }
+}
 
 pub fn shell() -> impl IntoElement {
     let s = store::store();
 
     // Native hidden title bar with macOS traffic lights integrated into the sidebar band.
-    let mut bar = TitleBarOptions::default();
-    bar.style = TitleBarStyle::Hidden;
-    bar.height = Some(px(46.0));
-    let mut attrs = WindowAttributes::default();
-    attrs.title_bar = Some(bar);
-    current_window().set(attrs);
-
+    if os().is_desktop() {
+        let mut bar = TitleBarOptions::default();
+        bar.style = TitleBarStyle::Hidden;
+        bar.height = Some(px(46.0));
+        let mut attrs = WindowAttributes::default();
+        attrs.title_bar = Some(bar);
+        current_window().set(attrs);
+    }
     // Keyboard shortcuts matching GPUI / Gmail conventions (`When::NotEditing` never hijacks
     // focused text inputs or web views).
     let nav_opts = KeyOptions {
@@ -63,8 +163,7 @@ pub fn shell() -> impl IntoElement {
     compose::bind_global_keys();
     on_key("cmd+r", |_| store::refresh_all());
     on_key("cmd+\\", |_| {
-        let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-        if compact {
+        if is_compact() {
             swipe::toggle_compact_drawer();
         } else {
             store::store().sidebar_open.update(|v| *v = !*v);
@@ -232,6 +331,7 @@ pub fn shell() -> impl IntoElement {
         when: When::Always,
         ..Default::default()
     };
+    on_back_press(handle_back_action);
     on_key_with("escape", always_opts, |_| {
         let st = store::store();
         if tags::is_open() {
@@ -240,6 +340,10 @@ pub fn shell() -> impl IntoElement {
             swipe::close_compact_drawer();
         } else if compose::handle_escape() {
             // Handled by active compose column/popover
+        } else if st.section.get_untracked() == Section::Settings {
+            if !settings::handle_back() && is_compact() {
+                store::close_settings();
+            }
         } else if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
             list::blur_search();
             store::clear_search();
@@ -256,12 +360,20 @@ pub fn shell() -> impl IntoElement {
     view()
         .flex_1()
         .flex_row()
-        .bg(Colors::window())
+        .bg(move || {
+            if is_mobile() && is_compact() {
+                match s.section.get() {
+                    Section::Mail if s.selected_id.get().is_none() => Colors::tray(),
+                    _ => Colors::background(),
+                }
+            } else {
+                Colors::window()
+            }
+        })
         .relative()
         // Left navigation: full sidebar or collapsed rail (hidden on compact mobile viewports)
         .child(dynamic(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-            if compact {
+            if is_compact() {
                 return None;
             }
             let fold_for_compose =
@@ -272,16 +384,37 @@ pub fn shell() -> impl IntoElement {
                 Some(sidebar::rail().into_element())
             }
         }))
-        // Full-height rounded island area (`GPUI`: 10pt top/right/bottom margins, 10pt gap)
+        // Full-height workspace: desktop floats rounded islands with 10pt window padding;
+        // mobile fills edge-to-edge cleanly inside the system safe area and above the keyboard.
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .py(px(10.0))
-                .pr(px(10.0))
+                .pt(move || {
+                    let safe = safe_area().top.0;
+                    let margin = if is_mobile() && is_compact() { 0.0 } else { 10.0 };
+                    px(safe + margin)
+                })
+                .pb(move || {
+                    let bottom = safe_area().bottom.0.max(keyboard_height().0);
+                    let margin = if is_mobile() && is_compact() { 0.0 } else { 10.0 };
+                    px(bottom + margin)
+                })
+                .pr(move || {
+                    let safe = safe_area().right.0;
+                    let margin = if is_mobile() && is_compact() { 0.0 } else { 10.0 };
+                    px(safe + margin)
+                })
                 .pl(move || {
-                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-                    if compact { px(10.0) } else { px(0.0) }
+                    let safe = safe_area().left.0;
+                    let margin = if is_mobile() && is_compact() {
+                        0.0
+                    } else if is_compact() {
+                        10.0
+                    } else {
+                        0.0
+                    };
+                    px(safe + margin)
                 })
                 .flex_row()
                 .child(compose::compose_docked_leading())
@@ -293,7 +426,6 @@ pub fn shell() -> impl IntoElement {
                 }))
                 .child(compose::compose_docked_trailing()),
         )
-        // Compact left-edge gesture strip & slide-over navigation drawer
         .child(swipe::compact_drawer_edge())
         .child(swipe::compact_drawer_overlay(sidebar::sidebar))
         // Floating Tag & Category editor popover
@@ -309,9 +441,11 @@ fn mail_workspace() -> View {
     let mail_width = move || {
         let win_w = window().width.0;
         let total = if win_w > 0.0 { win_w } else { 1240.0 };
-        let compact = win_w > 0.0 && win_w < COMPACT_WIDTH;
-        if compact {
-            (total - 20.0).max(0.0)
+        let safe = safe_area();
+        let safe_h = safe.left.0 + safe.right.0;
+        if is_compact() {
+            let margin = if is_mobile() { 0.0 } else { 20.0 };
+            (total - safe_h - margin).max(0.0)
         } else {
             let fold_for_compose =
                 compose::is_docked() && win_w > 0.0 && win_w < 1360.0;
@@ -321,7 +455,7 @@ fn mail_workspace() -> View {
             } else {
                 0.0
             };
-            (total - sidebar_w - compose_w - 10.0).max(0.0)
+            (total - safe_h - sidebar_w - compose_w - 10.0).max(0.0)
         }
     };
 
@@ -351,9 +485,8 @@ fn mail_workspace() -> View {
                 .bottom(px(0.0))
                 .left(px(0.0))
                 .w(move || {
-                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
                     let total = mail_width();
-                    if s.selected_id.get().is_none() || compact || reader_swipe_active.get() {
+                    if s.selected_id.get().is_none() || is_compact() || reader_swipe_active.get() {
                         Length::from(px(total))
                     } else {
                         Length::from(px(list::split_list_width(total)))
@@ -363,8 +496,7 @@ fn mail_workspace() -> View {
         )
         // Draggable split handle between list and reader (wide mode at rest only, matching GPUI).
         .child(dynamic(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-            if s.selected_id.get().is_none() || compact || reader_swipe_active.get() {
+            if s.selected_id.get().is_none() || is_compact() || reader_swipe_active.get() {
                 return None;
             }
             Some(
@@ -382,7 +514,7 @@ fn mail_workspace() -> View {
             if s.selected_id.get().is_none() {
                 return None;
             }
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = is_compact();
             let on_progress = move |progress: swipe::SwipeProgress| {
                 let active = !matches!(progress, swipe::SwipeProgress::Idle);
                 if reader_swipe_active.get_untracked() != active {
@@ -446,7 +578,7 @@ fn toast_banner() -> impl IntoElement {
         Some(
             view()
                 .absolute()
-                .bottom(px(20.0))
+                .bottom(move || px(20.0 + safe_area().bottom.0.max(keyboard_height().0)))
                 .left(px(0.0))
                 .right(px(0.0))
                 .items_center()

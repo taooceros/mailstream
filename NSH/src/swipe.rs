@@ -1357,7 +1357,7 @@ pub fn compact_drawer_edge() -> impl IntoElement {
         SwipeKind::DrawerEdge,
         DRAWER_WIDTH,
         move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             compact && !d_trackpad_en.visible.get()
         },
         move |cmd| match cmd {
@@ -1379,12 +1379,12 @@ pub fn compact_drawer_edge() -> impl IntoElement {
     view()
         .absolute()
         .left(px(0.0))
-        .top(px(0.0))
+        .top(move || safe_area().top + px(54.0))
         .bottom(px(0.0))
         .w(px(20.0))
         .test_id("compact-drawer-edge")
         .pointer_events(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             if compact && (!d_ptr.visible.get() || d_ptr.edge_dragging.get()) {
                 PointerEvents::Auto
             } else {
@@ -1399,7 +1399,7 @@ pub fn compact_drawer_edge() -> impl IntoElement {
                 .fail_offset_y(px(12.0)),
         )
         .pan_enabled(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             compact && (!d_enabled.visible.get() || d_enabled.edge_dragging.get())
         })
         .on_pan_start(move |_: &PanEvent| {
@@ -1424,7 +1424,7 @@ pub fn compact_drawer_edge() -> impl IntoElement {
         })
         .when(!macos_monitor_active(), |v| {
             v.on_wheel(move |e: &WheelEvent| {
-                let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                let compact = crate::ui::is_compact();
                 let can_start = compact && !d_wheel.visible.get_untracked();
                 let step = wheel_swipe.feed_wheel(
                     e,
@@ -1628,7 +1628,7 @@ pub fn compact_drawer_overlay(sidebar_content: impl Fn() -> View + 'static) -> i
                         .left(px(0.0))
                         .top(px(0.0))
                         .bottom(px(0.0))
-                        .w(px(DRAWER_WIDTH))
+                        .w(move || px(DRAWER_WIDTH + safe_area().left.0))
                         .flex_row()
                         .bg(Colors::window())
                         .border_r_1()

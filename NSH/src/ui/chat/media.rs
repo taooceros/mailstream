@@ -209,6 +209,7 @@ pub fn render_local_attachment(att: &PendingAttachment) -> View {
     if kind == AttachmentKind::Image && att.path.exists() {
         return view()
             .w(px(260.0))
+            .max_w(relative(1.0))
             .h(px(160.0))
             .rounded(px(10.0))
             .overflow_hidden()
@@ -223,7 +224,7 @@ pub fn render_local_attachment(att: &PendingAttachment) -> View {
             })
             .child(
                 image(path_str)
-                    .w(px(260.0))
+                    .w(relative(1.0))
                     .h(px(160.0))
                     .object_fit(ResizeMode::Cover),
             );
@@ -231,8 +232,8 @@ pub fn render_local_attachment(att: &PendingAttachment) -> View {
 
     let detail = format!("{} · {label}", format_bytes(att.size as i64));
     view()
-        .min_w(px(200.0))
-        .max_w(px(300.0))
+        .min_w(px(0.0))
+        .max_w(relative(1.0))
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(10.0))
@@ -300,6 +301,7 @@ fn render_inline_image(
 
                 view()
                     .w(px(320.0))
+                    .max_w(relative(1.0))
                     .rounded(px(10.0))
                     .overflow_hidden()
                     .border_1()
@@ -315,7 +317,7 @@ fn render_inline_image(
                     })
                     .child(
                         image(path_str)
-                            .w(px(320.0))
+                            .w(relative(1.0))
                             .h(px(192.0))
                             .object_fit(ResizeMode::Cover),
                     )
@@ -360,6 +362,7 @@ fn render_inline_image(
             .into_element(),
             None | Some(FileDownloadState::Loading) => view()
                 .w(px(240.0))
+                .max_w(relative(1.0))
                 .h(px(150.0))
                 .rounded(px(10.0))
                 .bg(Colors::fill())
@@ -403,6 +406,7 @@ fn render_video_card(
             let path_ext = path.clone();
             return view()
                 .w(px(320.0))
+                .max_w(relative(1.0))
                 .rounded(px(10.0))
                 .overflow_hidden()
                 .border_1()
@@ -411,7 +415,7 @@ fn render_video_card(
                 .test_id(&tid)
                 .child(
                     video(uri)
-                        .w(px(320.0))
+                        .w(relative(1.0))
                         .h(px(180.0))
                         .controls(true)
                         .paused(false),

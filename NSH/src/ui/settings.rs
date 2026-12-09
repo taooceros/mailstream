@@ -18,6 +18,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use nsh_base::input;
 use nsh_core::notifications::NotificationPermission;
+use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 
 use crate::design::{Colors, account_color, icon, icon_button, icons, island_shadow, tag_chip};
@@ -28,6 +29,7 @@ use crate::engine::{
 };
 use crate::notifications;
 use crate::store::{self, AppearanceChoice};
+use crate::swipe;
 
 #[cfg(target_os = "macos")]
 const MONO_FONT: &str = "Menlo";
@@ -55,7 +57,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "Notifications",
-        "macOS desktop notifications for incoming mail and Google Chat.",
+        "System notifications for incoming mail and Google Chat.",
         &["notifications."],
     ),
     (
@@ -1123,7 +1125,38 @@ fn sync_mail_summary(mail: &SyncMail) -> Option<String> {
     }
 }
 
-// MARK: - Root Settings View
+// MARK: - Back Navigation & Root Settings View
+
+/// Handles in-Settings back navigation (subpages, inline forms, confirmations).
+/// Returns `true` when an inner layer was closed, or `false` when Settings itself should exit.
+pub fn handle_back() -> bool {
+    let st = ui_state();
+    if st.full_list.get_untracked().is_some() {
+        close_full_list();
+        return true;
+    }
+    if st.sync_confirm_reset.get_untracked() {
+        st.sync_confirm_reset.set(false);
+        return true;
+    }
+    if st.sync_confirm_remove.get_untracked().is_some() {
+        st.sync_confirm_remove.set(None);
+        return true;
+    }
+    if st.confirming_remove.get_untracked().is_some() {
+        st.confirming_remove.set(None);
+        return true;
+    }
+    if st.renaming_account.get_untracked().is_some() {
+        cancel_rename();
+        return true;
+    }
+    if st.client_form.get_untracked().is_some() {
+        cancel_client_form();
+        return true;
+    }
+    false
+}
 
 pub fn settings_view() -> impl IntoElement {
     ensure_auxiliary_loaded();
@@ -1131,12 +1164,14 @@ pub fn settings_view() -> impl IntoElement {
 
     view()
         .flex_1()
-        .rounded(px(14.0))
+        .min_w(px(0.0))
+        .rounded(crate::ui::island_radius)
         .bg(Colors::background())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
+        .test_id("settings-view")
         .child(dynamic(move || match st.full_list.get() {
             Some(kind) => full_list_subpage(kind).into_element(),
             None => main_settings_page().into_element(),
@@ -1152,30 +1187,66 @@ fn main_settings_page() -> View {
         .child(
             view()
                 .h(px(46.0))
-                .px(px(18.0))
+                .px(move || if crate::ui::is_compact() { px(12.0) } else { px(18.0) })
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .border_b_1()
                 .border_color(Colors::line())
                 .child(
-                    text("Settings")
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Colors::text()),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(dynamic(move || {
+                            crate::ui::is_compact().then(|| {
+                                icon_button(
+                                    icons::CHEVRON_LEFT,
+                                    18.0,
+                                    Colors::glyph(),
+                                    "Back",
+                                    store::close_settings,
+                                )
+                                .test_id("settings-back")
+                                .into_element()
+                            })
+                        }))
+                        .child(
+                            text("Settings")
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Colors::text())
+                                .number_of_lines(1),
+                        ),
                 )
-                .child(
-                    text("Native Shell (longbridge/nsh) · Shared Mailstream Engine")
-                        .text_size(px(11.5))
-                        .text_color(Colors::muted()),
-                ),
+                .child(dynamic(move || {
+                    if crate::ui::is_compact() {
+                        icon_button(
+                            icons::SIDEBAR,
+                            17.0,
+                            Colors::glyph(),
+                            "Show Sidebar",
+                            swipe::toggle_compact_drawer,
+                        )
+                        .test_id("settings-compact-menu")
+                        .into_element()
+                    } else {
+                        text("Native Shell (longbridge/nsh) · Shared Mailstream Engine")
+                            .text_size(px(11.5))
+                            .text_color(Colors::muted())
+                            .into_element()
+                    }
+                })),
         )
         .child(
             scroll().flex_1().child(
                 view()
-                    .p(px(20.0))
+                    .p(move || if crate::ui::is_compact() { px(12.0) } else { px(20.0) })
                     .max_w(px(780.0))
-                    .gap(px(18.0))
+                    .gap(move || if crate::ui::is_compact() { px(12.0) } else { px(18.0) })
                     // 1. Appearance & Runtime
                     .child(appearance_card())
                     // 2. Connected Accounts & OAuth
@@ -1300,71 +1371,80 @@ fn main_settings_page() -> View {
 
 fn appearance_card() -> View {
     let s = store::store();
-    settings_card(
-        "Appearance & Runtime",
-        "Native macOS AppKit views with CoreText layout and 120Hz display link.",
-    )
-    .child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .py(px(6.0))
-            .border_t_1()
-            .border_color(Colors::line())
-            .child(
-                text("Theme")
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(Colors::text()),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .gap(px(4.0))
-                    .p(px(3.0))
-                    .rounded(px(9.0))
-                    .bg(Colors::chip())
-                    .child(appearance_pill("System", AppearanceChoice::System))
-                    .child(appearance_pill("Light", AppearanceChoice::Light))
-                    .child(appearance_pill("Dark", AppearanceChoice::Dark)),
-            ),
-    )
-    .child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .py(px(6.0))
-            .border_t_1()
-            .border_color(Colors::line())
-            .child(
-                view()
-                    .gap(px(2.0))
-                    .child(
-                        text("Performance Monitor (FPS / Main / Core)")
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Colors::text()),
-                    )
-                    .child(
-                        text("Shows live NSH frame time, drop rate, CPU and memory HUD.")
-                            .text_size(px(11.5))
-                            .text_color(Colors::muted()),
-                    ),
-            )
-            .child(toggle_pill(
-                move || s.fps_on.get(),
-                || {
-                    let next = !store::store().fps_on.get_untracked();
-                    store::set_fps(next);
-                    write_setting(
-                        "gpui.showFrameRate".to_owned(),
-                        Some(SettingValue::Flag { enabled: next }),
-                    );
-                },
-            )),
-    )
+    let runtime_desc = match os() {
+        Os::Android => "Native Android views with 120Hz animation engine.",
+        Os::Ios => "Native iOS views with 120Hz display link.",
+        Os::Linux => "Native Linux views with shared Mailstream engine.",
+        Os::Windows => "Native Windows views with shared Mailstream engine.",
+        _ => "Native macOS AppKit views with CoreText layout and 120Hz display link.",
+    };
+    settings_card("Appearance & Runtime", runtime_desc)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(Colors::line())
+                .child(
+                    text("Theme")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Colors::text()),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .p(px(3.0))
+                        .rounded(px(9.0))
+                        .bg(Colors::chip())
+                        .child(appearance_pill("System", AppearanceChoice::System))
+                        .child(appearance_pill("Light", AppearanceChoice::Light))
+                        .child(appearance_pill("Dark", AppearanceChoice::Dark)),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(Colors::line())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text("Performance Monitor (FPS / Main / Core)")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text()),
+                        )
+                        .child(
+                            text("Shows live NSH frame time, drop rate, CPU and memory HUD.")
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted()),
+                        ),
+                )
+                .child(toggle_pill(
+                    move || s.fps_on.get(),
+                    || {
+                        let next = !store::store().fps_on.get_untracked();
+                        store::set_fps(next);
+                        write_setting(
+                            "gpui.showFrameRate".to_owned(),
+                            Some(SettingValue::Flag { enabled: next }),
+                        );
+                    },
+                )),
+        )
 }
 
 // MARK: - Accounts Card
@@ -1668,9 +1748,10 @@ fn account_row(
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(8.0))
                 .child(
                     view()
                         .flex_1()
@@ -1815,82 +1896,108 @@ fn oauth_client_form(meta: ClientFormMeta) -> View {
         );
     }
 
+    let compact = crate::ui::is_compact();
+    let id_input = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(30.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .bg(Colors::fill())
+        .border_1()
+        .border_color(Colors::border())
+        .justify_center()
+        .child(
+            input()
+                .h(px(26.0))
+                .text_size(px(12.5))
+                .text_color(Colors::text())
+                .placeholder_color(Colors::placeholder_hsla)
+                .placeholder(id_placeholder)
+                .value(move || st.client_id_draft.get())
+                .on_change(move |v: &str| st.client_id_draft.set(v.to_owned()))
+                .on_submit(move |_: &str| submit_client_form())
+                .test_id("oauth-client-id"),
+        );
+    let secret_input = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(30.0))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .bg(Colors::fill())
+        .border_1()
+        .border_color(Colors::border())
+        .justify_center()
+        .child(
+            input()
+                .h(px(26.0))
+                .text_size(px(12.5))
+                .text_color(Colors::text())
+                .placeholder_color(Colors::placeholder_hsla)
+                .placeholder(secret_placeholder)
+                .masked(true)
+                .value(move || st.client_secret_draft.get())
+                .on_change(move |v: &str| {
+                    st.client_secret_draft.set(v.to_owned())
+                })
+                .on_submit(move |_: &str| submit_client_form())
+                .test_id("oauth-client-secret"),
+        );
+    let id_row = if compact {
+        view()
+            .gap(px(4.0))
+            .child(
+                text(format!("{id_label}:"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::text()),
+            )
+            .child(id_input)
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                text(format!("{id_label}:"))
+                    .w(px(104.0))
+                    .flex_shrink_0()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::text()),
+            )
+            .child(id_input)
+    };
+    let secret_row = if compact {
+        view()
+            .gap(px(4.0))
+            .child(
+                text("Client secret:")
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::text()),
+            )
+            .child(secret_input)
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                text("Client secret:")
+                    .w(px(104.0))
+                    .flex_shrink_0()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::text()),
+            )
+            .child(secret_input)
+    };
+
     box_view
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    text(format!("{id_label}:"))
-                        .w(px(104.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(Colors::text()),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(Colors::fill())
-                        .border_1()
-                        .border_color(Colors::border())
-                        .justify_center()
-                        .child(
-                            input()
-                                .h(px(26.0))
-                                .text_size(px(12.5))
-                                .text_color(Colors::text())
-                                .placeholder_color(Colors::placeholder_hsla)
-                                .placeholder(id_placeholder)
-                                .value(move || st.client_id_draft.get())
-                                .on_change(move |v: &str| st.client_id_draft.set(v.to_owned()))
-                                .on_submit(move |_: &str| submit_client_form())
-                                .test_id("oauth-client-id"),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    text("Client secret:")
-                        .w(px(104.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(Colors::text()),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(Colors::fill())
-                        .border_1()
-                        .border_color(Colors::border())
-                        .justify_center()
-                        .child(
-                            input()
-                                .h(px(26.0))
-                                .text_size(px(12.5))
-                                .text_color(Colors::text())
-                                .placeholder_color(Colors::placeholder_hsla)
-                                .placeholder(secret_placeholder)
-                                .masked(true)
-                                .value(move || st.client_secret_draft.get())
-                                .on_change(move |v: &str| {
-                                    st.client_secret_draft.set(v.to_owned())
-                                })
-                                .on_submit(move |_: &str| submit_client_form())
-                                .test_id("oauth-client-secret"),
-                        ),
-                ),
-        )
+        .child(id_row)
+        .child(secret_row)
         .child(dynamic(move || {
             st.client_error.get().map(|err| {
                 text(err)
@@ -2706,29 +2813,47 @@ fn notification_permission_row() -> View {
         .border_color(Colors::line())
         .child(dynamic(move || {
             let perm = notifications::permission();
+            let (os_name, settings_hint) = match os() {
+                Os::Android => (
+                    "Android",
+                    "Blocked in Android App Settings → Notifications → Mailstream NSH.",
+                ),
+                Os::Ios => (
+                    "iOS",
+                    "Blocked in iOS Settings → Notifications → Mailstream NSH.",
+                ),
+                Os::MacOs => (
+                    "macOS",
+                    "Blocked in macOS System Settings → Notifications → Mailstream NSH.",
+                ),
+                _ => (
+                    "System",
+                    "Blocked in your system notification settings for Mailstream NSH.",
+                ),
+            };
             let (badge_text, badge_color, desc, show_request) = match perm {
                 NotificationPermission::Granted => (
                     "Allowed",
                     Colors::success(),
-                    "macOS notification permission is granted.",
+                    format!("{os_name} notification permission is granted."),
                     false,
                 ),
                 NotificationPermission::Default => (
                     "Not requested",
                     Colors::muted(),
-                    "Allow macOS notifications so new mail and chat alerts can appear.",
+                    format!("Allow {os_name} notifications so new mail and chat alerts can appear."),
                     true,
                 ),
                 NotificationPermission::Denied => (
                     "Denied",
                     Colors::danger(),
-                    "Blocked in macOS System Settings → Notifications → Mailstream NSH.",
+                    settings_hint.to_owned(),
                     false,
                 ),
                 NotificationPermission::Unavailable => (
                     "Unavailable",
                     Colors::muted(),
-                    "OS notifications require running the packaged Mailstream NSH.app bundle.",
+                    "OS notifications require running the packaged Mailstream NSH app.".to_owned(),
                     false,
                 ),
             };
@@ -2743,7 +2868,7 @@ fn notification_permission_row() -> View {
                         .min_w(px(0.0))
                         .gap(px(2.0))
                         .child(
-                            text("macOS Notification Permission")
+                            text(format!("{os_name} Notification Permission"))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(Colors::text()),
@@ -2899,19 +3024,40 @@ fn setting_row(entry: SettingEntry) -> View {
         .test_id(&tid)
     });
 
-    let mut header = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(setting_label(&entry, range));
-
-    if let Some(ctrl) = control {
-        header = header.child(ctrl);
-    }
-    if let Some(reset) = reset_btn {
-        header = header.child(reset);
-    }
+    let stack_control = crate::ui::is_compact()
+        && !matches!(entry.value, SettingValue::Flag { .. })
+        && (control.is_some() || reset_btn.is_some());
+    let header = if stack_control {
+        let mut ctrl_row = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0));
+        if let Some(ctrl) = control {
+            ctrl_row = ctrl_row.child(ctrl);
+        }
+        if let Some(reset) = reset_btn {
+            ctrl_row = ctrl_row.child(reset);
+        }
+        view()
+            .gap(px(8.0))
+            .child(setting_label(&entry, range))
+            .child(ctrl_row)
+    } else {
+        let mut row = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(setting_label(&entry, range));
+        if let Some(ctrl) = control {
+            row = row.child(ctrl);
+        }
+        if let Some(reset) = reset_btn {
+            row = row.child(reset);
+        }
+        row
+    };
 
     let mut row = view()
         .py(px(10.0))
@@ -2919,7 +3065,6 @@ fn setting_row(entry: SettingEntry) -> View {
         .border_color(Colors::line())
         .gap(px(6.0))
         .child(header);
-
     if let Some(addresses) = addresses_value {
         row = row.child(addresses_editor(key, addresses));
     }
@@ -2971,6 +3116,7 @@ fn setting_text_field(
 
     let mut box_row = view()
         .w(px(width))
+        .max_w(relative(1.0))
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(7.0))
@@ -3133,7 +3279,9 @@ fn addresses_editor(key: String, addresses: Vec<String>) -> View {
             .gap(px(6.0))
             .child(
                 view()
-                    .w(px(240.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .max_w(px(260.0))
                     .h(px(28.0))
                     .px(px(8.0))
                     .rounded(px(7.0))
@@ -3332,20 +3480,37 @@ fn tagging_devices_row(entry: SettingEntry) -> View {
                 )
         }));
 
-    let mut header = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(setting_label(&entry, None))
-        .child(mode_buttons);
-
-    if changed {
-        header = header.child(action_button("Reset", ButtonTone::PlainAccent, || {
-            write_setting(TAGGING_DEVICES_MODE.to_owned(), None);
-        }));
-    }
-
+    let header = if crate::ui::is_compact() {
+        let mut ctrl_row = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(mode_buttons);
+        if changed {
+            ctrl_row = ctrl_row.child(action_button("Reset", ButtonTone::PlainAccent, || {
+                write_setting(TAGGING_DEVICES_MODE.to_owned(), None);
+            }));
+        }
+        view()
+            .gap(px(8.0))
+            .child(setting_label(&entry, None))
+            .child(ctrl_row)
+    } else {
+        let mut row = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(setting_label(&entry, None))
+            .child(mode_buttons);
+        if changed {
+            row = row.child(action_button("Reset", ButtonTone::PlainAccent, || {
+                write_setting(TAGGING_DEVICES_MODE.to_owned(), None);
+            }));
+        }
+        row
+    };
     let mut row = view()
         .py(px(10.0))
         .border_t_1()
@@ -3990,19 +4155,21 @@ fn status_card() -> View {
                         .gap(px(12.0))
                         .child(
                             text(label)
-                                .w(px(110.0))
+                                .w(px(96.0))
+                                .flex_shrink_0()
                                 .text_size(px(12.0))
                                 .text_color(Colors::muted()),
                         )
                         .child(
                             text(value)
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .text_size(px(12.5))
                                 .text_color(if is_err {
                                     Colors::danger()
                                 } else {
                                     Colors::text()
-                                })
-                                .flex_1(),
+                                }),
                         )
                         .into_element()
                 })
@@ -4015,7 +4182,7 @@ fn status_card() -> View {
 
 fn settings_card(title: &'static str, subtitle: &'static str) -> View {
     view()
-        .p(px(16.0))
+        .p(move || if crate::ui::is_compact() { px(12.0) } else { px(16.0) })
         .rounded(px(12.0))
         .bg(Colors::fill())
         .border_1()

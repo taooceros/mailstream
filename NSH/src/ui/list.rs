@@ -633,12 +633,18 @@ pub fn mail_list_island() -> impl IntoElement {
 
     view()
         .flex_1()
-        .min_w(px(MIN_LIST_WIDTH))
-        .rounded(px(14.0))
+        .min_w(move || {
+            if crate::ui::is_compact() {
+                px(0.0)
+            } else {
+                px(MIN_LIST_WIDTH)
+            }
+        })
+        .rounded(crate::ui::island_radius)
         .bg(Colors::tray())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .relative()
         .child(
@@ -1038,6 +1044,8 @@ fn list_header() -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
                 .window_drag(false)
                 .child(dynamic(move || {
                     if s.search_active.get() {
@@ -1051,20 +1059,25 @@ fn list_header() -> View {
                                 store::clear_search();
                             },
                         ))
-                    } else if window().width.0 > 0.0 && window().width.0 < swipe::COMPACT_WIDTH {
-                        Some(icon_button(
-                            icons::SIDEBAR,
-                            17.0,
-                            Colors::glyph(),
-                            "Show Sidebar",
-                            swipe::toggle_compact_drawer,
-                        ))
+                    } else if crate::ui::is_compact() {
+                        Some(
+                            icon_button(
+                                icons::SIDEBAR,
+                                17.0,
+                                Colors::glyph(),
+                                "Show Sidebar",
+                                swipe::toggle_compact_drawer,
+                            )
+                            .test_id("mail-compact-menu"),
+                        )
                     } else {
                         None
                     }
                 }))
                 .child(
                     view()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .gap(px(1.0))
                         .child(
                             text(move || {

@@ -9,7 +9,7 @@ use crate::design::{
 };
 use crate::engine::{self, ChatSpace, ChatSpaceKind};
 use crate::store;
-use crate::swipe::{self, COMPACT_WIDTH};
+use crate::swipe;
 use crate::ui::chat::avatar::chat_avatar;
 use crate::ui::chat::new_chat::open_new_chat_form;
 use crate::ui::chat::state::{chat_state, load_more_spaces, open_space};
@@ -21,19 +21,18 @@ pub fn spaces_island() -> View {
 
     view()
         .w(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-            if compact {
+            if crate::ui::is_compact() {
                 relative(1.0)
             } else {
                 px(310.0).into()
             }
         })
         .flex_shrink_0()
-        .rounded(px(14.0))
+        .rounded(crate::ui::island_radius)
         .bg(Colors::tray())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .test_id("chat-spaces-island")
         // Header row
@@ -56,9 +55,7 @@ pub fn spaces_island() -> View {
                         .flex_1()
                         .min_w(px(0.0))
                         .child(dynamic(move || {
-                            let compact =
-                                window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-                            compact.then(|| {
+                            crate::ui::is_compact().then(|| {
                                 icon_button(
                                     icons::MENU,
                                     17.0,

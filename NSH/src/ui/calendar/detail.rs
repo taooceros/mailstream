@@ -63,11 +63,11 @@ pub fn event_detail_island(compact: bool) -> View {
     view()
         .flex_1()
         .when(!compact, |v| v.w(px(360.0)))
-        .rounded(px(14.0))
+        .rounded(crate::ui::island_radius)
         .bg(Colors::background())
-        .border_1()
+        .border(crate::ui::island_border)
         .border_color(Colors::card_border())
-        .shadow(island_shadow())
+        .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .test_id("calendar-detail-pane")
         .child(dynamic(move || {
@@ -190,22 +190,37 @@ pub fn event_full_page_overlay() -> impl IntoElement {
                         view()
                             .flex_1()
                             .bg(Colors::window())
-                            .p(px(10.0))
+                            .pt(move || {
+                                let margin = if crate::ui::is_mobile() { 0.0 } else { 10.0 };
+                                px(safe_area().top.0 + margin)
+                            })
+                            .pb(move || {
+                                let margin = if crate::ui::is_mobile() { 0.0 } else { 10.0 };
+                                px(safe_area().bottom.0.max(keyboard_height().0) + margin)
+                            })
+                            .pl(move || {
+                                let margin = if crate::ui::is_mobile() { 0.0 } else { 10.0 };
+                                px(safe_area().left.0 + margin)
+                            })
+                            .pr(move || {
+                                let margin = if crate::ui::is_mobile() { 0.0 } else { 10.0 };
+                                px(safe_area().right.0 + margin)
+                            })
                             .test_id("calendar-event-page")
                             .child(
                                 view()
                                 .flex_1()
-                                .rounded(px(14.0))
+                                .rounded(crate::ui::island_radius)
                                 .bg(Colors::background())
-                                .border_1()
+                                .border(crate::ui::island_border)
                                 .border_color(Colors::card_border())
-                                .shadow(island_shadow())
+                                .when(!crate::ui::is_mobile(), |v| v.shadow(island_shadow()))
                                 .overflow_hidden()
                                 .child(page_toolbar(&item, &accounts, back_label))
                                 .child(
                                     scroll().flex_1().child(
                                         view()
-                                            .px(px(32.0))
+                                            .px(move || if crate::ui::is_compact() { px(14.0) } else { px(32.0) })
                                             .py(px(24.0))
                                             .items_center()
                                             .child(

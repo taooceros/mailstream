@@ -673,27 +673,44 @@ fn register_calendar_shortcuts() {
         }
     });
     on_key_with("escape", always_opts, |_| {
-        let st = ui();
-        if st.editor.get_untracked().is_some() {
-            st.editor.set(None);
-        } else if st.confirm_delete.get_untracked().is_some() {
-            st.confirm_delete.set(None);
-        } else if st.adding_account.get_untracked().is_some() {
-            cancel_add_calendar();
-        } else if st.removing_calendar.get_untracked().is_some() {
-            st.removing_calendar.set(None);
-        } else if st.calendar_list_open.get_untracked() {
-            st.calendar_list_open.set(false);
-        } else if st.page_open.get_untracked() {
-            close_event_page();
-        } else if st.week_popover_event.get_untracked().is_some() {
-            close_week_popover();
-        } else if store::store().selected_event_id.get_untracked().is_some() {
-            close_selected_event();
-        } else if swipe::is_compact_drawer_open() {
-            swipe::close_compact_drawer();
-        }
+        let _ = handle_back();
     });
+}
+
+/// Handles back/escape navigation inside the Calendar section.
+/// Returns `true` when an overlay, modal, page, popover, detail pane, or drawer was closed.
+pub fn handle_back() -> bool {
+    let st = ui();
+    if st.editor.get_untracked().is_some() {
+        st.editor.set(None);
+        true
+    } else if st.confirm_delete.get_untracked().is_some() {
+        st.confirm_delete.set(None);
+        true
+    } else if st.adding_account.get_untracked().is_some() {
+        cancel_add_calendar();
+        true
+    } else if st.removing_calendar.get_untracked().is_some() {
+        st.removing_calendar.set(None);
+        true
+    } else if st.calendar_list_open.get_untracked() {
+        st.calendar_list_open.set(false);
+        true
+    } else if st.page_open.get_untracked() {
+        close_event_page();
+        true
+    } else if st.week_popover_event.get_untracked().is_some() {
+        close_week_popover();
+        true
+    } else if store::store().selected_event_id.get_untracked().is_some() {
+        close_selected_event();
+        true
+    } else if swipe::is_compact_drawer_open() {
+        swipe::close_compact_drawer();
+        true
+    } else {
+        false
+    }
 }
 
 /// Root Calendar workspace rendered when `Section::Calendar` is active.
@@ -712,7 +729,7 @@ pub fn calendar_view() -> impl IntoElement {
         .relative()
         // Left calendars panel on desktop (hidden on compact widths, where the header button opens it)
         .child(dynamic(move || {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             (!compact).then(agenda::calendars_sidebar)
         }))
         // Main calendar island (Header + Views bar + Agenda / Day / Week body)
@@ -723,7 +740,7 @@ pub fn calendar_view() -> impl IntoElement {
             if mode == CalendarViewMode::Week || s.selected_event_id.get().is_none() {
                 return None;
             }
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            let compact = crate::ui::is_compact();
             if compact {
                 Some(
                     swipe::swipe_back_page(

@@ -20,7 +20,6 @@ use nsh_base::input;
 
 use crate::design::{Colors, account_color, avatar_circle, icon, icon_button, icons, island_shadow, popover_shadow};
 use crate::store;
-use crate::swipe::COMPACT_WIDTH;
 
 pub use column::{
     DraftTab, FocusField, RecipientField, compose_store, handle_escape, is_docked, is_floating,
@@ -47,7 +46,7 @@ pub fn bind_global_keys() {
 pub fn compose_docked_leading() -> impl IntoElement {
     let cs = compose_store();
     dynamic(move || {
-        let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+        let compact = crate::ui::is_compact();
         if compact || !is_docked() || !cs.swapped.get() {
             return None;
         }
@@ -65,7 +64,7 @@ pub fn compose_docked_leading() -> impl IntoElement {
 pub fn compose_docked_trailing() -> impl IntoElement {
     let cs = compose_store();
     dynamic(move || {
-        let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+        let compact = crate::ui::is_compact();
         if compact || !is_docked() || cs.swapped.get() {
             return None;
         }
@@ -89,7 +88,7 @@ pub fn compose_overlay() -> impl IntoElement {
         if cs.stashed.get() {
             return Some(minimized_capsule().into_element());
         }
-        let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+        let compact = crate::ui::is_compact();
         if compact {
             return Some(compact_fullscreen_compose().into_element());
         }
@@ -194,6 +193,10 @@ fn compact_fullscreen_compose() -> View {
         view()
             .absolute()
             .inset_0()
+            .pt(move || safe_area().top)
+            .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
+            .pl(move || safe_area().left)
+            .pr(move || safe_area().right)
             .bg(Colors::background())
             .test_id("compose-column")
             .child(compose_panel(false, true)),

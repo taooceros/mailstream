@@ -325,14 +325,20 @@ pub fn tag_editor_overlay() -> impl IntoElement {
         }
 
         let win = window();
+        let safe = safe_area();
         let win_w = if win.width.0 > 0.0 { win.width.0 } else { 1240.0 };
         let win_h = if win.height.0 > 0.0 { win.height.0 } else { 800.0 };
+        let min_left = safe.left.0 + 8.0;
+        let min_top = safe.top.0 + 8.0;
+        let panel_w = PANEL_WIDTH.min((win_w - safe.left.0 - safe.right.0 - 16.0).max(200.0));
+        let max_left = (win_w - safe.right.0 - panel_w - 8.0).max(min_left);
+        let max_top = (win_h - safe.bottom.0 - 320.0).max(min_top);
         let (left, top) = match editor.position {
-            Some((x, y)) => (
-                x.clamp(8.0, (win_w - PANEL_WIDTH - 8.0).max(8.0)),
-                y.clamp(8.0, (win_h - 320.0).max(8.0)),
+            Some((x, y)) => (x.clamp(min_left, max_left), y.clamp(min_top, max_top)),
+            None => (
+                ((win_w - panel_w) / 2.0).clamp(min_left, max_left),
+                TOP_DEFAULT.max(min_top),
             ),
-            None => (((win_w - PANEL_WIDTH) / 2.0).max(8.0), TOP_DEFAULT),
         };
 
         let ids_title = ids.clone();
@@ -354,7 +360,7 @@ pub fn tag_editor_overlay() -> impl IntoElement {
                         .absolute()
                         .left(px(left))
                         .top(px(top))
-                        .w(px(PANEL_WIDTH))
+                        .w(px(panel_w))
                         .p(px(14.0))
                         .rounded(px(14.0))
                         .bg(Colors::background())
