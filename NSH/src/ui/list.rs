@@ -1218,19 +1218,23 @@ fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement
                 .into_element(),
             Some(MailListRow::Conversation(conv)) => {
                 let s = store::store();
-                let id = conv.id.clone();
-                let unread = conv.unread;
-                let starred = conv.starred;
-                let can_archive = conv.can_archive();
-                swipe::swipeable_row(
-                    id,
-                    unread,
-                    starred,
-                    can_archive,
-                    move || !s.search_active.get() && s.open_bundle.get().is_none(),
-                    conversation_row(conv, has_rule),
-                )
-                .into_element()
+                if s.search_active.get() || s.open_bundle.get().is_some() {
+                    conversation_row(conv, has_rule).into_element()
+                } else {
+                    let id = conv.id.clone();
+                    let unread = conv.unread;
+                    let starred = conv.starred;
+                    let can_archive = conv.can_archive();
+                    swipe::swipeable_row(
+                        id,
+                        unread,
+                        starred,
+                        can_archive,
+                        move || !s.search_active.get() && s.open_bundle.get().is_none(),
+                        conversation_row(conv, has_rule),
+                    )
+                    .into_element()
+                }
             }
             None => view().into_element(),
         }

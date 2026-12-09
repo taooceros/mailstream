@@ -181,13 +181,19 @@ pub fn event_full_page_overlay() -> impl IntoElement {
                 .inset_0()
                 .on_cancel(super::close_event_page)
                 .child(
-                    view()
-                        .flex_1()
-                        .bg(Colors::window())
-                        .p(px(10.0))
-                        .test_id("calendar-event-page")
-                        .child(
-                            view()
+                    crate::swipe::swipe_back_page(
+                        "calendar-page-swipe",
+                        || true,
+                        || window().width.0.max(480.0),
+                        true,
+                        super::close_event_page,
+                        view()
+                            .flex_1()
+                            .bg(Colors::window())
+                            .p(px(10.0))
+                            .test_id("calendar-event-page")
+                            .child(
+                                view()
                                 .flex_1()
                                 .rounded(px(14.0))
                                 .bg(Colors::background())
@@ -219,6 +225,7 @@ pub fn event_full_page_overlay() -> impl IntoElement {
                                     ),
                                 ),
                         ),
+                    ),
                 ),
         )
     })

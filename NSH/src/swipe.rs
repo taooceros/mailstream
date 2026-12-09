@@ -16,9 +16,12 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     rc::Rc,
-    sync::OnceLock,
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -30,6 +33,7 @@ use nsh_core::{
     element::{AnimatedValue, PanEvent, Spring},
     prelude::*,
 };
+use tokio::sync::mpsc;
 
 use crate::design::{Colors, icon, icons, popover_shadow};
 use crate::store;
@@ -116,6 +120,30 @@ pub enum SwipePhase {
     Cancelled,
 }
 
+/// macOS AppKit trackpad scroll / momentum phase mapped from `NSEventPhase`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackpadPhase {
+    MayBegin,
+    Began,
+    Changed,
+    Ended,
+    Cancelled,
+    None,
+}
+
+/// One precise scroll-wheel sample from a macOS trackpad or Magic Mouse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackpadScroll {
+    pub phase: TrackpadPhase,
+    pub momentum: TrackpadPhase,
+    /// Raw AppKit `scrollingDeltaX` / `scrollingDeltaY` in logical points.
+    pub raw_dx: f32,
+    pub raw_dy: f32,
+    /// Live `NSEvent::isDirectionInvertedFromDevice()` (`true` = Natural Scrolling ON).
+    pub natural: bool,
+    pub timestamp: Instant,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Idle,
@@ -135,6 +163,9 @@ struct Gesture {
     direction: f32,
     allowed_dir: f32,
     bounds: Option<(f32, f32)>,
+    /// When true, once the gesture locks to a direction (+1 or -1), `offset` cannot cross back
+    /// past `0.0` to the opposite side (matching `GPUI/src/swipe.rs` for page back-swipes).
+    lock_side: bool,
     travel: (f32, f32),
     samples: VecDeque<(Instant, f32)>,
     last: Instant,
@@ -150,6 +181,7 @@ impl Gesture {
             direction: 1.0,
             allowed_dir: 0.0,
             bounds: None,
+            lock_side: false,
             travel: (0.0, 0.0),
             samples: VecDeque::new(),
             last: Instant::now(),
@@ -162,6 +194,7 @@ impl Gesture {
         can_start: bool,
         allowed_dir: f32,
         bounds: Option<(f32, f32)>,
+        lock_side: bool,
         now: Instant,
     ) {
         self.state = if can_start {
@@ -172,6 +205,7 @@ impl Gesture {
         self.offset = 0.0;
         self.allowed_dir = allowed_dir;
         self.bounds = bounds;
+        self.lock_side = lock_side;
         self.travel = (0.0, 0.0);
         self.samples.clear();
         self.last = now;
@@ -270,18 +304,35 @@ impl Gesture {
     }
 
     fn clamp_offset(&self, offset: f32) -> f32 {
+        let clamped = if self.lock_side || self.bounds.is_none() {
+            self.direction * (self.direction * offset).max(0.0)
+        } else {
+            offset
+        };
         match self.bounds {
-            Some((min, max)) => offset.clamp(min, max),
-            None => self.direction * (self.direction * offset).max(0.0),
+            Some((min, max)) => clamped.clamp(min, max),
+            None => clamped,
         }
     }
 
     fn lifted(&mut self, now: Instant, coast: bool) -> Step {
+        self.lifted_at(now, now, coast)
+    }
+
+    /// Idle-timeout release for phase-less wheel streams: evaluates velocity as of the last
+    /// received motion sample (`self.last`), avoiding `WHEEL_IDLE > STILL` zeroing flick speed.
+    fn lifted_idle(&mut self, now: Instant, coast: bool) -> Step {
+        let velocity_at = self.last;
+        self.lifted_at(velocity_at, now, coast)
+    }
+
+    fn lifted_at(&mut self, velocity_at: Instant, coast_from: Instant, coast: bool) -> Step {
         match self.state {
             State::Tracking => {
                 self.state = if coast { State::Coasting } else { State::Idle };
-                self.coast_until = coast.then(|| now + COAST_COOLDOWN);
-                let velocity = self.velocity(now);
+                self.coast_until = coast.then(|| coast_from + COAST_COOLDOWN);
+                self.last = coast_from;
+                let velocity = self.velocity(velocity_at);
                 self.samples.clear();
                 Step::Release {
                     offset: self.offset,
@@ -406,7 +457,13 @@ impl BackSwipe {
         let mut gesture = self.gesture.borrow_mut();
         match phase {
             SwipePhase::Started => {
-                gesture.start_bounded(can_start && self.preferences.enabled, allowed_dir, bounds, now);
+                gesture.start_bounded(
+                    can_start && self.preferences.enabled,
+                    allowed_dir,
+                    bounds,
+                    false,
+                    now,
+                );
                 Step::Pass
             }
             SwipePhase::Cancelled => gesture.cancel(),
@@ -415,7 +472,103 @@ impl BackSwipe {
         }
     }
 
-    /// Feeds an NSH [`WheelEvent`] from `on_wheel`.
+    /// Feeds a real macOS AppKit trackpad `NSEvent` sample carrying both `phase` and
+    /// `momentumPhase`, plus live `isDirectionInvertedFromDevice()`.
+    pub fn feed_trackpad(
+        &self,
+        sample: TrackpadScroll,
+        can_start: bool,
+        allowed_dir: f32,
+        bounds: Option<(f32, f32)>,
+        lock_side: bool,
+    ) -> Step {
+        let dx = if sample.natural {
+            sample.raw_dx
+        } else {
+            -sample.raw_dx
+        };
+        let dy = sample.raw_dy;
+
+        if sample.momentum != TrackpadPhase::None {
+            let mut gesture = self.gesture.borrow_mut();
+            if gesture.state != State::Coasting {
+                return Step::Pass;
+            }
+            if matches!(
+                sample.momentum,
+                TrackpadPhase::Ended | TrackpadPhase::Cancelled
+            ) {
+                gesture.state = State::Idle;
+                gesture.coast_until = None;
+            }
+            return Step::Consume;
+        }
+
+        match sample.phase {
+            TrackpadPhase::MayBegin => {
+                let mut gesture = self.gesture.borrow_mut();
+                gesture.start_bounded(
+                    can_start && self.preferences.enabled,
+                    allowed_dir,
+                    bounds,
+                    lock_side,
+                    sample.timestamp,
+                );
+                Step::Pass
+            }
+            TrackpadPhase::Began => {
+                let mut gesture = self.gesture.borrow_mut();
+                gesture.start_bounded(
+                    can_start && self.preferences.enabled,
+                    allowed_dir,
+                    bounds,
+                    lock_side,
+                    sample.timestamp,
+                );
+                if dx != 0.0 || dy != 0.0 {
+                    gesture.moved(dx, dy, sample.timestamp)
+                } else {
+                    Step::Pass
+                }
+            }
+            TrackpadPhase::Changed => {
+                let mut gesture = self.gesture.borrow_mut();
+                gesture.moved(dx, dy, sample.timestamp)
+            }
+            TrackpadPhase::Ended => {
+                let mut gesture = self.gesture.borrow_mut();
+                if gesture.state == State::Tracking && (dx != 0.0 || dy != 0.0) {
+                    let _ = gesture.moved(dx, dy, sample.timestamp);
+                }
+                gesture.lifted(sample.timestamp, true)
+            }
+            TrackpadPhase::Cancelled => {
+                let mut gesture = self.gesture.borrow_mut();
+                gesture.cancel()
+            }
+            TrackpadPhase::None => self.feed_stream_delta(
+                dx,
+                dy,
+                sample.timestamp,
+                can_start,
+                allowed_dir,
+                bounds,
+                lock_side,
+            ),
+        }
+    }
+
+    /// Whether the recognizer is currently in `Coasting` (swallowing post-release momentum).
+    pub fn is_coasting(&self) -> bool {
+        self.gesture.borrow().state == State::Coasting
+    }
+
+    /// Whether the recognizer is actively tracking a horizontal swipe.
+    pub fn is_tracking(&self) -> bool {
+        self.gesture.borrow().state == State::Tracking
+    }
+
+    /// Feeds an NSH [`WheelEvent`] from `on_wheel` (used on non-macOS and headless tests).
     ///
     /// NSH's macOS backend negates AppKit's `scrollingDeltaX` so `WheelDelta::Points.x` moves the
     /// scroll offset (`< 0` when fingers move right with natural scrolling on). Mouse wheels emit
@@ -428,6 +581,18 @@ impl BackSwipe {
         allowed_dir: f32,
         bounds: Option<(f32, f32)>,
     ) -> Step {
+        self.feed_wheel_with_lock(event, now, can_start, allowed_dir, bounds, false)
+    }
+
+    fn feed_wheel_with_lock(
+        &self,
+        event: &WheelEvent,
+        now: Instant,
+        can_start: bool,
+        allowed_dir: f32,
+        bounds: Option<(f32, f32)>,
+        lock_side: bool,
+    ) -> Step {
         let WheelDelta::Points(delta) = event.delta else {
             return Step::Pass;
         };
@@ -438,7 +603,7 @@ impl BackSwipe {
             delta.x.0
         };
         let dy = -delta.y.0;
-        self.feed_stream_delta(dx, dy, now, can_start, allowed_dir, bounds)
+        self.feed_stream_delta(dx, dy, now, can_start, allowed_dir, bounds, lock_side)
     }
 
     fn feed_stream_delta(
@@ -449,6 +614,7 @@ impl BackSwipe {
         can_start: bool,
         allowed_dir: f32,
         bounds: Option<(f32, f32)>,
+        lock_side: bool,
     ) -> Step {
         let mut gesture = self.gesture.borrow_mut();
 
@@ -477,6 +643,7 @@ impl BackSwipe {
                 can_start && self.preferences.enabled,
                 allowed_dir,
                 bounds,
+                lock_side,
                 now,
             );
         }
@@ -485,10 +652,11 @@ impl BackSwipe {
     }
 
     /// Called when no further `WheelEvent` arrived within [`WHEEL_IDLE`]: settles any active
-    /// tracking gesture and enters coasting to swallow trailing momentum.
+    /// tracking gesture (preserving flick velocity as of the last movement sample) and enters
+    /// coasting to swallow trailing momentum.
     pub fn idle_release(&self, now: Instant) -> Step {
         let mut gesture = self.gesture.borrow_mut();
-        gesture.lifted(now, true)
+        gesture.lifted_idle(now, true)
     }
 
     /// Resets the gesture state machine immediately (e.g. when a mouse drag takes over).
@@ -528,7 +696,8 @@ impl MouseDrag {
         bounds: Option<(f32, f32)>,
         now: Instant,
     ) {
-        self.gesture.start_bounded(can_start, allowed_dir, bounds, now);
+        self.gesture
+            .start_bounded(can_start, allowed_dir, bounds, false, now);
         self.at = Some(at);
     }
 
@@ -711,6 +880,157 @@ fn settle_drawer_animation(d: DrawerState, pos: f32, velocity: f32, started_open
     }
 }
 
+// MARK: - Cross-Thread Trackpad Target Registry (macOS native NSEvent monitor <-> NSH engine)
+
+static MACOS_MONITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the native macOS AppKit `NSEvent` local scroll-wheel monitor is installed.
+///
+/// When active (real macOS app runs), `NSH` captures raw two-finger trackpad gestures with full
+/// `NSEvent.phase` / `NSEvent.momentumPhase` / `isDirectionInvertedFromDevice` fidelity directly
+/// before AppKit's responder chain and disables `.on_wheel(...)` on swipe wrappers so
+/// `nsh-platform-macos`'s `WheelLatch` never hijacks vertical scrolling.
+pub fn macos_monitor_active() -> bool {
+    MACOS_MONITOR_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeKind {
+    Page,
+    DrawerOpen,
+    DrawerEdge,
+    Row,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrackpadCommand {
+    Drag(f32),
+    Release { offset: f32, velocity: f32 },
+    Cancel,
+}
+
+#[derive(Clone)]
+struct TargetHandle {
+    id: u64,
+    view_id: String,
+    kind: SwipeKind,
+    enabled: Arc<AtomicBool>,
+    width: Arc<AtomicU32>,
+    tx: mpsc::UnboundedSender<TrackpadCommand>,
+}
+
+impl TargetHandle {
+    fn width(&self) -> f32 {
+        f32::from_bits(self.width.load(Ordering::Relaxed)).max(1.0)
+    }
+
+    fn set_width(&self, w: f32) {
+        if w.is_finite() && w > 1.0 {
+            self.width.store(w.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SwipeRegistry {
+    targets: HashMap<u64, TargetHandle>,
+}
+
+static NEXT_TARGET_ID: AtomicU64 = AtomicU64::new(1);
+static SWIPE_REGISTRY: LazyLock<Mutex<SwipeRegistry>> =
+    LazyLock::new(|| Mutex::new(SwipeRegistry::default()));
+
+fn register_trackpad_target(
+    view_id: String,
+    kind: SwipeKind,
+    initial_width: f32,
+    enabled_fn: impl Fn() -> bool + 'static,
+    mut on_cmd: impl FnMut(TrackpadCommand) + 'static,
+) -> Arc<AtomicU32> {
+    let width_bits = Arc::new(AtomicU32::new(initial_width.max(1.0).to_bits()));
+    if !macos_monitor_active() {
+        let _ = (&view_id, kind, &enabled_fn, &mut on_cmd);
+        return width_bits;
+    }
+    let id = NEXT_TARGET_ID.fetch_add(1, Ordering::Relaxed);
+    let enabled_flag = Arc::new(AtomicBool::new(enabled_fn()));
+    let (tx, mut rx) = mpsc::unbounded_channel::<TrackpadCommand>();
+
+    let handle = TargetHandle {
+        id,
+        view_id,
+        kind,
+        enabled: enabled_flag.clone(),
+        width: width_bits.clone(),
+        tx,
+    };
+    if let Ok(mut reg) = SWIPE_REGISTRY.lock() {
+        reg.targets.insert(id, handle);
+    }
+    effect(move || {
+        enabled_flag.store(enabled_fn(), Ordering::Relaxed);
+    });
+
+    spawn(async move {
+        while let Some(mut cmd) = rx.recv().await {
+            // Coalesce bursty Drag updates so 120Hz trackpad tracking never lags behind, while
+            // preserving every Release / Cancel transition in order.
+            while let Ok(next) = rx.try_recv() {
+                match (cmd, next) {
+                    (TrackpadCommand::Drag(_), TrackpadCommand::Drag(x)) => {
+                        cmd = TrackpadCommand::Drag(x);
+                    }
+                    (TrackpadCommand::Drag(_), other) => {
+                        cmd = other;
+                    }
+                    (prev, next) => {
+                        on_cmd(prev);
+                        cmd = next;
+                    }
+                }
+            }
+            on_cmd(cmd);
+        }
+    });
+
+    cleanup(move || {
+        if let Ok(mut reg) = SWIPE_REGISTRY.lock() {
+            reg.targets.remove(&id);
+        }
+    });
+
+    width_bits
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_enabled_target(view_id: &str) -> Option<TargetHandle> {
+    let reg = SWIPE_REGISTRY.lock().ok()?;
+    reg.targets
+        .values()
+        .filter(|t| t.view_id == view_id && t.enabled.load(Ordering::Relaxed))
+        .max_by_key(|t| t.id)
+        .cloned()
+}
+
+#[cfg(target_os = "macos")]
+fn is_blocking_overlay(id: &str) -> bool {
+    matches!(
+        id,
+        "tag-editor-overlay"
+            | "tag-editor"
+            | "compose-floating"
+            | "compose-minimized"
+            | "compose-column"
+            | "chat-image-lightbox"
+            | "chat-message-sheet"
+            | "calendar-list-popover"
+            | "calendar-week-popover"
+            | "calendar-editor-modal"
+            | "calendar-delete-modal"
+            | "toast-banner"
+    )
+}
+
 // MARK: - Reusable Swipe-Back Page Container
 
 /// Wraps a dismissible page/layer (Reader, Smart Bundle, Search view, Chat timeline, Calendar
@@ -735,8 +1055,8 @@ pub fn swipe_back_page(
         let _ = offset.spring(0.0, page_spring(None));
     }
 
-    // Clamped translation: pages only slide rightward (>= 0) when dismissing.
-    let clamped_x = offset.interpolate(&[0.0, 2400.0], &[0.0, 2400.0]);
+    // Pages slide either right (> 0) or left (< 0) on two-finger trackpad swipe, matching GPUI.
+    let clamped_x = offset.interpolate(&[-2400.0, 2400.0], &[-2400.0, 2400.0]);
     let measured_width = Rc::new(Cell::new(width_hint().max(240.0)));
     let wheel_swipe = Rc::new(BackSwipe::default());
     let wheel_gen = Rc::new(Cell::new(0u64));
@@ -748,12 +1068,17 @@ pub fn swipe_back_page(
         let on_close = on_close.clone();
         move |pos: f32, velocity: f32| {
             let width = measured_width.get().max(1.0);
-            let pos = pos.clamp(0.0, width);
+            let pos = pos.clamp(-width, width);
             let (dismiss, target) = settle(pos, velocity, width);
             let epoch = closing_gen.get().wrapping_add(1);
             closing_gen.set(epoch);
             if dismiss {
-                let end = offset.spring(target.max(width), page_spring(Some(velocity)));
+                let dest = if target < 0.0 {
+                    target.min(-width)
+                } else {
+                    target.max(width)
+                };
+                let end = offset.spring(dest, page_spring(Some(velocity)));
                 let on_close = on_close.clone();
                 let closing_gen = closing_gen.clone();
                 spawn(async move {
@@ -767,6 +1092,27 @@ pub fn swipe_back_page(
             }
         }
     };
+
+    let finish_trackpad = finish_settle.clone();
+    let closing_gen_trackpad = closing_gen.clone();
+    let trackpad_width = register_trackpad_target(
+        test_id.to_owned(),
+        SwipeKind::Page,
+        measured_width.get(),
+        enabled,
+        move |cmd| match cmd {
+            TrackpadCommand::Drag(x) => {
+                closing_gen_trackpad.set(closing_gen_trackpad.get().wrapping_add(1));
+                offset.set(x);
+            }
+            TrackpadCommand::Release { offset: pos, velocity } => {
+                finish_trackpad(pos, velocity);
+            }
+            TrackpadCommand::Cancel => {
+                let _ = offset.spring(0.0, page_spring(None));
+            }
+        },
+    );
 
     let finish_pan = finish_settle.clone();
     let finish_wheel = finish_settle;
@@ -783,6 +1129,7 @@ pub fn swipe_back_page(
         .on_layout(move |bounds: &Bounds<Points>| {
             if bounds.size.width.0 > 1.0 {
                 width_for_layout.set(bounds.size.width.0);
+                trackpad_width.store(bounds.size.width.0.to_bits(), Ordering::Relaxed);
             }
         })
         .pan_values(Some(&offset), None)
@@ -811,50 +1158,53 @@ pub fn swipe_back_page(
             let pos = e.value_x.unwrap_or(e.translation.x.0).max(0.0);
             finish_pan(pos, e.velocity_x);
         })
-        .on_wheel({
-            let wheel_swipe = wheel_swipe;
-            let wheel_gen = wheel_gen;
-            let measured_width = measured_width;
-            let closing_gen = closing_gen;
-            move |e: &WheelEvent| {
-                let width = measured_width.get().max(1.0);
-                let step = wheel_swipe.feed_wheel(
-                    e,
-                    Instant::now(),
-                    enabled(),
-                    1.0,
-                    Some((0.0, width)),
-                );
-                match step {
-                    Step::Drag(x) => {
-                        closing_gen.set(closing_gen.get().wrapping_add(1));
-                        offset.set(x.max(0.0));
-                        let epoch = wheel_gen.get().wrapping_add(1);
-                        wheel_gen.set(epoch);
-                        let wheel_swipe = wheel_swipe.clone();
-                        let wheel_gen = wheel_gen.clone();
-                        let finish_wheel = finish_wheel.clone();
-                        spawn(async move {
-                            timer(WHEEL_IDLE).await;
-                            if wheel_gen.get() != epoch {
-                                return;
-                            }
-                            if let Step::Release { offset: pos, velocity } =
-                                wheel_swipe.idle_release(Instant::now())
-                            {
-                                finish_wheel(pos, velocity);
-                            }
-                        });
+        .when(!macos_monitor_active(), |v| {
+            v.on_wheel({
+                let wheel_swipe = wheel_swipe;
+                let wheel_gen = wheel_gen;
+                let measured_width = measured_width;
+                let closing_gen = closing_gen;
+                move |e: &WheelEvent| {
+                    let width = measured_width.get().max(1.0);
+                    let step = wheel_swipe.feed_wheel_with_lock(
+                        e,
+                        Instant::now(),
+                        enabled(),
+                        0.0,
+                        Some((-width, width)),
+                        true,
+                    );
+                    match step {
+                        Step::Drag(x) => {
+                            closing_gen.set(closing_gen.get().wrapping_add(1));
+                            offset.set(x);
+                            let epoch = wheel_gen.get().wrapping_add(1);
+                            wheel_gen.set(epoch);
+                            let wheel_swipe = wheel_swipe.clone();
+                            let wheel_gen = wheel_gen.clone();
+                            let finish_wheel = finish_wheel.clone();
+                            spawn(async move {
+                                timer(WHEEL_IDLE).await;
+                                if wheel_gen.get() != epoch {
+                                    return;
+                                }
+                                if let Step::Release { offset: pos, velocity } =
+                                    wheel_swipe.idle_release(Instant::now())
+                                {
+                                    finish_wheel(pos, velocity);
+                                }
+                            });
+                        }
+                        Step::Release { offset: pos, velocity } => {
+                            finish_wheel(pos, velocity);
+                        }
+                        Step::Cancel(_) => {
+                            let _ = offset.spring(0.0, page_spring(None));
+                        }
+                        Step::Pass | Step::Consume => {}
                     }
-                    Step::Release { offset: pos, velocity } => {
-                        finish_wheel(pos, velocity);
-                    }
-                    Step::Cancel(_) => {
-                        let _ = offset.spring(0.0, page_spring(None));
-                    }
-                    Step::Pass | Step::Consume => {}
                 }
-            }
+            })
         })
         .child(child)
 }
@@ -873,9 +1223,35 @@ pub fn compact_drawer_edge() -> impl IntoElement {
     let d_wheel = d.clone();
     let d_ptr = d.clone();
     let d_enabled = d.clone();
+    let d_trackpad_en = d.clone();
+    let d_trackpad = d.clone();
     let wheel_for_pan = wheel_swipe.clone();
     let wheel_gen_for_pan = wheel_gen.clone();
 
+    let _ = register_trackpad_target(
+        "compact-drawer-edge".to_owned(),
+        SwipeKind::DrawerEdge,
+        DRAWER_WIDTH,
+        move || {
+            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            compact && !d_trackpad_en.visible.get()
+        },
+        move |cmd| match cmd {
+            TrackpadCommand::Drag(delta) => {
+                d_trackpad.epoch.update(|g| *g = g.wrapping_add(1));
+                d_trackpad.visible.set(true);
+                let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
+                d_trackpad.x.set(pos);
+            }
+            TrackpadCommand::Release { offset: delta, velocity } => {
+                let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
+                settle_drawer_animation(d_trackpad.clone(), pos, velocity, false);
+            }
+            TrackpadCommand::Cancel => {
+                settle_drawer_animation(d_trackpad.clone(), -DRAWER_WIDTH, 0.0, false);
+            }
+        },
+    );
     view()
         .absolute()
         .left(px(0.0))
@@ -922,49 +1298,51 @@ pub fn compact_drawer_edge() -> impl IntoElement {
                 .clamp(-DRAWER_WIDTH, 0.0);
             settle_drawer_animation(d_end.clone(), pos, e.velocity_x, false);
         })
-        .on_wheel(move |e: &WheelEvent| {
-            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-            let can_start = compact && !d_wheel.visible.get_untracked();
-            let step = wheel_swipe.feed_wheel(
-                e,
-                Instant::now(),
-                can_start,
-                1.0,
-                Some((0.0, DRAWER_WIDTH)),
-            );
-            match step {
-                Step::Drag(delta) => {
-                    d_wheel.epoch.update(|g| *g = g.wrapping_add(1));
-                    d_wheel.visible.set(true);
-                    let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
-                    d_wheel.x.set(pos);
-                    let epoch = wheel_gen.get().wrapping_add(1);
-                    wheel_gen.set(epoch);
-                    let wheel_swipe = wheel_swipe.clone();
-                    let wheel_gen = wheel_gen.clone();
-                    let d_idle = d_wheel.clone();
-                    spawn(async move {
-                        timer(WHEEL_IDLE).await;
-                        if wheel_gen.get() != epoch {
-                            return;
-                        }
-                        if let Step::Release { offset: delta, velocity } =
-                            wheel_swipe.idle_release(Instant::now())
-                        {
-                            let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
-                            settle_drawer_animation(d_idle, pos, velocity, false);
-                        }
-                    });
+        .when(!macos_monitor_active(), |v| {
+            v.on_wheel(move |e: &WheelEvent| {
+                let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                let can_start = compact && !d_wheel.visible.get_untracked();
+                let step = wheel_swipe.feed_wheel(
+                    e,
+                    Instant::now(),
+                    can_start,
+                    1.0,
+                    Some((0.0, DRAWER_WIDTH)),
+                );
+                match step {
+                    Step::Drag(delta) => {
+                        d_wheel.epoch.update(|g| *g = g.wrapping_add(1));
+                        d_wheel.visible.set(true);
+                        let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
+                        d_wheel.x.set(pos);
+                        let epoch = wheel_gen.get().wrapping_add(1);
+                        wheel_gen.set(epoch);
+                        let wheel_swipe = wheel_swipe.clone();
+                        let wheel_gen = wheel_gen.clone();
+                        let d_idle = d_wheel.clone();
+                        spawn(async move {
+                            timer(WHEEL_IDLE).await;
+                            if wheel_gen.get() != epoch {
+                                return;
+                            }
+                            if let Step::Release { offset: delta, velocity } =
+                                wheel_swipe.idle_release(Instant::now())
+                            {
+                                let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
+                                settle_drawer_animation(d_idle, pos, velocity, false);
+                            }
+                        });
+                    }
+                    Step::Release { offset: delta, velocity } => {
+                        let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
+                        settle_drawer_animation(d_wheel.clone(), pos, velocity, false);
+                    }
+                    Step::Cancel(_) => {
+                        settle_drawer_animation(d_wheel.clone(), -DRAWER_WIDTH, 0.0, false);
+                    }
+                    Step::Pass | Step::Consume => {}
                 }
-                Step::Release { offset: delta, velocity } => {
-                    let pos = (-DRAWER_WIDTH + delta).clamp(-DRAWER_WIDTH, 0.0);
-                    settle_drawer_animation(d_wheel.clone(), pos, velocity, false);
-                }
-                Step::Cancel(_) => {
-                    settle_drawer_animation(d_wheel.clone(), -DRAWER_WIDTH, 0.0, false);
-                }
-                Step::Pass | Step::Consume => {}
-            }
+            })
         })
 }
 
@@ -1005,6 +1383,7 @@ pub fn compact_drawer_overlay(sidebar_content: impl Fn() -> View + 'static) -> i
         }
         let d_pan = d.clone();
         let d_wheel = d.clone();
+        let d_trackpad = d.clone();
         let clamped_x = d.x.interpolate(&[-DRAWER_WIDTH, 0.0], &[-DRAWER_WIDTH, 0.0]);
         let scrim_opacity = d.x.interpolate(&[-DRAWER_WIDTH, 0.0], &[0.0, 1.0]);
         let wheel_swipe = Rc::new(BackSwipe::default());
@@ -1012,6 +1391,26 @@ pub fn compact_drawer_overlay(sidebar_content: impl Fn() -> View + 'static) -> i
         let wheel_for_pan = wheel_swipe.clone();
         let wheel_gen_for_pan = wheel_gen.clone();
 
+        let _ = register_trackpad_target(
+            "compact-drawer".to_owned(),
+            SwipeKind::DrawerOpen,
+            DRAWER_WIDTH,
+            || true,
+            move |cmd| match cmd {
+                TrackpadCommand::Drag(delta) => {
+                    d_trackpad.epoch.update(|g| *g = g.wrapping_add(1));
+                    let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
+                    d_trackpad.x.set(pos);
+                }
+                TrackpadCommand::Release { offset: delta, velocity } => {
+                    let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
+                    settle_drawer_animation(d_trackpad.clone(), pos, velocity, true);
+                }
+                TrackpadCommand::Cancel => {
+                    let _ = d_trackpad.x.spring(0.0, drawer_spring(None));
+                }
+            },
+        );
         Some(
             view()
                 .absolute()
@@ -1044,46 +1443,48 @@ pub fn compact_drawer_overlay(sidebar_content: impl Fn() -> View + 'static) -> i
                         settle_drawer_animation(d_end.clone(), pos, e.velocity_x, true);
                     }
                 })
-                .on_wheel(move |e: &WheelEvent| {
-                    let step = wheel_swipe.feed_wheel(
-                        e,
-                        Instant::now(),
-                        true,
-                        -1.0,
-                        Some((-DRAWER_WIDTH, 0.0)),
-                    );
-                    match step {
-                        Step::Drag(delta) => {
-                            d_wheel.epoch.update(|g| *g = g.wrapping_add(1));
-                            let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
-                            d_wheel.x.set(pos);
-                            let epoch = wheel_gen.get().wrapping_add(1);
-                            wheel_gen.set(epoch);
-                            let wheel_swipe = wheel_swipe.clone();
-                            let wheel_gen = wheel_gen.clone();
-                            let d_idle = d_wheel.clone();
-                            spawn(async move {
-                                timer(WHEEL_IDLE).await;
-                                if wheel_gen.get() != epoch {
-                                    return;
-                                }
-                                if let Step::Release { offset: delta, velocity } =
-                                    wheel_swipe.idle_release(Instant::now())
-                                {
-                                    let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
-                                    settle_drawer_animation(d_idle, pos, velocity, true);
-                                }
-                            });
+                .when(!macos_monitor_active(), |v| {
+                    v.on_wheel(move |e: &WheelEvent| {
+                        let step = wheel_swipe.feed_wheel(
+                            e,
+                            Instant::now(),
+                            true,
+                            -1.0,
+                            Some((-DRAWER_WIDTH, 0.0)),
+                        );
+                        match step {
+                            Step::Drag(delta) => {
+                                d_wheel.epoch.update(|g| *g = g.wrapping_add(1));
+                                let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
+                                d_wheel.x.set(pos);
+                                let epoch = wheel_gen.get().wrapping_add(1);
+                                wheel_gen.set(epoch);
+                                let wheel_swipe = wheel_swipe.clone();
+                                let wheel_gen = wheel_gen.clone();
+                                let d_idle = d_wheel.clone();
+                                spawn(async move {
+                                    timer(WHEEL_IDLE).await;
+                                    if wheel_gen.get() != epoch {
+                                        return;
+                                    }
+                                    if let Step::Release { offset: delta, velocity } =
+                                        wheel_swipe.idle_release(Instant::now())
+                                    {
+                                        let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
+                                        settle_drawer_animation(d_idle, pos, velocity, true);
+                                    }
+                                });
+                            }
+                            Step::Release { offset: delta, velocity } => {
+                                let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
+                                settle_drawer_animation(d_wheel.clone(), pos, velocity, true);
+                            }
+                            Step::Cancel(_) => {
+                                let _ = d_wheel.x.spring(0.0, drawer_spring(None));
+                            }
+                            Step::Pass | Step::Consume => {}
                         }
-                        Step::Release { offset: delta, velocity } => {
-                            let pos = delta.clamp(-DRAWER_WIDTH, 0.0);
-                            settle_drawer_animation(d_wheel.clone(), pos, velocity, true);
-                        }
-                        Step::Cancel(_) => {
-                            let _ = d_wheel.x.spring(0.0, drawer_spring(None));
-                        }
-                        Step::Pass | Step::Consume => {}
-                    }
+                    })
                 })
                 // Dimmed scrim behind the drawer
                 .child(
@@ -1215,19 +1616,45 @@ pub fn swipeable_row(
     };
 
     let settle_pan = settle_action.clone();
+    let settle_trackpad = settle_action.clone();
     let settle_wheel = settle_action;
     let wheel_for_pan = wheel_swipe.clone();
     let wheel_gen_for_pan = wheel_gen.clone();
     let id_for_hover_pan = conv_id.clone();
+    let id_for_hover_trackpad = conv_id.clone();
     let id_for_hover_wheel = conv_id.clone();
     let s_pan = s.clone();
+    let s_trackpad = s.clone();
     let s_wheel = s;
+    let row_test_id = format!("swipe-row-{conv_id}");
+    let _ = register_trackpad_target(
+        row_test_id.clone(),
+        SwipeKind::Row,
+        ROW_MAX_DRAG,
+        enabled,
+        move |cmd| match cmd {
+            TrackpadCommand::Drag(x) => {
+                if s_trackpad.hovered_id.get_untracked().as_deref()
+                    == Some(id_for_hover_trackpad.as_str())
+                {
+                    s_trackpad.hovered_id.set(None);
+                }
+                drag_x.set(x);
+            }
+            TrackpadCommand::Release { offset: pos, velocity } => {
+                settle_trackpad(pos, velocity);
+            }
+            TrackpadCommand::Cancel => {
+                let _ = drag_x.spring(0.0, row_spring(None));
+            }
+        },
+    );
 
     view()
         .relative()
         .overflow_hidden()
         .rounded(px(10.0))
-        .test_id(&format!("swipe-row-{conv_id}"))
+        .test_id(&row_test_id)
         // Leading (right-swipe) reveal: Read/Unread
         .child(
             view()
@@ -1360,47 +1787,49 @@ pub fn swipeable_row(
                         .clamp(-ROW_MAX_DRAG, ROW_MAX_DRAG);
                     settle_pan(pos, e.velocity_x);
                 })
-                .on_wheel(move |e: &WheelEvent| {
-                    let step = wheel_swipe.feed_wheel(
-                        e,
-                        Instant::now(),
-                        enabled(),
-                        0.0,
-                        Some((-ROW_MAX_DRAG, ROW_MAX_DRAG)),
-                    );
-                    match step {
-                        Step::Drag(x) => {
-                            if s_wheel.hovered_id.get_untracked().as_deref()
-                                == Some(id_for_hover_wheel.as_str())
-                            {
-                                s_wheel.hovered_id.set(None);
-                            }
-                            drag_x.set(x);
-                            let epoch = wheel_gen.get().wrapping_add(1);
-                            wheel_gen.set(epoch);
-                            let wheel_swipe = wheel_swipe.clone();
-                            let wheel_gen = wheel_gen.clone();
-                            let settle_wheel = settle_wheel.clone();
-                            spawn(async move {
-                                timer(WHEEL_IDLE).await;
-                                if wheel_gen.get() != epoch {
-                                    return;
-                                }
-                                if let Step::Release { offset: pos, velocity } =
-                                    wheel_swipe.idle_release(Instant::now())
+                .when(!macos_monitor_active(), |v| {
+                    v.on_wheel(move |e: &WheelEvent| {
+                        let step = wheel_swipe.feed_wheel(
+                            e,
+                            Instant::now(),
+                            enabled(),
+                            0.0,
+                            Some((-ROW_MAX_DRAG, ROW_MAX_DRAG)),
+                        );
+                        match step {
+                            Step::Drag(x) => {
+                                if s_wheel.hovered_id.get_untracked().as_deref()
+                                    == Some(id_for_hover_wheel.as_str())
                                 {
-                                    settle_wheel(pos, velocity);
+                                    s_wheel.hovered_id.set(None);
                                 }
-                            });
+                                drag_x.set(x);
+                                let epoch = wheel_gen.get().wrapping_add(1);
+                                wheel_gen.set(epoch);
+                                let wheel_swipe = wheel_swipe.clone();
+                                let wheel_gen = wheel_gen.clone();
+                                let settle_wheel = settle_wheel.clone();
+                                spawn(async move {
+                                    timer(WHEEL_IDLE).await;
+                                    if wheel_gen.get() != epoch {
+                                        return;
+                                    }
+                                    if let Step::Release { offset: pos, velocity } =
+                                        wheel_swipe.idle_release(Instant::now())
+                                    {
+                                        settle_wheel(pos, velocity);
+                                    }
+                                });
+                            }
+                            Step::Release { offset: pos, velocity } => {
+                                settle_wheel(pos, velocity);
+                            }
+                            Step::Cancel(_) => {
+                                let _ = drag_x.spring(0.0, row_spring(None));
+                            }
+                            Step::Pass | Step::Consume => {}
                         }
-                        Step::Release { offset: pos, velocity } => {
-                            settle_wheel(pos, velocity);
-                        }
-                        Step::Cancel(_) => {
-                            let _ = drag_x.spring(0.0, row_spring(None));
-                        }
-                        Step::Pass | Step::Consume => {}
-                    }
+                    })
                 })
                 // Solid card backdrop visible only while sliding so revealed colors never bleed through.
                 .child(
@@ -1414,6 +1843,547 @@ pub fn swipeable_row(
                 )
                 .child(row_content),
         )
+}
+
+// MARK: - Native macOS AppKit Two-Finger Trackpad Monitor
+
+#[cfg(target_os = "macos")]
+pub use macos_trackpad::{
+    dispatch_macos_scroll_event, dispatch_macos_scroll_event_in_window,
+    install_macos_trackpad_monitor,
+};
+
+#[cfg(target_os = "macos")]
+mod macos_trackpad {
+    use std::{
+        cell::{Cell, RefCell},
+        ptr::NonNull,
+        time::{Duration, Instant},
+    };
+
+    use block2::RcBlock;
+    use dispatch2::{DispatchQueue, DispatchTime};
+    use nsh_platform_macos::{
+        objc2::{MainThreadMarker, Message, rc::Retained, runtime::AnyObject},
+        objc2_app_kit::{
+            NSAccessibility, NSEvent, NSEventMask, NSEventModifierFlags, NSEventPhase,
+            NSEventType, NSScreen, NSScrollView, NSView, NSWindow,
+        },
+    };
+    use objc2_core_foundation::CGPoint;
+    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+    use objc2_quartz_core::CALayer;
+
+    use super::{
+        BackSwipe, DRAWER_EDGE_SLOP, DRAWER_WIDTH, MACOS_MONITOR_ACTIVE, Ordering, ROW_MAX_DRAG,
+        Step, SwipeKind, TargetHandle, TrackpadCommand, TrackpadPhase, TrackpadScroll, WHEEL_IDLE,
+        is_blocking_overlay, lookup_enabled_target, preferences,
+    };
+
+    enum CandidateTarget {
+        Single(TargetHandle),
+        LeftEdgeOverRow {
+            drawer: TargetHandle,
+            row: TargetHandle,
+        },
+    }
+
+    impl CandidateTarget {
+        fn params(&self) -> (f32, Option<(f32, f32)>, bool) {
+            match self {
+                Self::Single(t) => match t.kind {
+                    SwipeKind::Page => {
+                        let w = t.width().max(240.0);
+                        (0.0, Some((-w, w)), true)
+                    }
+                    SwipeKind::DrawerOpen => (-1.0, Some((-DRAWER_WIDTH, 0.0)), false),
+                    SwipeKind::DrawerEdge => (1.0, Some((0.0, DRAWER_WIDTH)), false),
+                    SwipeKind::Row => (0.0, Some((-ROW_MAX_DRAG, ROW_MAX_DRAG)), false),
+                },
+                Self::LeftEdgeOverRow { .. } => (0.0, Some((-ROW_MAX_DRAG, DRAWER_WIDTH)), false),
+            }
+        }
+
+        fn lock_for(&self, offset: f32) -> TargetHandle {
+            match self {
+                Self::Single(t) => t.clone(),
+                Self::LeftEdgeOverRow { drawer, row } => {
+                    if offset >= 0.0 {
+                        drawer.clone()
+                    } else {
+                        row.clone()
+                    }
+                }
+            }
+        }
+    }
+
+    struct MonitorState {
+        monitor: Option<Retained<AnyObject>>,
+        swipe: BackSwipe,
+        candidate: Option<CandidateTarget>,
+        locked: Option<TargetHandle>,
+        passed_to_appkit: bool,
+        ts_anchor: Option<(f64, Instant)>,
+        phaseless_gen: u64,
+    }
+
+    impl MonitorState {
+        fn new() -> Self {
+            Self {
+                monitor: None,
+                swipe: BackSwipe::with_preferences(preferences()),
+                candidate: None,
+                locked: None,
+                passed_to_appkit: false,
+                ts_anchor: None,
+                phaseless_gen: 0,
+            }
+        }
+
+        fn event_instant(&mut self, ts_secs: f64) -> Instant {
+            let now = Instant::now();
+            if !ts_secs.is_finite() || ts_secs <= 0.0 {
+                return now;
+            }
+            let (base_ts, base_inst) = *self.ts_anchor.get_or_insert((ts_secs, now));
+            let delta = ts_secs - base_ts;
+            if delta >= 0.0 && delta < 86_400.0 * 365.0 {
+                base_inst + Duration::from_secs_f64(delta)
+            } else {
+                self.ts_anchor = Some((ts_secs, now));
+                now
+            }
+        }
+    }
+
+    thread_local! {
+        static STATE: RefCell<MonitorState> = RefCell::new(MonitorState::new());
+        static IN_CANCEL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Installs the process-wide AppKit local scroll-wheel monitor on the main thread.
+    /// Safe to call multiple times (idempotent).
+    pub fn install_macos_trackpad_monitor() {
+        MACOS_MONITOR_ACTIVE.store(true, Ordering::Relaxed);
+        if MainThreadMarker::new().is_none() {
+            log::warn!("swipe: install_macos_trackpad_monitor must be called on the main thread");
+            return;
+        }
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.monitor.is_some() {
+                return;
+            }
+            let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+                // SAFETY: AppKit passes a valid non-null NSEvent for local monitor callbacks.
+                let borrowed = unsafe { event.as_ref() };
+                if dispatch_macos_scroll_event(borrowed) {
+                    std::ptr::null_mut()
+                } else {
+                    event.as_ptr()
+                }
+            });
+            // SAFETY: local monitor returns either the original event or null (consumed) and is
+            // kept alive for the lifetime of the process in main-thread TLS.
+            st.monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::ScrollWheel,
+                    &block,
+                )
+            };
+        });
+    }
+
+    fn map_phase(phase: NSEventPhase) -> TrackpadPhase {
+        if phase.contains(NSEventPhase::MayBegin) {
+            TrackpadPhase::MayBegin
+        } else if phase.contains(NSEventPhase::Began) {
+            TrackpadPhase::Began
+        } else if phase.contains(NSEventPhase::Ended) {
+            TrackpadPhase::Ended
+        } else if phase.contains(NSEventPhase::Cancelled) {
+            TrackpadPhase::Cancelled
+        } else if phase.contains(NSEventPhase::Changed) || phase.contains(NSEventPhase::Stationary)
+        {
+            TrackpadPhase::Changed
+        } else {
+            TrackpadPhase::None
+        }
+    }
+
+    enum HitResult {
+        Blocked,
+        Target(TargetHandle),
+    }
+
+    fn is_horizontal_scroll_view(view: &NSView) -> bool {
+        let Some(scroll) = view.downcast_ref::<NSScrollView>() else {
+            return false;
+        };
+        let clip_w = scroll.contentSize().width;
+        scroll
+            .documentView()
+            .is_some_and(|doc| doc.frame().size.width > clip_w + 1.0)
+    }
+
+    fn walk_views(
+        view: &NSView,
+        loc_win: objc2_core_foundation::CGPoint,
+        root_layer: Option<&CALayer>,
+        pt_in_root: CGPoint,
+    ) -> Option<HitResult> {
+        if view.isHidden() {
+            return None;
+        }
+        let (inside, width) = if let (Some(root), Some(layer)) = (root_layer, view.layer()) {
+            if layer.isHidden() || layer.opacity() <= 0.001 {
+                return None;
+            }
+            let local = layer.convertPoint_fromLayer(pt_in_root, Some(root));
+            let b = layer.bounds();
+            let inside = local.x >= b.origin.x
+                && local.x <= b.origin.x + b.size.width
+                && local.y >= b.origin.y
+                && local.y <= b.origin.y + b.size.height;
+            if layer.masksToBounds() && !inside {
+                return None;
+            }
+            (inside, b.size.width as f32)
+        } else {
+            let p = view.convertPoint_fromView(loc_win, None);
+            let b = view.bounds();
+            let inside = p.x >= b.origin.x
+                && p.x <= b.origin.x + b.size.width
+                && p.y >= b.origin.y
+                && p.y <= b.origin.y + b.size.height;
+            (inside, b.size.width as f32)
+        };
+
+        // Walk topmost-first so overlays, bundles, threads, and rows win over views underneath.
+        let subviews = view.subviews();
+        for idx in (0..subviews.count()).rev() {
+            let sub = subviews.objectAtIndex(idx);
+            if let Some(hit) = walk_views(&sub, loc_win, root_layer, pt_in_root) {
+                return Some(hit);
+            }
+        }
+
+        if !inside {
+            return None;
+        }
+
+        if is_horizontal_scroll_view(view) {
+            return Some(HitResult::Blocked);
+        }
+
+        if let Some(id_ns) = view.accessibilityIdentifier() {
+            let id = id_ns.to_string();
+            if !id.is_empty() {
+                if is_blocking_overlay(&id) {
+                    return Some(HitResult::Blocked);
+                }
+                if id != "compact-drawer-edge"
+                    && let Some(target) = lookup_enabled_target(&id)
+                {
+                    target.set_width(width);
+                    return Some(HitResult::Target(target));
+                }
+            }
+        }
+
+        None
+    }
+
+    fn hit_test_target(window: &NSWindow, event: &NSEvent) -> Option<CandidateTarget> {
+        if window.attachedSheet().is_some() || window.level() != 0 {
+            return None;
+        }
+        let content = window.contentView()?;
+        let loc_win = event.locationInWindow();
+        let pt_in_content = content.convertPoint_fromView(loc_win, None);
+        let cb = content.bounds();
+        if pt_in_content.x < cb.origin.x
+            || pt_in_content.x > cb.origin.x + cb.size.width
+            || pt_in_content.y < cb.origin.y
+            || pt_in_content.y > cb.origin.y + cb.size.height
+        {
+            return None;
+        }
+        let x_from_left = (pt_in_content.x - cb.origin.x) as f32;
+        let root_layer = content.layer();
+        let root_y = match root_layer.as_deref() {
+            Some(rl) if content.isFlipped() != rl.isGeometryFlipped() => {
+                cb.size.height - pt_in_content.y
+            }
+            _ => pt_in_content.y,
+        };
+        let hit = walk_views(
+            &content,
+            loc_win,
+            root_layer.as_deref(),
+            CGPoint::new(pt_in_content.x, root_y),
+        );
+
+        match hit {
+            Some(HitResult::Blocked) => None,
+            Some(HitResult::Target(t)) if matches!(t.kind, SwipeKind::Page | SwipeKind::DrawerOpen) => {
+                Some(CandidateTarget::Single(t))
+            }
+            Some(HitResult::Target(row)) => {
+                if x_from_left <= DRAWER_EDGE_SLOP
+                    && let Some(drawer) = lookup_enabled_target("compact-drawer-edge")
+                {
+                    Some(CandidateTarget::LeftEdgeOverRow { drawer, row })
+                } else {
+                    Some(CandidateTarget::Single(row))
+                }
+            }
+            None => {
+                if x_from_left <= DRAWER_EDGE_SLOP {
+                    lookup_enabled_target("compact-drawer-edge").map(CandidateTarget::Single)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn find_nsh_root(view: &NSView) -> Option<Retained<NSView>> {
+        if view.class().name().to_str() == Ok("NshView") {
+            return Some(view.retain());
+        }
+        let subviews = view.subviews();
+        for idx in 0..subviews.count() {
+            let sub = subviews.objectAtIndex(idx);
+            if sub.class().name().to_str() == Ok("NshView") {
+                return Some(sub);
+            }
+        }
+        None
+    }
+
+    /// Sends a zero-delta `NSEventPhase::Cancelled` scroll event directly to `nsh-platform-macos`'s
+    /// root `NshView` so any in-progress `MayBegin`/`Began` scroll gesture cleans up immediately.
+    fn cancel_appkit_scroll(window: &NSWindow, original: &NSEvent) {
+        let Some(content) = window.contentView() else {
+            return;
+        };
+        let Some(root) = find_nsh_root(&content) else {
+            return;
+        };
+        let Some(cg) = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, 0, 0, 0)
+        else {
+            return;
+        };
+        let loc_win = original.locationInWindow();
+        let main_h = NSScreen::screens(MainThreadMarker::from(window))
+            .firstObject()
+            .map_or(0.0, |s| s.frame().size.height);
+        CGEvent::set_location(Some(&cg), CGPoint::new(loc_win.x, main_h - loc_win.y));
+        // kCGScrollPhaseCancelled = 8
+        CGEvent::set_integer_value_field(
+            Some(&cg),
+            CGEventField::ScrollWheelEventScrollPhase,
+            8,
+        );
+        CGEvent::set_timestamp(Some(&cg), (original.timestamp() * 1e9) as u64);
+        let Some(cancel_ns) = NSEvent::eventWithCGEvent(&cg) else {
+            return;
+        };
+        IN_CANCEL.set(true);
+        let pt_in_content = content.convertPoint_fromView(loc_win, None);
+        if let Some(hit) = content.hitTest(pt_in_content) {
+            hit.scrollWheel(&cancel_ns);
+            if !std::ptr::eq(Retained::as_ptr(&hit), Retained::as_ptr(&root)) {
+                root.scrollWheel(&cancel_ns);
+            }
+        } else {
+            root.scrollWheel(&cancel_ns);
+        }
+        IN_CANCEL.set(false);
+    }
+
+    fn schedule_phaseless_idle_release(epoch: u64) {
+        let when = DispatchTime::NOW.time(WHEEL_IDLE.as_nanos() as i64);
+        let _ = DispatchQueue::main().after(when, move || {
+            STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                if st.phaseless_gen != epoch {
+                    return;
+                }
+                if let Step::Release { offset, velocity } = st.swipe.idle_release(Instant::now()) {
+                    if let Some(target) = st.locked.take() {
+                        let _ = target
+                            .tx
+                            .send(TrackpadCommand::Release { offset, velocity });
+                    }
+                    st.candidate = None;
+                    st.passed_to_appkit = false;
+                }
+            });
+        });
+    }
+
+    /// Processes one AppKit `NSEvent` of type `ScrollWheel` on the main thread.
+    /// Returns `true` when the horizontal swipe gesture consumed the event (so AppKit / NSH
+    /// must NOT scroll or rubber-band with it), or `false` to pass it through untouched.
+    pub fn dispatch_macos_scroll_event(event: &NSEvent) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        dispatch_macos_scroll_event_inner(event, event.window(mtm))
+    }
+
+    /// Like [`dispatch_macos_scroll_event`], but supplies `window` explicitly for synthetic
+    /// CoreGraphics scroll events whose `CGEvent` was not tagged by WindowServer with a window.
+    pub fn dispatch_macos_scroll_event_in_window(event: &NSEvent, window: &NSWindow) -> bool {
+        dispatch_macos_scroll_event_inner(event, Some(window.retain()))
+    }
+
+    fn dispatch_macos_scroll_event_inner(
+        event: &NSEvent,
+        window_opt: Option<Retained<NSWindow>>,
+    ) -> bool {
+        if IN_CANCEL.get() {
+            return false;
+        }
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
+        if event.r#type() != NSEventType::ScrollWheel || !event.hasPreciseScrollingDeltas() {
+            return false;
+        }
+
+        let phase = map_phase(event.phase());
+        let momentum = map_phase(event.momentumPhase());
+
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            // Refresh cached preferences once background read completes.
+            st.swipe.preferences = preferences();
+
+            // Consume trailing momentum after a swipe release regardless of window/modifiers so
+            // momentum never leaks into a newly revealed view underneath.
+            if momentum != TrackpadPhase::None {
+                let ts = st.event_instant(event.timestamp());
+                let sample = TrackpadScroll {
+                    phase,
+                    momentum,
+                    raw_dx: event.scrollingDeltaX() as f32,
+                    raw_dy: event.scrollingDeltaY() as f32,
+                    natural: event.isDirectionInvertedFromDevice(),
+                    timestamp: ts,
+                };
+                let step = st.swipe.feed_trackpad(sample, false, 0.0, None, false);
+                return matches!(step, Step::Consume);
+            }
+
+            let blocked_mods = NSEventModifierFlags::Control
+                | NSEventModifierFlags::Command
+                | NSEventModifierFlags::Option;
+            if event.modifierFlags().intersects(blocked_mods) && !st.swipe.is_tracking() {
+                return false;
+            }
+
+            let Some(window) = window_opt else {
+                return false;
+            };
+
+            // Resolve candidate target at the beginning of each trackpad gesture (or fresh
+            // phase-less stream).
+            let is_start = matches!(phase, TrackpadPhase::MayBegin | TrackpadPhase::Began)
+                || (phase == TrackpadPhase::None && st.candidate.is_none());
+            if is_start {
+                st.candidate = hit_test_target(&window, event);
+                st.locked = None;
+                if phase == TrackpadPhase::MayBegin {
+                    st.passed_to_appkit = false;
+                } else if phase == TrackpadPhase::Began && st.candidate.is_none() {
+                    st.passed_to_appkit = false;
+                }
+            }
+
+            let (can_start, allowed_dir, bounds, lock_side) = match &st.candidate {
+                Some(cand) => {
+                    let (dir, b, lock) = cand.params();
+                    (true, dir, b, lock)
+                }
+                None => (false, 0.0, None, false),
+            };
+
+            let ts = st.event_instant(event.timestamp());
+            let sample = TrackpadScroll {
+                phase,
+                momentum,
+                raw_dx: event.scrollingDeltaX() as f32,
+                raw_dy: event.scrollingDeltaY() as f32,
+                natural: event.isDirectionInvertedFromDevice(),
+                timestamp: ts,
+            };
+
+            let step = st
+                .swipe
+                .feed_trackpad(sample, can_start, allowed_dir, bounds, lock_side);
+
+            match step {
+                Step::Pass => {
+                    if matches!(
+                        phase,
+                        TrackpadPhase::MayBegin | TrackpadPhase::Began | TrackpadPhase::Changed
+                    ) {
+                        st.passed_to_appkit = true;
+                    } else if matches!(phase, TrackpadPhase::Ended | TrackpadPhase::Cancelled) {
+                        st.passed_to_appkit = false;
+                        st.candidate = None;
+                        st.locked = None;
+                    }
+                    false
+                }
+                Step::Consume => true,
+                Step::Drag(offset) => {
+                    if st.locked.is_none() {
+                        if let Some(cand) = &st.candidate {
+                            st.locked = Some(cand.lock_for(offset));
+                        }
+                        if st.passed_to_appkit {
+                            st.passed_to_appkit = false;
+                            cancel_appkit_scroll(&window, event);
+                        }
+                    }
+                    if let Some(target) = &st.locked {
+                        let _ = target.tx.send(TrackpadCommand::Drag(offset));
+                    }
+                    if phase == TrackpadPhase::None {
+                        st.phaseless_gen = st.phaseless_gen.wrapping_add(1);
+                        let epoch = st.phaseless_gen;
+                        schedule_phaseless_idle_release(epoch);
+                    }
+                    true
+                }
+                Step::Release { offset, velocity } => {
+                    st.phaseless_gen = st.phaseless_gen.wrapping_add(1);
+                    if let Some(target) = st.locked.take() {
+                        let _ = target
+                            .tx
+                            .send(TrackpadCommand::Release { offset, velocity });
+                    }
+                    st.candidate = None;
+                    st.passed_to_appkit = false;
+                    true
+                }
+                Step::Cancel(_) => {
+                    st.phaseless_gen = st.phaseless_gen.wrapping_add(1);
+                    if let Some(target) = st.locked.take() {
+                        let _ = target.tx.send(TrackpadCommand::Cancel);
+                    }
+                    st.candidate = None;
+                    st.passed_to_appkit = false;
+                    true
+                }
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1678,5 +2648,175 @@ mod tests {
             drag.release(t0 + Duration::from_millis(24)),
             Step::Release { offset, .. } if (offset - 20.0).abs() < 0.01
         ));
+    }
+
+    #[test]
+    fn macos_trackpad_phases_preserve_flick_velocity_and_swallow_momentum() {
+        let swipe = BackSwipe::with_preferences(Preferences {
+            enabled: true,
+            natural: true,
+        });
+        let t0 = Instant::now();
+        let sample = |phase, momentum, raw_dx, raw_dy, ms, natural| TrackpadScroll {
+            phase,
+            momentum,
+            raw_dx,
+            raw_dy,
+            natural,
+            timestamp: t0 + Duration::from_millis(ms),
+        };
+
+        // MayBegin passes through cleanly without locking
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::MayBegin, TrackpadPhase::None, 0.0, 0.0, 0, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Pass
+        );
+        // Began with tiny movement stays undecided
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::Began, TrackpadPhase::None, 4.0, 0.5, 8, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Pass
+        );
+        // Changed crosses SWIPE_DECISION (> 6pt, > 1.5x vertical) -> locks right
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::Changed, TrackpadPhase::None, 16.0, 1.0, 16, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Drag(20.0)
+        );
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::Changed, TrackpadPhase::None, 30.0, 0.0, 32, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Drag(50.0)
+        );
+        // Fingers lift with zero delta -> immediate Release with real flick velocity!
+        match swipe.feed_trackpad(
+            sample(TrackpadPhase::Ended, TrackpadPhase::None, 0.0, 0.0, 40, true),
+            true,
+            0.0,
+            Some((-500.0, 500.0)),
+            true,
+        ) {
+            Step::Release { offset, velocity } => {
+                assert!((offset - 50.0).abs() < 0.01);
+                assert!(
+                    velocity > 1000.0,
+                    "expected brisk flick velocity > 1000 pt/s, got {velocity}"
+                );
+                assert_eq!(settle(offset, velocity, 500.0), (true, 500.0));
+            }
+            other => panic!("expected Release on Ended, got {other:?}"),
+        }
+        assert!(swipe.is_coasting());
+
+        // All trailing AppKit momentum events are swallowed until momentum Ended
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::None, TrackpadPhase::Began, 22.0, 0.0, 48, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Consume
+        );
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::None, TrackpadPhase::Changed, 12.0, 0.0, 64, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Consume
+        );
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::None, TrackpadPhase::Ended, 0.0, 0.0, 200, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Consume
+        );
+        assert!(!swipe.is_coasting());
+
+        // Next gesture: leftward swipe also works when lock_side = true and never crosses 0
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::Began, TrackpadPhase::None, -24.0, 0.0, 260, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Drag(-24.0)
+        );
+        // Reversing right past 0 clamps at 0 instead of flipping sides
+        assert_eq!(
+            swipe.feed_trackpad(
+                sample(TrackpadPhase::Changed, TrackpadPhase::None, 40.0, 0.0, 276, true),
+                true,
+                0.0,
+                Some((-500.0, 500.0)),
+                true,
+            ),
+            Step::Drag(0.0)
+        );
+    }
+
+    #[test]
+    fn idle_release_preserves_flick_velocity_past_wheel_idle() {
+        let swipe = BackSwipe::with_preferences(Preferences::default());
+        let t0 = Instant::now();
+        // Simulate a fast two-finger flick on a phase-less wheel stream (30pt over 16ms = 1875pt/s)
+        assert_eq!(
+            swipe.feed_wheel(&wheel_pts(-15.0, 0.0), t0, true, 0.0, Some((-500.0, 500.0))),
+            Step::Drag(15.0)
+        );
+        assert_eq!(
+            swipe.feed_wheel(
+                &wheel_pts(-30.0, 0.0),
+                t0 + Duration::from_millis(16),
+                true,
+                0.0,
+                Some((-500.0, 500.0))
+            ),
+            Step::Drag(45.0)
+        );
+        // Even though WHEEL_IDLE (105ms) > STILL (100ms), idle_release evaluates velocity at
+        // the last movement sample so flick-to-close triggers properly.
+        match swipe.idle_release(t0 + Duration::from_millis(16) + WHEEL_IDLE) {
+            Step::Release { offset, velocity } => {
+                assert!((offset - 45.0).abs() < 0.01);
+                assert!(
+                    velocity > 400.0,
+                    "idle_release must preserve flick velocity (>400), got {velocity}"
+                );
+                assert_eq!(settle(offset, velocity, 500.0), (true, 500.0));
+            }
+            other => panic!("expected Release, got {other:?}"),
+        }
     }
 }

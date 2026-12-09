@@ -6957,7 +6957,9 @@ dependencies = [
 name = "mailstream-nsh"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "chrono",
+ "dispatch2",
  "env_logger",
  "log",
  "mailstream",
@@ -6969,6 +6971,9 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-quartz-core 0.3.2",
  "serde",
  "serde_json",
  "tokio",

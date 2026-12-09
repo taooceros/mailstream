@@ -67,6 +67,7 @@ fn main() -> impl std::process::Termination {
     {
         options.background = want_background;
         options.notifications = true;
+        mailstream_nsh::swipe::install_macos_trackpad_monitor();
     }
 
     let result = platform::run_app(

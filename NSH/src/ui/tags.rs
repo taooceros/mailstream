@@ -346,6 +346,7 @@ pub fn tag_editor_overlay() -> impl IntoElement {
                 .absolute()
                 .inset_0()
                 .bg(AdaptiveColor::TRANSPARENT)
+                .test_id("tag-editor-overlay")
                 // Click outside closes the popover.
                 .on_press(close)
                 .child(

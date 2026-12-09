@@ -117,6 +117,17 @@ fn swipe_gestures_close_reader_bundle_search_chat_and_calendar() {
     app.wait_for_gone("id:reader-swipe", Duration::from_secs(2))
         .expect("reader should close after rightward trackpad swipe");
 
+    // 2b. Reader swipe-back via leftward trackpad wheel swipe (matches GPUI either-side dismiss)
+    app.press("Native Shell prototype review & Friday demo")
+        .expect("reopen thread for leftward swipe");
+    app.wait_for("nsh-architecture.pdf").expect("reader reopens");
+    app.wheel("id:reader-swipe", point(px(140.0), px(0.0)))
+        .expect("leftward trackpad swipe step 1");
+    app.wheel("id:reader-swipe", point(px(180.0), px(0.0)))
+        .expect("leftward trackpad swipe step 2");
+    app.wait_for_gone("id:reader-swipe", Duration::from_secs(2))
+        .expect("reader should close after leftward trackpad swipe");
+
     // 3. Smart Bundle overlay swipe-back keeps inbox mounted underneath
     app.press("id:bundle-notifications").expect("open Notifications bundle");
     app.wait_for("Release v0.8.1 published").expect("bundle renders");
@@ -127,13 +138,13 @@ fn swipe_gestures_close_reader_bundle_search_chat_and_calendar() {
     app.wait_for("Waiting on you")
         .expect("underlying inbox list remains intact after bundle swipe");
 
-    // 4. Search view swipe-back exits search back to Inbox
+    // 4. Search view swipe-back via two-finger trackpad wheel swipe
     app.type_text("id:search-input", "prototype").expect("type search query");
     app.wait_for("Search").expect("search view active");
-    app.drag("id:search-swipe", point(px(260.0), px(0.0)), DragOptions::default())
-        .expect("drag search view right to exit");
-    app.wait_for("Waiting on you").expect("returned to Smart Inbox after search swipe");
-
+    app.wheel("id:search-swipe", point(px(-380.0), px(0.0)))
+        .expect("wheel swipe dismisses search view");
+    app.wait_for("Waiting on you")
+        .expect("returned to Smart Inbox after trackpad swipe");
     // 5. Chat timeline swipe-back closes active conversation
     app.press("id:tab-chat").expect("switch to Chat");
     app.wait_for("Design & UI Architecture").expect("chat space renders");
@@ -164,7 +175,8 @@ fn row_swipe_actions_toggle_read_and_archive_with_undo() {
 
     app.wait_for("Native Shell prototype review & Friday demo")
         .expect("inbox loads");
-
+    app.wait(Duration::from_millis(250))
+        .expect("wait for initial sync banner settle");
     // Right swipe on a row toggles read/unread and displays feedback toast
     app.drag(
         "Native Shell prototype review & Friday demo",
