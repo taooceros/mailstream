@@ -1,0 +1,29 @@
+//! Mailstream front end built with Native Shell (`longbridge/nsh`), sharing the Rust engine
+//! (`Engine/` + `FFI/`) with Mailstream's other front ends.
+
+pub mod design;
+pub mod engine;
+#[cfg(any(feature = "seed", test))]
+pub mod seed;
+pub mod store;
+pub mod ui;
+
+use nsh_core::{element::desktop::window as app_window, prelude::*};
+
+/// Exports [`App`] to `nsh` CLI runners (`nsh.json` `"root": "App"`).
+#[native_module("mailstream/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+/// Root NSH component: declares the primary desktop window (or full surface on mobile/web) and
+/// bootstraps the shared Mailstream engine bridge.
+#[component]
+pub fn App() -> impl IntoElement {
+    store::bootstrap();
+    app_window()
+        .id("main")
+        .title("Mailstream")
+        .default_size(size(px(1240.0), px(800.0)))
+        .content(ui::shell)
+}

@@ -1,0 +1,11 @@
+{
+  "name": "Mailstream NSH",
+  "rust": ".",
+  "root": "App",
+  "appearance": "system",
+  "window": {
+    "title": "Mailstream",
+    "width": 1240,
+    "height": 800
+  }
+}

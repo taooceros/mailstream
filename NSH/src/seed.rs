@@ -1,0 +1,701 @@
+//! Synthetic fixture data for `--seed` runs and headless `cargo test` verification.
+//!
+//! Writes a realistic Gmail + Outlook dataset (mail, Smart Inbox bundles, waiting-on-you items,
+//! rich HTML + plain-text threads, Google Chat spaces, Calendar events, settings) into an isolated
+//! temporary directory under `/tmp` and activates `mailstream_engine::shots` so no real accounts,
+//! Keychain entries or personal mail are ever touched.
+
+#![cfg(any(feature = "seed", test))]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{Duration, Local, NaiveTime, TimeZone};
+use mailstream_engine::cache::{CachedListing, MailCache};
+use mailstream_engine::chat_model::{ChatAccount, ChatMessagePage, ChatSpaceKey, ChatSpaceList};
+use mailstream_engine::model::{Account, Envelope, Mailbox, MailboxKey, MessageContent, MessageRef};
+use serde_json::{Value, json};
+
+const REFERENCE: f64 = 978_307_200.0;
+const GMAIL: &str = "sam@example.com";
+const OUTLOOK: &str = "sam.lee@contoso.example";
+const ME: &str = "Sam Lee";
+
+fn parse<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).expect("synthetic fixture matches engine model")
+}
+
+fn person(name: &str, email: &str) -> Value {
+    json!({ "name": name, "email": email })
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+        - REFERENCE
+}
+
+fn at(days: i64, hour: u32, minute: u32) -> f64 {
+    let day = Local::now().date_naive() + Duration::days(days);
+    let time = day.and_time(NaiveTime::from_hms_opt(hour, minute, 0).expect("valid time"));
+    let local = Local
+        .from_local_datetime(&time)
+        .earliest()
+        .expect("local datetime");
+    local.timestamp() as f64 - REFERENCE
+}
+
+fn day_str(days: i64) -> String {
+    (Local::now().date_naive() + Duration::days(days))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Initializes an isolated temp folder under `/tmp`, seeds synthetic mail/chat/calendar/settings,
+/// and starts `mailstream_engine::shots` before `Mailstream::new()` is called.
+pub fn init_isolated_seed(tag: &str) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::temp_dir();
+
+    let home = base.join(format!("mailstream-nsh-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("create isolated seed dir");
+
+    #[cfg(unix)]
+    unsafe {
+        #[cfg(target_os = "macos")]
+        std::env::set_var("HOME", &home);
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::set_var("XDG_DATA_HOME", home.join("data"));
+            std::env::set_var("XDG_CACHE_HOME", home.join("cache"));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let (support, cache) = (home.join("support"), home.join("cache"));
+    #[cfg(not(target_os = "windows"))]
+    let (support, cache) = (
+        mailstream_engine::support_directory(),
+        mailstream_engine::cache_directory(),
+    );
+
+    write_fixture(&support, &cache);
+    mailstream_engine::shots::start_in(&support, Some(&cache));
+    home
+}
+
+fn write_fixture(support: &Path, cache_dir: &Path) {
+    std::fs::create_dir_all(support).expect("support dir");
+    std::fs::create_dir_all(cache_dir).expect("cache dir");
+
+    let accounts_json = json!([
+        {
+            "id": GMAIL,
+            "provider": "google",
+            "label": "Personal",
+            "displayName": ME,
+            "scopes": [
+                "openid",
+                "email",
+                "profile",
+                "https://mail.google.com/",
+                "https://www.googleapis.com/auth/chat.messages.readonly",
+                "https://www.googleapis.com/auth/calendar.readonly",
+                "https://www.googleapis.com/auth/calendar.events",
+                "https://www.googleapis.com/auth/calendar.calendarlist",
+            ],
+        },
+        {
+            "id": OUTLOOK,
+            "provider": "microsoft",
+            "label": "Work",
+            "displayName": ME,
+            "scopes": [
+                "openid",
+                "email",
+                "profile",
+                "offline_access",
+                "https://graph.microsoft.com/Mail.ReadWrite",
+                "https://graph.microsoft.com/Calendars.ReadWrite",
+            ],
+        },
+    ]);
+    std::fs::write(
+        support.join("accounts.json"),
+        serde_json::to_string_pretty(&accounts_json).expect("encode accounts"),
+    )
+    .expect("write accounts.json");
+
+    let settings = json!({
+        "aiTagging.enabled": true,
+        "aiTagging.ompPath": "/nonexistent/nsh-seed-omp",
+        "remoteContent.trustedSenders": ["jordan.park@northwind.example"],
+    });
+    std::fs::write(
+        support.join("settings.json"),
+        serde_json::to_string_pretty(&settings).expect("encode settings"),
+    )
+    .expect("write settings.json");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("seed runtime");
+    rt.block_on(async {
+        let db = MailCache::new(support.join("mail.db"), cache_dir.to_path_buf());
+        write_mail(&db);
+        write_chat(&db);
+        write_calendar(&db);
+        db.flush().await;
+    });
+}
+
+struct SeedMsg {
+    account: &'static str,
+    mailbox: &'static str,
+    id: &'static str,
+    thread: &'static str,
+    from: (&'static str, &'static str),
+    to: (&'static str, &'static str),
+    subject: &'static str,
+    mins_ago: f64,
+    unread: bool,
+    starred: bool,
+    text: &'static str,
+    html: Option<&'static str>,
+    attachments: &'static [(&'static str, &'static str, i64)],
+    tag: Option<(&'static str, bool, &'static [&'static str])>,
+}
+
+fn write_mail(db: &MailCache) {
+    let t = now();
+    let cache_accounts: Vec<Account> = [(GMAIL, "google", "Personal"), (OUTLOOK, "microsoft", "Work")]
+        .into_iter()
+        .map(|(id, provider, label)| {
+            parse(json!({
+                "name": id,
+                "label": label,
+                "provider": provider,
+                "identity": { "name": ME, "email": id },
+            }))
+        })
+        .collect();
+    db.save_accounts(&cache_accounts);
+
+    let gmail_boxes: Vec<Mailbox> = vec![
+        parse(json!({ "account": GMAIL, "id": "INBOX", "name": "Inbox", "role": "inbox", "unread": 4, "total": 9 })),
+        parse(json!({ "account": GMAIL, "id": "STARRED", "name": "Starred", "role": "starred", "unread": 1, "total": 2 })),
+        parse(json!({ "account": GMAIL, "id": "SENT", "name": "Sent", "role": "sent" })),
+        parse(json!({ "account": GMAIL, "id": "DRAFT", "name": "Drafts", "role": "drafts" })),
+        parse(json!({ "account": GMAIL, "id": "ALL", "name": "All Mail", "role": "all" })),
+        parse(json!({ "account": GMAIL, "id": "SPAM", "name": "Spam", "role": "junk" })),
+        parse(json!({ "account": GMAIL, "id": "TRASH", "name": "Trash", "role": "trash" })),
+        parse(json!({ "account": GMAIL, "id": "Design Reviews", "name": "Design Reviews", "role": "other", "unread": 1, "total": 2 })),
+    ];
+    db.save_mailboxes(&gmail_boxes, GMAIL);
+
+    let outlook_boxes: Vec<Mailbox> = vec![
+        parse(json!({ "account": OUTLOOK, "id": "AAMk-inbox", "name": "Inbox", "role": "inbox", "unread": 1, "total": 1 })),
+        parse(json!({ "account": OUTLOOK, "id": "AAMk-sent", "name": "Sent", "role": "sent" })),
+        parse(json!({ "account": OUTLOOK, "id": "AAMk-archive", "name": "Archive", "role": "archive" })),
+        parse(json!({ "account": OUTLOOK, "id": "AAMk-trash", "name": "Trash", "role": "trash" })),
+    ];
+    db.save_mailboxes(&outlook_boxes, OUTLOOK);
+
+    let messages = vec![
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-design-1",
+            thread: "t-design",
+            from: ("Jordan Park", "jordan.park@northwind.example"),
+            to: (ME, GMAIL),
+            subject: "Native Shell prototype review & Friday demo",
+            mins_ago: 95.0,
+            unread: false,
+            starred: true,
+            text: "Hey Sam,\n\nWe tried longbridge/nsh on macOS AppKit and the frame times stayed rock solid at 120 Hz. Attached the updated architecture notes.",
+            html: Some(
+                "<!doctype html><html><body><p>Hey Sam,</p><p>We tried <strong>longbridge/nsh</strong> on macOS AppKit and the frame times stayed rock solid at <strong>120 Hz</strong>. Attached the updated architecture notes.</p><p>Could you review the layout density before Friday's demo?</p></body></html>",
+            ),
+            attachments: &[("nsh-architecture.pdf", "application/pdf", 248_320)],
+            tag: None,
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-design-2",
+            thread: "t-design",
+            from: ("Devon Kim", "devon@northwind.example"),
+            to: (ME, GMAIL),
+            subject: "Re: Native Shell prototype review & Friday demo",
+            mins_ago: 18.0,
+            unread: true,
+            starred: true,
+            text: "I verified the virtual list recycling and native WKWebView rendering too. Sam — can you sign off on the sidebar & reading pane proportions today?",
+            html: Some(
+                "<!doctype html><html><body><p>I verified the <code>virtual_list</code> recycling and native <code>WKWebView</code> rendering too.</p><div style=\"background:#f6efe6;border-left:3px solid #007aff;padding:10px 14px;border-radius:6px;margin:10px 0;\"><strong>Action needed:</strong> Sam — can you sign off on the sidebar &amp; reading pane proportions today?</div><blockquote class=\"gmail_quote\">On Thu, Jordan Park wrote: We tried longbridge/nsh on macOS AppKit...</blockquote></body></html>",
+            ),
+            attachments: &[],
+            tag: Some(("people", true, &["design", "nsh"])),
+        },
+        SeedMsg {
+            account: OUTLOOK,
+            mailbox: "AAMk-inbox",
+            id: "m-q4",
+            thread: "t-q4",
+            from: ("Dana White", "dana@contoso.example"),
+            to: (ME, OUTLOOK),
+            subject: "Q4 Desktop & Mobile Roadmap Sign-off",
+            mins_ago: 42.0,
+            unread: true,
+            starred: false,
+            text: "Hi Sam,\n\nPlease confirm whether we are targeting macOS, Windows, Linux, iOS, and Android from one shared Rust UI crate next quarter.",
+            html: Some(
+                "<!doctype html><html><body><p>Hi Sam,</p><p>Please confirm whether we are targeting <strong>macOS, Windows, Linux, iOS, and Android</strong> from one shared Rust UI crate next quarter.</p><ul><li>Shared Turso local cache &amp; Rust Engine</li><li>Native platform views via Native Shell</li><li>Sub-8ms frame budget at 120fps</li></ul><p>Best,<br>Dana</p></body></html>",
+            ),
+            attachments: &[(
+                "q4-roadmap.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                64_100,
+            )],
+            tag: Some(("people", true, &["roadmap"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-cjk",
+            thread: "t-cjk",
+            from: ("王小明", "xiaoming.wang@example.cn"),
+            to: (ME, GMAIL),
+            subject: "周末徒步路线确认",
+            mins_ago: 130.0,
+            unread: false,
+            starred: false,
+            text: "Sam 你好，\n\n周六上午 8:30 在北门集合，预计全程 12 公里，天气晴朗温度适宜。需要我帮忙带能量胶吗？",
+            html: None,
+            attachments: &[],
+            tag: Some(("people", false, &["weekend"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-priya",
+            thread: "t-priya",
+            from: ("Priya Shah", "priya@example.org"),
+            to: (ME, GMAIL),
+            subject: "Benchmark numbers from MacBook Pro M4",
+            mins_ago: 260.0,
+            unread: true,
+            starred: false,
+            text: "Quick update: cold launch dropped under 140 ms and idle RSS is 58 MB on the native AppKit backend.",
+            html: Some(
+                "<!doctype html><html><body><p>Quick update:</p><table style=\"border-collapse:collapse;width:100%;font-size:13px;\"><tr style=\"border-bottom:1px solid #ddd;\"><th align=\"left\" style=\"padding:6px;\">Metric</th><th align=\"right\" style=\"padding:6px;\">NSH AppKit</th></tr><tr><td style=\"padding:6px;\">Cold Launch</td><td align=\"right\" style=\"padding:6px;\"><strong>138 ms</strong></td></tr><tr><td style=\"padding:6px;\">Idle Memory</td><td align=\"right\" style=\"padding:6px;\"><strong>58 MB</strong></td></tr><tr><td style=\"padding:6px;\">Scroll p99</td><td align=\"right\" style=\"padding:6px;\"><strong>4.2 ms</strong></td></tr></table></body></html>",
+            ),
+            attachments: &[],
+            tag: Some(("people", false, &["perf"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-gh-1",
+            thread: "t-gh-1",
+            from: ("GitHub", "notifications@github.com"),
+            to: (ME, GMAIL),
+            subject: "[longbridge/nsh] Release v0.8.1 published",
+            mins_ago: 55.0,
+            unread: true,
+            starred: false,
+            text: "longbridge/nsh v0.8.1 is now available with CoreText measurement improvements and macOS AppKit virtual list updates.",
+            html: Some(
+                "<!doctype html><html><body><div style=\"padding:12px;border:1px solid #d0d7de;border-radius:8px;\"><h3 style=\"margin:0 0 8px 0;\">longbridge/nsh v0.8.1</h3><p style=\"margin:0;\">Native Shell 0.8.1 brings improved macOS AppKit layout, CoreText metrics, and faster headless tests.</p></div></body></html>",
+            ),
+            attachments: &[],
+            tag: Some(("notification", false, &["github"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-linear",
+            thread: "t-linear",
+            from: ("Linear", "notifications@linear.app"),
+            to: (ME, GMAIL),
+            subject: "MS-474 delegated to mac-omp",
+            mins_ago: 185.0,
+            unread: false,
+            starred: false,
+            text: "Hongtao Zhang delegated MS-474 (https://github.com/longbridge/nsh) to mac-omp.",
+            html: None,
+            attachments: &[],
+            tag: Some(("notification", false, &["linear"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-news-1",
+            thread: "t-news-1",
+            from: ("Rust Weekly", "digest@rustweekly.example"),
+            to: (ME, GMAIL),
+            subject: "Issue #592: Native cross-platform UI in pure Rust",
+            mins_ago: 320.0,
+            unread: true,
+            starred: false,
+            text: "This week: fine-grained signals in Rust, zero-copy layout with Taffy 0.16, and native view trees on macOS & iOS.",
+            html: Some(
+                "<!doctype html><html><body><h2 style=\"margin:0 0 8px 0;color:#b45309;\">Rust Weekly #592</h2><p>Highlights from this week in systems &amp; UI engineering:</p><ul><li>Native Shell 0.8: Solid-style signals driving AppKit, UIKit, GTK4, and Win32</li><li>Taffy 0.16 flexbox &amp; grid performance deep dive</li></ul></body></html>",
+            ),
+            attachments: &[],
+            tag: Some(("newsletter", false, &["rust"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-invite-1",
+            thread: "t-invite-1",
+            from: ("Alex Rivera", "alex.rivera@example.org"),
+            to: (ME, GMAIL),
+            subject: "Invitation: NSH Architecture Walkthrough @ Fri 2pm",
+            mins_ago: 210.0,
+            unread: false,
+            starred: false,
+            text: "You have been invited to NSH Architecture Walkthrough on Friday at 2:00 PM in Studio B.",
+            html: None,
+            attachments: &[],
+            tag: Some(("invitation", false, &["meeting"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "SENT",
+            id: "m-sent-1",
+            thread: "t-sent-1",
+            from: (ME, GMAIL),
+            to: ("Jordan Park", "jordan.park@northwind.example"),
+            subject: "Shared Mailstream Turso cache notes",
+            mins_ago: 410.0,
+            unread: false,
+            starred: false,
+            text: "Hi Jordan,\n\nSharing the notes on how Mailstream shares one Turso local database across frontends via FFI.",
+            html: None,
+            attachments: &[],
+            tag: Some(("people", false, &[])),
+        },
+    ];
+
+    let mut listings: HashMap<(&'static str, &'static str), Vec<Arc<Envelope>>> = HashMap::new();
+    let mut tags = HashMap::new();
+
+    for msg in &messages {
+        let mut flags = Vec::new();
+        if !msg.unread {
+            flags.push("seen");
+        }
+        if msg.starred {
+            flags.push("flagged");
+        }
+        let message_id = format!("{}@nsh.example", msg.id);
+        let env: Arc<Envelope> = Arc::new(parse(json!({
+            "id": msg.id,
+            "thread": msg.thread,
+            "messageID": message_id,
+            "inReplyTo": [],
+            "flags": flags,
+            "subject": msg.subject,
+            "from": [person(msg.from.0, msg.from.1)],
+            "to": [person(msg.to.0, msg.to.1)],
+            "date": t - msg.mins_ago * 60.0,
+            "size": 2048 + msg.text.len(),
+            "hasAttachment": !msg.attachments.is_empty(),
+        })));
+        listings
+            .entry((msg.account, msg.mailbox))
+            .or_default()
+            .push(env.clone());
+
+        if msg.starred && msg.account == GMAIL {
+            listings
+                .entry((GMAIL, "STARRED"))
+                .or_default()
+                .push(env.clone());
+        }
+
+        let snippet: String = msg
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(140)
+            .collect();
+        let atts: Vec<Value> = msg
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, mime, size))| {
+                json!({
+                    "part": idx + 2,
+                    "filename": name,
+                    "mime": mime,
+                    "size": size,
+                    "inline": false,
+                    "storedName": name,
+                })
+            })
+            .collect();
+        let content: MessageContent = parse(json!({
+            "text": msg.text,
+            "html": msg.html,
+            "cc": [],
+            "replyTo": [],
+            "references": [],
+            "attachments": atts,
+            "snippet": snippet,
+        }));
+        db.save_content(
+            &content,
+            &MessageRef {
+                account: msg.account.into(),
+                mailbox: msg.mailbox.into(),
+                id: msg.id.into(),
+            },
+        );
+
+        if let Some((category, waiting, labels)) = msg.tag {
+            let until = if waiting { Some(t + 3.0 * 86_400.0) } else { None };
+            let tag_val = json!({
+                "category": category,
+                "toRespond": waiting,
+                "until": until,
+                "labels": labels,
+                "synced": false,
+            });
+            tags.insert(message_id, parse(tag_val));
+        }
+    }
+
+    for ((account, mailbox), mut envelopes) in listings {
+        envelopes.sort_by(|a, b| b.date.partial_cmp(&a.date).unwrap_or(std::cmp::Ordering::Equal));
+        db.save_listing(
+            CachedListing {
+                envelopes,
+                next: None,
+            },
+            &MailboxKey::new(account, mailbox),
+        );
+    }
+
+    db.save_tags(tags);
+}
+
+fn write_chat(db: &MailCache) {
+    let t = now();
+    let accounts: Vec<ChatAccount> = vec![parse(json!({ "name": GMAIL, "email": GMAIL }))];
+    db.save_chat_accounts(&accounts);
+
+    let users = [
+        (ME, GMAIL),
+        ("Jordan Park", "jordan.park@northwind.example"),
+        ("Devon Kim", "devon@northwind.example"),
+        ("Priya Shah", "priya@example.org"),
+    ];
+    let user = |n: usize| {
+        json!({
+            "name": format!("users/{n}"),
+            "displayName": users[n].0,
+            "email": users[n].1,
+            "bot": false,
+        })
+    };
+    let mk_msg = |space: &str, n: usize, sender: usize, mins: f64, text: &str| {
+        json!({
+            "name": format!("{space}/messages/m{n}"),
+            "sender": user(sender),
+            "created": t - mins * 60.0,
+            "text": text,
+            "thread": format!("{space}/threads/t{n}"),
+            "threadReply": false,
+            "mine": sender == 0,
+            "card": false,
+            "attachments": [],
+        })
+    };
+
+    let dm = "spaces/dm-jordan";
+    let dm_msgs = vec![
+        mk_msg(dm, 1, 1, 22.0, "Morning Sam! Just saw MS-474 on Linear."),
+        mk_msg(
+            dm,
+            2,
+            0,
+            15.0,
+            "Wiring it directly to our Rust mailstream FFI crate — zero JS VM needed.",
+        ),
+        mk_msg(
+            dm,
+            3,
+            1,
+            5.0,
+            "Have you tried the new NSH macOS build yet? Curious how AppKit + CoreText feels.",
+        ),
+    ];
+
+    let team = "spaces/design-team";
+    let team_msgs = vec![
+        mk_msg(
+            team,
+            1,
+            2,
+            40.0,
+            "Virtual list hit 120fps on ProMotion with the warm linen island palette!",
+        ),
+        mk_msg(team, 2, 3, 28.0, "And native WKWebView sits right inside the layout."),
+    ];
+
+    let release = "spaces/release-crew";
+    let release_msgs = vec![mk_msg(release, 1, 3, 95.0, "Nightly build artifacts verified.")];
+
+    let spaces = vec![
+        json!({
+            "name": dm,
+            "kind": "dm",
+            "title": "Jordan Park",
+            "members": [user(1)],
+            "lastActive": t - 300.0,
+            "lastRead": t - 900.0,
+            "unread": 1,
+            "latest": dm_msgs.last().cloned(),
+        }),
+        json!({
+            "name": team,
+            "kind": "group",
+            "title": "Design & UI Architecture",
+            "members": [user(1), user(2), user(3)],
+            "lastActive": t - 1680.0,
+            "lastRead": t - 1680.0,
+            "unread": 0,
+            "latest": team_msgs.last().cloned(),
+        }),
+        json!({
+            "name": release,
+            "kind": "space",
+            "title": "Release Crew",
+            "members": [user(2), user(3)],
+            "lastActive": t - 5700.0,
+            "lastRead": t - 5700.0,
+            "unread": 0,
+            "latest": release_msgs.last().cloned(),
+        }),
+    ];
+    let list: ChatSpaceList = parse(json!({ "me": "users/0", "more": false, "spaces": spaces }));
+    db.save_chat_spaces(&list, GMAIL);
+
+    let keys: Vec<ChatSpaceKey> = [dm, team, release]
+        .map(|s| ChatSpaceKey {
+            account: GMAIL.into(),
+            space: s.into(),
+        })
+        .into();
+    db.save_chat_recent(&keys);
+
+    let page_dm: ChatMessagePage =
+        parse(json!({ "messages": dm_msgs, "more": false, "lastRead": t - 900.0 }));
+    db.save_chat_messages(&page_dm, &keys[0]);
+    let page_team: ChatMessagePage =
+        parse(json!({ "messages": team_msgs, "more": false, "lastRead": t - 1680.0 }));
+    db.save_chat_messages(&page_team, &keys[1]);
+    let page_rel: ChatMessagePage =
+        parse(json!({ "messages": release_msgs, "more": false, "lastRead": t - 5700.0 }));
+    db.save_chat_messages(&page_rel, &keys[2]);
+}
+
+fn write_calendar(db: &MailCache) {
+    let t = now();
+    let cal = json!({
+        "fetched": t,
+        "format": 2,
+        "calendars": [
+            { "id": "work", "name": "Work", "color": "#007aff", "primary": true, "writable": true, "access": "owner", "selected": true, "shown": true },
+            { "id": "personal", "name": "Personal", "color": "#34c759", "writable": true, "access": "owner", "selected": true, "shown": true }
+        ],
+        "parts": {
+            "work": {
+                "from": day_str(-7),
+                "until": day_str(61),
+                "sync": "shots",
+                "events": [
+                    {
+                        "id": "ev-1",
+                        "calendar": "work",
+                        "title": "NSH Architecture Review",
+                        "start": at(0, 10, 0),
+                        "end": at(0, 11, 0),
+                        "location": "Studio B · Video Call",
+                        "notes": "Walk through Native Shell AppKit frontend, FFI bridge, and cross-platform roadmap.",
+                        "mine": true,
+                        "response": "accepted",
+                        "attendees": [
+                            { "name": "Jordan Park", "email": "jordan.park@northwind.example", "response": "accepted" },
+                            { "name": "Devon Kim", "email": "devon@northwind.example", "response": "accepted" }
+                        ]
+                    },
+                    {
+                        "id": "ev-2",
+                        "calendar": "work",
+                        "title": "120fps Frame Budget Sync",
+                        "start": at(0, 14, 30),
+                        "end": at(0, 15, 15),
+                        "location": "Meet",
+                        "response": "accepted",
+                        "mine": false
+                    },
+                    {
+                        "id": "ev-3",
+                        "calendar": "work",
+                        "title": "Q4 Roadmap Sign-off",
+                        "start": at(1, 11, 0),
+                        "end": at(1, 12, 0),
+                        "location": "Main Conference Room",
+                        "response": "needsAction",
+                        "mine": false
+                    }
+                ]
+            },
+            "personal": {
+                "from": day_str(-7),
+                "until": day_str(61),
+                "sync": "shots",
+                "events": [
+                    {
+                        "id": "ev-4",
+                        "calendar": "personal",
+                        "title": "Weekend Trail Hike",
+                        "start": at(2, 8, 30),
+                        "end": at(2, 12, 30),
+                        "location": "North Gate Trailhead",
+                        "mine": true,
+                        "response": "accepted"
+                    },
+                    {
+                        "id": "ev-5",
+                        "calendar": "personal",
+                        "title": "Design Offsite",
+                        "start": at(3, 0, 0),
+                        "end": at(4, 0, 0),
+                        "allDay": true,
+                        "startDay": day_str(3),
+                        "endDay": day_str(4),
+                        "mine": true
+                    }
+                ]
+            }
+        }
+    });
+    mailstream_engine::shots::set_google_calendars(vec![
+        json!({ "id": "work", "summary": "Work", "backgroundColor": "#007aff", "primary": true, "accessRole": "owner", "selected": true }),
+        json!({ "id": "personal", "summary": "Personal", "backgroundColor": "#34c759", "primary": false, "accessRole": "owner", "selected": true }),
+    ]);
+    db.save_calendar(&parse(cal), GMAIL);
+}

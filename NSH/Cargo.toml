@@ -1,0 +1,42 @@
+[package]
+name = "mailstream-nsh"
+version = "0.1.0"
+edition = "2024"
+description = "Mailstream front end built with Native Shell (longbridge/nsh)"
+publish = false
+
+[features]
+default = []
+# Synthetic mail, chat and calendar fixture mode (`--seed`), using the engine's stand-in provider
+# (`mailstream_engine::shots`) over an isolated temporary data directory.
+seed = ["mailstream-engine/shots"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+env_logger = "0.11"
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+log = "0.4"
+mailstream = { path = "../FFI", default-features = false }
+mailstream-engine = { path = "../Engine" }
+nsh-base = { version = "0.8.1", default-features = false }
+nsh-core = { version = "0.8.1", default-features = false, features = ["svg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.8.1", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.8.1", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.8.1", default-features = false, features = ["svg"] }
+
+[dev-dependencies]
+mailstream-engine = { path = "../Engine", features = ["shots"] }
+nsh-engine = { version = "0.8.1", default-features = false }
+nsh-testing = { version = "0.8.1", default-features = false }
+
+[[test]]
+name = "app"
+required-features = ["seed"]
