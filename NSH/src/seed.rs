@@ -148,7 +148,7 @@ fn write_fixture(support: &Path, cache_dir: &Path) {
     rt.block_on(async {
         let db = MailCache::new(support.join("mail.db"), cache_dir.to_path_buf());
         write_mail(&db, cache_dir);
-        write_chat(&db);
+        write_chat(&db, cache_dir);
         write_calendar(&db);
         db.flush().await;
     });
@@ -672,72 +672,221 @@ fn write_mail(db: &MailCache, cache_dir: &Path) {
     db.save_tags(tags);
 }
 
-fn write_chat(db: &MailCache) {
+fn write_chat(db: &MailCache, cache_dir: &Path) {
     let t = now();
     let accounts: Vec<ChatAccount> = vec![parse(json!({ "name": GMAIL, "email": GMAIL }))];
     db.save_chat_accounts(&accounts);
 
+    // Materialize a real contact avatar PNG and an inline chat preview image in the engine cache.
+    let avatar_dir = cache_dir.join("seed-avatars");
+    let _ = std::fs::create_dir_all(&avatar_dir);
+    let jordan_avatar_path = avatar_dir.join("jordan.png");
+    let _ = std::fs::write(&jordan_avatar_path, solid_png(72, 72, 59, 125, 216));
+    let jordan_avatar_url = format!("file://{}", jordan_avatar_path.display());
+
+    let img_resource = "spaces/dm-jordan/attachments/ui-preview";
+    let img_name = "chat-island-preview.png";
+    let img_dir = cache_dir
+        .join("chat-media")
+        .join(mailstream_engine::cache::hash(&[GMAIL, img_resource]));
+    let _ = std::fs::create_dir_all(&img_dir);
+    let _ = std::fs::write(img_dir.join(img_name), solid_png(320, 192, 46, 139, 110));
+
     let users = [
-        (ME, GMAIL),
-        ("Jordan Park", "jordan.park@northwind.example"),
-        ("Devon Kim", "devon@northwind.example"),
-        ("Priya Shah", "priya@example.org"),
+        (ME, GMAIL, None),
+        (
+            "Jordan Park",
+            "jordan.park@northwind.example",
+            Some(jordan_avatar_url.as_str()),
+        ),
+        ("Devon Kim", "devon@northwind.example", None),
+        ("Priya Shah", "priya@example.org", None),
     ];
     let user = |n: usize| {
-        json!({
+        let mut obj = json!({
             "name": format!("users/{n}"),
             "displayName": users[n].0,
             "email": users[n].1,
             "bot": false,
-        })
+        });
+        if let Some(url) = users[n].2 {
+            obj["avatarUrl"] = json!(url);
+        }
+        obj
     };
-    let mk_msg = |space: &str, n: usize, sender: usize, mins: f64, text: &str| {
+    let mk_msg = |space: &str,
+                  n: usize,
+                  sender: usize,
+                  created: f64,
+                  text: &str,
+                  thread: Option<String>,
+                  thread_reply: bool,
+                  attachments: Vec<Value>| {
         json!({
             "name": format!("{space}/messages/m{n}"),
             "sender": user(sender),
-            "created": t - mins * 60.0,
+            "created": created,
             "text": text,
-            "thread": format!("{space}/threads/t{n}"),
-            "threadReply": false,
+            "thread": thread.unwrap_or_else(|| format!("{space}/threads/t{n}")),
+            "threadReply": thread_reply,
             "mine": sender == 0,
             "card": false,
-            "attachments": [],
+            "attachments": attachments,
         })
     };
 
     let dm = "spaces/dm-jordan";
     let dm_msgs = vec![
-        mk_msg(dm, 1, 1, 22.0, "Morning Sam! Just saw MS-474 on Linear."),
+        // Yesterday messages to show date dividers
+        mk_msg(
+            dm,
+            1,
+            1,
+            at(-1, 16, 10),
+            "Morning Sam! Just saw *MS-479* on Linear — excited for the `NSH` Chat parity pass.",
+            None,
+            false,
+            vec![],
+        ),
+        // Second message from Jordan within 1 hour -> grouped (continued = true)
         mk_msg(
             dm,
             2,
-            0,
-            15.0,
-            "Wiring it directly to our Rust mailstream FFI crate — zero JS VM needed.",
+            1,
+            at(-1, 16, 14),
+            "Attached the latest island layout spec and screenshot preview below.",
+            None,
+            false,
+            vec![
+                json!({
+                    "name": img_name,
+                    "contentType": "image/png",
+                    "resource": img_resource,
+                }),
+                json!({
+                    "name": "nsh-chat-spec.pdf",
+                    "contentType": "application/pdf",
+                    "url": "https://drive.google.com/file/d/nsh-chat-spec/view",
+                }),
+            ],
         ),
+        // Today: own reply (right-aligned) + consecutive follow-up within 1 hour
         mk_msg(
             dm,
             3,
+            0,
+            t - 18.0 * 60.0,
+            "Wiring it directly to our Rust `mailstream` FFI crate — zero JS VM needed.",
+            None,
+            false,
+            vec![],
+        ),
+        mk_msg(
+            dm,
+            4,
+            0,
+            t - 15.0 * 60.0,
+            "Thread island, reactions, and _Mail With_ jump are all live too.",
+            None,
+            false,
+            vec![],
+        ),
+        // Unread incoming message (places "New" divider) with a video attachment card
+        mk_msg(
+            dm,
+            5,
             1,
-            5.0,
+            t - 5.0 * 60.0,
             "Have you tried the new NSH macOS build yet? Curious how AppKit + CoreText feels.",
+            None,
+            false,
+            vec![json!({
+                "name": "thread-island-demo.mp4",
+                "contentType": "video/mp4",
+                "resource": "spaces/dm-jordan/attachments/demo-video",
+            })],
         ),
     ];
 
     let team = "spaces/design-team";
+    let team_thread = format!("{team}/threads/t1");
     let team_msgs = vec![
         mk_msg(
             team,
             1,
             2,
-            40.0,
-            "Virtual list hit 120fps on ProMotion with the warm linen island palette!",
+            t - 50.0 * 60.0,
+            "Virtual list hit *120fps* on ProMotion with the warm linen island palette!",
+            Some(team_thread.clone()),
+            false,
+            vec![],
         ),
-        mk_msg(team, 2, 3, 28.0, "And native WKWebView sits right inside the layout."),
+        // 3 replies in thread t1 -> folded under m1 in main log, expanded in Thread Island (MS-329)
+        mk_msg(
+            team,
+            2,
+            1,
+            t - 42.0 * 60.0,
+            "Nice! Does the right-side thread island animate smoothly on trackpad swipe?",
+            Some(team_thread.clone()),
+            true,
+            vec![],
+        ),
+        mk_msg(
+            team,
+            3,
+            0,
+            t - 36.0 * 60.0,
+            "Yes — uses the same critically damped `Spring::new(300.0)` as the mail reader.",
+            Some(team_thread.clone()),
+            true,
+            vec![],
+        ),
+        mk_msg(
+            team,
+            4,
+            3,
+            t - 30.0 * 60.0,
+            "Verified light and dark palettes match GPUI token-for-token.",
+            Some(team_thread),
+            true,
+            vec![],
+        ),
+        mk_msg(
+            team,
+            5,
+            3,
+            t - 12.0 * 60.0,
+            "And native WKWebView sits right inside the layout.",
+            None,
+            false,
+            vec![],
+        ),
     ];
 
     let release = "spaces/release-crew";
-    let release_msgs = vec![mk_msg(release, 1, 3, 95.0, "Nightly build artifacts verified.")];
+    let release_msgs = vec![mk_msg(
+        release,
+        1,
+        3,
+        t - 95.0 * 60.0,
+        "Nightly build artifacts verified. https://example.org/releases/v0.8.1",
+        None,
+        false,
+        vec![],
+    )];
+
+    let priya_dm = "spaces/dm-priya";
+    let priya_msgs = vec![mk_msg(
+        priya_dm,
+        1,
+        3,
+        at(-2, 11, 20),
+        "Let me know when the new screenshots are up on Linear!",
+        None,
+        false,
+        vec![],
+    )];
 
     let spaces = vec![
         json!({
@@ -755,8 +904,8 @@ fn write_chat(db: &MailCache) {
             "kind": "group",
             "title": "Design & UI Architecture",
             "members": [user(1), user(2), user(3)],
-            "lastActive": t - 1680.0,
-            "lastRead": t - 1680.0,
+            "lastActive": t - 720.0,
+            "lastRead": t - 720.0,
             "unread": 0,
             "latest": team_msgs.last().cloned(),
         }),
@@ -770,11 +919,21 @@ fn write_chat(db: &MailCache) {
             "unread": 0,
             "latest": release_msgs.last().cloned(),
         }),
+        json!({
+            "name": priya_dm,
+            "kind": "dm",
+            "title": "Priya Shah",
+            "members": [user(3)],
+            "lastActive": at(-2, 11, 20),
+            "lastRead": at(-2, 11, 20),
+            "unread": 0,
+            "latest": priya_msgs.last().cloned(),
+        }),
     ];
     let list: ChatSpaceList = parse(json!({ "me": "users/0", "more": false, "spaces": spaces }));
     db.save_chat_spaces(&list, GMAIL);
 
-    let keys: Vec<ChatSpaceKey> = [dm, team, release]
+    let keys: Vec<ChatSpaceKey> = [dm, team, release, priya_dm]
         .map(|s| ChatSpaceKey {
             account: GMAIL.into(),
             space: s.into(),
@@ -786,11 +945,14 @@ fn write_chat(db: &MailCache) {
         parse(json!({ "messages": dm_msgs, "more": false, "lastRead": t - 900.0 }));
     db.save_chat_messages(&page_dm, &keys[0]);
     let page_team: ChatMessagePage =
-        parse(json!({ "messages": team_msgs, "more": false, "lastRead": t - 1680.0 }));
+        parse(json!({ "messages": team_msgs, "more": false, "lastRead": t - 720.0 }));
     db.save_chat_messages(&page_team, &keys[1]);
     let page_rel: ChatMessagePage =
-        parse(json!({ "messages": release_msgs, "more": false, "lastRead": t - 5700.0 }));
+        parse(json!({ "messages": release_msgs, "more": true, "lastRead": t - 5700.0 }));
     db.save_chat_messages(&page_rel, &keys[2]);
+    let page_priya: ChatMessagePage =
+        parse(json!({ "messages": priya_msgs, "more": false, "lastRead": at(-2, 11, 20) }));
+    db.save_chat_messages(&page_priya, &keys[3]);
 }
 
 fn write_calendar(db: &MailCache) {

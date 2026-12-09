@@ -1,0 +1,547 @@
+//! Google Chat space list island: header with unread count + Refresh + always-visible New Chat,
+//! top search filter, real contact avatars, auto-loading pagination at bottom, and connect CTA.
+
+use nsh_base::input;
+use nsh_core::prelude::*;
+
+use crate::design::{
+    Colors, card_shadow, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
+};
+use crate::engine::{self, ChatSpace, ChatSpaceKind};
+use crate::store;
+use crate::swipe::{self, COMPACT_WIDTH};
+use crate::ui::chat::avatar::chat_avatar;
+use crate::ui::chat::new_chat::open_new_chat_form;
+use crate::ui::chat::state::{chat_state, load_more_spaces, open_space};
+use crate::ui::sidebar::account_dot_color;
+
+pub fn spaces_island() -> View {
+    let s = store::store();
+    let cs = chat_state();
+
+    view()
+        .w(move || {
+            let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+            if compact {
+                relative(1.0)
+            } else {
+                px(310.0).into()
+            }
+        })
+        .flex_shrink_0()
+        .rounded(px(14.0))
+        .bg(Colors::tray())
+        .border_1()
+        .border_color(Colors::card_border())
+        .shadow(island_shadow())
+        .overflow_hidden()
+        .test_id("chat-spaces-island")
+        // Header row
+        .child(
+            view()
+                .h(px(48.0))
+                .px(px(12.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(Colors::line())
+                .bg(Colors::background())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(dynamic(move || {
+                            let compact =
+                                window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                            compact.then(|| {
+                                icon_button(
+                                    icons::MENU,
+                                    17.0,
+                                    Colors::glyph(),
+                                    "Open mailboxes",
+                                    swipe::toggle_compact_drawer,
+                                )
+                                .test_id("chat-compact-menu")
+                                .into_element()
+                            })
+                        }))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text("Google Chat")
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Colors::text())
+                                        .number_of_lines(1),
+                                )
+                                .child(dynamic(move || {
+                                    let query = cs.space_query.get();
+                                    let q = query.trim().to_lowercase();
+                                    let subtitle = s.chat_spaces.with(|opt| {
+                                        let Some(sp) = opt else {
+                                            return Some("Loading…".to_owned());
+                                        };
+                                        if !q.is_empty() {
+                                            let matches = sp
+                                                .spaces
+                                                .iter()
+                                                .filter(|item| matches_query(item, &q))
+                                                .count();
+                                            return Some(if matches == 1 {
+                                                "1 conversation".to_owned()
+                                            } else {
+                                                format!("{matches} conversations")
+                                            });
+                                        }
+                                        let unread =
+                                            sp.spaces.iter().filter(|item| item.unread).count();
+                                        (unread > 0).then(|| format!("{unread} unread"))
+                                    });
+                                    subtitle.map(|sub| {
+                                        text(sub)
+                                            .text_size(px(11.0))
+                                            .text_color(Colors::muted())
+                                            .number_of_lines(1)
+                                            .into_element()
+                                    })
+                                })),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            icon_button(
+                                icons::REFRESH,
+                                15.0,
+                                Colors::glyph(),
+                                "Refresh chat",
+                                store::refresh_chat,
+                            )
+                            .test_id("chat-refresh-btn"),
+                        )
+                        .child(
+                            pill_button(Some(icons::ADD), "New Chat", true, open_new_chat_form)
+                                .test_id("chat-new-btn"),
+                        ),
+                ),
+        )
+        // Top search filter bar
+        .child(
+            view()
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(Colors::line())
+                .bg(Colors::tray())
+                .child(
+                    view()
+                        .h(px(32.0))
+                        .px(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(Colors::background())
+                        .border_1()
+                        .border_color(Colors::card_border())
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(icons::SEARCH, 14.0, Colors::muted()))
+                        .child(
+                            input()
+                                .flex_1()
+                                .h(px(28.0))
+                                .bg(transparent_black())
+                                .text_size(px(12.5))
+                                .text_color(Colors::text())
+                                .placeholder_color(Colors::placeholder_hsla)
+                                .placeholder("Search conversations…")
+                                .value(move || cs.space_query.get())
+                                .on_change(move |v: &str| cs.space_query.set(v.to_owned()))
+                                .test_id("chat-search-input"),
+                        )
+                        .child(dynamic(move || {
+                            let has_query = !cs.space_query.with(|q| q.is_empty());
+                            has_query.then(|| {
+                                view()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(Cursor::Pointer)
+                                    .hover(|st| st.bg(Colors::hover()))
+                                    .test_id("chat-search-clear")
+                                    .on_press(move || cs.space_query.set(String::new()))
+                                    .child(icon(icons::CLOSE, 12.0, Colors::muted()))
+                                    .into_element()
+                            })
+                        })),
+                ),
+        )
+        // Scrollable space list with bottom auto-pagination
+        .child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |ev: &ScrollEvent| {
+                    let near_bottom = ev.content_size.height.0 > 0.0
+                        && ev.offset.y.0 + ev.size.height.0 + 120.0 >= ev.content_size.height.0;
+                    if near_bottom {
+                        load_more_spaces();
+                    }
+                })
+                .child(view().p(px(8.0)).gap(px(4.0)).child(dynamic(move || {
+                    let query = cs.space_query.get();
+                    let q = query.trim().to_lowercase();
+                    let loading_more = cs.loading_more_spaces.get();
+                    let Some(spaces_res) = s.chat_spaces.get() else {
+                        return vec![
+                            view()
+                                .p(px(24.0))
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text("Loading chats…")
+                                        .text_size(px(13.0))
+                                        .text_color(Colors::muted()),
+                                )
+                                .into_element(),
+                        ];
+                    };
+
+                    if spaces_res.accounts.is_empty() {
+                        return vec![no_chat_accounts_notice().into_element()];
+                    }
+
+                    let multi_account = spaces_res.accounts.len() > 1;
+                    let account_order: Vec<String> = s
+                        .accounts
+                        .with(|list| list.iter().map(|a| a.id.clone()).collect());
+
+                    let filtered: Vec<ChatSpace> = spaces_res
+                        .spaces
+                        .into_iter()
+                        .filter(|sp| q.is_empty() || matches_query(sp, &q))
+                        .collect();
+
+                    if filtered.is_empty() {
+                        if !q.is_empty() {
+                            return vec![
+                                view()
+                                    .p(px(24.0))
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon(icons::SEARCH, 24.0, Colors::faint()))
+                                    .child(
+                                        text("No conversations match.")
+                                            .text_size(px(13.0))
+                                            .text_color(Colors::muted()),
+                                    )
+                                    .into_element(),
+                            ];
+                        }
+                        return vec![
+                            view()
+                                .p(px(24.0))
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(icon(icons::FORUM, 26.0, Colors::faint()))
+                                .child(
+                                    text("No chat spaces yet")
+                                        .text_size(px(13.0))
+                                        .text_color(Colors::muted()),
+                                )
+                                .child(pill_button(
+                                    Some(icons::ADD),
+                                    "New Chat",
+                                    false,
+                                    open_new_chat_form,
+                                ))
+                                .into_element(),
+                        ];
+                    }
+
+                    let mut items: Vec<AnyElement> = filtered
+                        .into_iter()
+                        .map(|sp| {
+                            let dot = multi_account.then(|| {
+                                let idx = account_order
+                                    .iter()
+                                    .position(|a| a == &sp.account)
+                                    .unwrap_or(0);
+                                account_dot_color(idx)
+                            });
+                            space_row(sp, dot).into_element()
+                        })
+                        .collect();
+
+                    if spaces_res.more && q.is_empty() {
+                        items.push(
+                            view()
+                                .py(px(8.0))
+                                .items_center()
+                                .child(
+                                    view()
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(8.0))
+                                        .bg(Colors::fill())
+                                        .cursor(Cursor::Pointer)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .test_id("chat-load-more-spaces")
+                                        .on_press(load_more_spaces)
+                                        .child(
+                                            text(if loading_more {
+                                                "Loading more conversations…"
+                                            } else {
+                                                "Load more conversations"
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Colors::muted()),
+                                        ),
+                                )
+                                .into_element(),
+                        );
+                    }
+
+                    items
+                }))),
+        )
+}
+
+fn matches_query(sp: &ChatSpace, query_lower: &str) -> bool {
+    sp.title.to_lowercase().contains(query_lower)
+        || sp.preview.to_lowercase().contains(query_lower)
+}
+
+fn no_chat_accounts_notice() -> View {
+    let s = store::store();
+    let cs = chat_state();
+
+    let connectable: Vec<(String, String)> = s.accounts.with(|accounts| {
+        accounts
+            .iter()
+            .filter(|a| a.connectable.iter().any(|svc| svc == "chat"))
+            .map(|a| (a.id.clone(), a.label.clone()))
+            .collect()
+    });
+    let connecting = cs.connecting_account.get();
+    let connect_err = cs.connect_error.get();
+
+    let note = if connectable.is_empty() {
+        "No Google Chat accounts. Add a Google account in Settings to use Chat."
+    } else {
+        "Google Chat is not connected yet. Connect it for a Google account to see conversations."
+    };
+
+    let mut box_el = view()
+        .p(px(20.0))
+        .items_center()
+        .gap(px(10.0))
+        .child(icon(icons::FORUM, 26.0, Colors::faint()))
+        .child(
+            text(note)
+                .text_center()
+                .text_size(px(12.5))
+                .text_color(Colors::muted()),
+        );
+
+    for (acc_id, label) in connectable {
+        let busy = connecting.is_some();
+        let is_this = connecting.as_deref() == Some(acc_id.as_str());
+        let btn_label = if is_this {
+            "Waiting for Browser…".to_owned()
+        } else {
+            format!("Connect Chat for {label}…")
+        };
+        let id_click = acc_id.clone();
+        box_el = box_el.child(pill_button(None, btn_label, !busy, move || {
+            if chat_state().connecting_account.get_untracked().is_some() {
+                return;
+            }
+            let target = id_click.clone();
+            batch(|| {
+                chat_state().connecting_account.set(Some(target.clone()));
+                chat_state().connect_error.set(None);
+            });
+            store::spawn_app(async move {
+                let res = engine::engine()
+                    .connect_account(target, "chat".to_owned())
+                    .await;
+                chat_state().connecting_account.set(None);
+                match res {
+                    Ok(_) => store::load_chat_spaces(),
+                    Err(err) => chat_state()
+                        .connect_error
+                        .set(Some(format!("Could not connect Chat: {err}"))),
+                }
+            });
+        }));
+    }
+
+    if let Some(err) = connect_err {
+        box_el = box_el.child(
+            text(err)
+                .text_center()
+                .text_size(px(12.0))
+                .text_color(Colors::danger()),
+        );
+    }
+
+    box_el
+}
+
+fn space_row(sp: ChatSpace, account_dot: Option<AdaptiveColor>) -> View {
+    let s = store::store();
+    let acc = sp.account.clone();
+    let space_id = sp.space.clone();
+    let key_check = (acc.clone(), space_id.clone());
+    let key_border = key_check.clone();
+    let tid = format!("chat-space-{}", sp.space.replace('/', "-"));
+
+    let kind_badge = match sp.kind {
+        ChatSpaceKind::Dm => None,
+        ChatSpaceKind::Group => Some("Group"),
+        ChatSpaceKind::Space => Some("Space"),
+        ChatSpaceKind::Bot => Some("App"),
+    };
+
+    let avatar_email = if sp.avatar_key.contains('@') {
+        sp.avatar_key.as_str()
+    } else {
+        ""
+    };
+
+    view()
+        .px(px(10.0))
+        .py(px(9.0))
+        .rounded(px(10.0))
+        .border_1()
+        .shadow(card_shadow())
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .cursor(Cursor::Pointer)
+        .test_id(&tid)
+        .bg(move || {
+            if s.active_chat.get().as_ref() == Some(&key_check) {
+                Colors::selected_card()
+            } else {
+                Colors::card()
+            }
+        })
+        .border_color(move || {
+            if s.active_chat.get().as_ref() == Some(&key_border) {
+                Colors::selected_rim()
+            } else {
+                Colors::card_border()
+            }
+        })
+        .hover(|st| st.bg(Colors::half_lifted()))
+        .on_press(move || open_space(acc.clone(), space_id.clone()))
+        .child(
+            view()
+                .relative()
+                .child(chat_avatar(
+                    avatar_email,
+                    sp.avatar_url.as_deref(),
+                    &sp.avatar,
+                    &sp.title,
+                    34.0,
+                ))
+                .when(sp.unread, |v| {
+                    v.child(
+                        view()
+                            .absolute()
+                            .top(px(-1.0))
+                            .left(px(-3.0))
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(Colors::accent())
+                            .border(px(1.5))
+                            .border_color(Colors::card()),
+                    )
+                }),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    text(sp.title)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(13.0))
+                                        .font_weight(if sp.unread {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::SEMIBOLD
+                                        })
+                                        .text_color(Colors::text())
+                                        .number_of_lines(1),
+                                )
+                                .when_some(kind_badge, |v, badge| {
+                                    v.child(
+                                        tag_chip(badge, Colors::chip(), Colors::muted())
+                                            .flex_shrink_0(),
+                                    )
+                                }),
+                        )
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when_some(account_dot, |v, dot_color| {
+                                    v.child(
+                                        view()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                })
+                                .child(
+                                    text(sp.date)
+                                        .text_size(px(11.0))
+                                        .text_color(if sp.unread {
+                                            Colors::accent()
+                                        } else {
+                                            Colors::muted()
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    text(sp.preview)
+                        .text_size(px(12.0))
+                        .text_color(Colors::muted())
+                        .number_of_lines(1),
+                ),
+        )
+}

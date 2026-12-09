@@ -1546,24 +1546,43 @@ pub fn send_quick_reply() {
 pub fn load_chat_spaces() {
     spawn_app(async move {
         if let Ok(spaces) = engine::engine().chat_spaces(None).await {
-            let first = spaces
-                .spaces
-                .first()
-                .map(|sp| (sp.account.clone(), sp.space.clone()));
             store().chat_spaces.set(Some(spaces));
-            if store().active_chat.get_untracked().is_none()
-                && let Some((acc, sp)) = first
+        }
+    });
+}
+
+pub fn refresh_chat() {
+    spawn_app(async move {
+        let _ = engine::engine().chat_refresh().await;
+        load_chat_spaces();
+        if let Some((account, space)) = store().active_chat.get_untracked() {
+            if let Ok(thread) = engine::engine()
+                .chat_open(account.clone(), space.clone())
+                .await
+                && store().active_chat.get_untracked() == Some((account, space))
             {
-                open_chat_space(acc, sp);
+                store().chat_thread.set(Some(thread));
             }
         }
     });
 }
 
+pub fn load_more_chat_spaces(on_done: impl FnOnce(bool) + 'static) {
+    spawn_app(async move {
+        let ok = engine::engine().chat_more(None).await.is_ok();
+        if ok {
+            load_chat_spaces();
+        }
+        on_done(ok);
+    });
+}
+
 pub fn open_chat_space(account: String, space: String) {
-    store()
-        .active_chat
-        .set(Some((account.clone(), space.clone())));
+    let s = store();
+    batch(|| {
+        s.new_chat_open.set(false);
+        s.active_chat.set(Some((account.clone(), space.clone())));
+    });
     spawn_app(async move {
         if let Ok(thread) = engine::engine()
             .chat_open(account.clone(), space.clone())
@@ -1575,7 +1594,35 @@ pub fn open_chat_space(account: String, space: String) {
     });
 }
 
-fn load_chat_messages(account: String, space: String) {
+pub fn close_chat_space() {
+    let s = store();
+    batch(|| {
+        s.active_chat.set(None);
+        s.chat_thread.set(None);
+    });
+    spawn_app(async move {
+        let _ = engine::engine().chat_close().await;
+    });
+}
+
+pub fn load_earlier_chat_messages(
+    account: String,
+    space: String,
+    on_done: impl FnOnce() + 'static,
+) {
+    spawn_app(async move {
+        if let Ok(thread) = engine::engine()
+            .chat_earlier(account.clone(), space.clone())
+            .await
+            && store().active_chat.get_untracked() == Some((account, space))
+        {
+            store().chat_thread.set(Some(thread));
+        }
+        on_done();
+    });
+}
+
+pub(crate) fn load_chat_messages(account: String, space: String) {
     spawn_app(async move {
         if let Ok(thread) = engine::engine()
             .chat_messages(account.clone(), space.clone())
@@ -1610,6 +1657,21 @@ pub fn send_chat_message() {
             }
         }
     });
+}
+
+/// Switches to Mail and searches all conversations exchanged with `address` (MS-331).
+pub fn search_mail_with(address: String) {
+    let s = store();
+    batch(|| {
+        s.section.set(Section::Mail);
+        s.open_bundle.set(None);
+        s.selected_id.set(None);
+        s.active_thread.set(None);
+        if !matches!(s.mailbox.get_untracked(), MailboxTarget::Unified(_)) {
+            s.mailbox.set(MailboxTarget::Unified(MailboxRole::Inbox));
+        }
+    });
+    run_search(address);
 }
 
 pub fn open_new_chat_picker() {

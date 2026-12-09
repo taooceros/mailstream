@@ -614,3 +614,150 @@ fn compose_move_quick_reply_attachments_drop_format_and_send() {
 
     let _ = std::fs::remove_file(&tmp_file);
 }
+
+#[test]
+fn chat_search_thread_island_media_reactions_mail_with_and_compact_flow() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.press("id:tab-chat").expect("switch to Chat");
+    app.wait_for("Google Chat").expect("Chat renders");
+    app.wait_for("Jordan Park").expect("DM space renders");
+    app.wait_for("Design & UI Architecture")
+        .expect("Group space renders");
+    app.wait_for("Release Crew").expect("Space renders");
+
+    // 1. Space list top search filter + clear button
+    app.type_text("id:chat-search-input", "Release")
+        .expect("type chat search query");
+    app.wait_for("1 conversation")
+        .expect("search subtitle shows 1 matching conversation");
+    app.wait_for("Release Crew")
+        .expect("matching space stays visible");
+    assert!(
+        !app.screen().texts().iter().any(|t| *t == "Jordan Park"),
+        "non-matching space should be filtered out"
+    );
+    app.press("id:chat-search-clear")
+        .expect("clear chat search");
+    app.wait_for("Jordan Park")
+        .expect("all spaces reappear after clearing search");
+
+    // 2. Space timeline pagination button (`more: true` in Release Crew)
+    app.press("id:chat-space-spaces-release-crew")
+        .expect("open Release Crew space");
+    app.wait_for("id:chat-load-earlier")
+        .expect("Load earlier messages control renders when more=true");
+
+    // 3. Thread Island (MS-329): replies folded under starter, open in right-side Thread Island,
+    //    interactive reactions toggle, and close cleanly.
+    app.press("id:chat-space-spaces-design-team")
+        .expect("open Design & UI Architecture space");
+    app.wait_for("id:chat-replies-spaces/design-team/messages/m1")
+        .expect("collapsed thread reply summary renders under starter message");
+    app.wait_for("3 replies")
+        .expect("reply count renders in collapsed summary");
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("Verified light and dark palettes match GPUI")),
+        "thread replies should be folded out of the main timeline"
+    );
+
+    // Toggle existing emoji reaction (🎉: 2 -> 1 -> 2)
+    app.wait_for("id:chat-reaction-spaces/design-team/messages/m1-🎉")
+        .expect("seeded reaction chip renders");
+    app.press("id:chat-reaction-spaces/design-team/messages/m1-🎉")
+        .expect("toggle reaction off");
+    app.wait(Duration::from_millis(80)).expect("reaction updates");
+    app.press("id:chat-reaction-spaces/design-team/messages/m1-🎉")
+        .expect("toggle reaction back on");
+
+    // Open right-side Thread Island
+    app.press("id:chat-replies-spaces/design-team/messages/m1")
+        .expect("open Thread Island");
+    app.wait_for("id:chat-thread-island")
+        .expect("Thread Island mounts");
+    app.wait_for("Verified light and dark palettes match GPUI token-for-token.")
+        .expect("thread reply renders inside Thread Island");
+    app.wait_for("id:chat-thread-input")
+        .expect("independent thread composer renders");
+    app.press("id:chat-thread-close")
+        .expect("close Thread Island");
+    app.wait_for_gone("id:chat-thread-island", Duration::from_secs(2))
+        .expect("Thread Island closes");
+
+    // 4. DM timeline: date dividers, "New" divider, inline image + lightbox, PDF tile, video card,
+    //    formatting control, and DM "Mail with" jump to Mail search (MS-331).
+    app.press("id:chat-space-spaces-dm-jordan")
+        .expect("open Jordan Park DM");
+    app.wait_for("Yesterday").expect("Yesterday date divider renders");
+    app.wait_for("Today").expect("Today date divider renders");
+    app.wait_for("New").expect("New unread divider renders");
+    app.wait_for("chat-island-preview.png")
+        .expect("inline image attachment renders");
+    app.wait_for("nsh-chat-spec.pdf")
+        .expect("PDF attachment tile renders");
+    app.wait_for("thread-island-demo.mp4")
+        .expect("video attachment preview card renders");
+    app.wait_for("id:chat-mail-with")
+        .expect("Mail with button renders on DM");
+
+    // Inline image opens lightbox preview
+    app.press("id:chat-image-spaces/dm-jordan/messages/m2-0")
+        .expect("open inline image lightbox");
+    app.wait_for("id:chat-image-lightbox")
+        .expect("image lightbox opens");
+    app.press("id:chat-image-lightbox")
+        .expect("dismiss image lightbox");
+    app.wait_for_gone("id:chat-image-lightbox", Duration::from_secs(2))
+        .expect("image lightbox closes");
+
+    // Composer formatting helper inserts Google Chat markup
+    app.type_text("id:chat-input", "hi")
+        .expect("type message draft");
+    app.press("id:chat-fmt-bold")
+        .expect("click bold formatting button");
+
+    // DM "Mail with Jordan Park" jumps straight to Mail search for Jordan Park
+    app.press("id:chat-mail-with")
+        .expect("click Mail with Jordan Park");
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("Mail search shows threads exchanged with Jordan Park");
+
+    // 5. Compact narrow viewport: single-column list + conversation overlay + New Chat search
+    app.press("id:tab-chat").expect("return to Chat");
+    app.press("id:chat-close-btn")
+        .expect("close active space before testing compact list");
+    app.set_viewport(Size {
+        width: px(520.0),
+        height: px(800.0),
+    })
+    .expect("resize to compact width");
+    app.wait(Duration::from_millis(120)).expect("compact layout");
+    app.wait_for("id:chat-spaces-island")
+        .expect("space list shows full width in compact mode");
+    app.press("id:chat-space-spaces-dm-jordan")
+        .expect("open space overlay in compact mode");
+    app.wait_for("id:chat-timeline-island")
+        .expect("timeline overlay opens over space list");
+    app.press("id:chat-close-btn")
+        .expect("close timeline overlay in compact mode");
+    app.wait_for_gone("id:chat-timeline-island", Duration::from_secs(2))
+        .expect("timeline overlay unmounts back to space list");
+
+    // New Chat launcher always available + searches people by name/email
+    app.press("id:chat-new-btn")
+        .expect("open New Chat form");
+    app.wait_for("Start a conversation")
+        .expect("New Chat form opens");
+    app.type_text("id:new-chat-input", "Priya")
+        .expect("filter people by name");
+    app.wait_for("priya@example.org")
+        .expect("matching contact email appears in suggestions");
+    app.press("id:new-chat-suggestion-0")
+        .expect("select suggested person");
+    app.wait_for("id:new-chat-chip-0")
+        .expect("selected person chip renders");
+}
