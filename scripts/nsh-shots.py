@@ -49,7 +49,7 @@ import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from repo import clone_tree  # noqa: E402
+from repo import build_env, clone_tree  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MACOS = platform.system() == "Darwin"
@@ -128,24 +128,6 @@ def target_outside():
         else:
             outside.mkdir(parents=True)
     inside.symlink_to(outside, target_is_directory=True)
-
-
-def build_env():
-    """Match the active Xcode SDK on macOS so cargo does not hit CommandLineTools tapi errors."""
-    env = os.environ.copy()
-    if MACOS:
-        sdkroot = env.get("SDKROOT", "")
-        if not sdkroot or sdkroot.startswith("/Library/Developer/CommandLineTools/"):
-            res = subprocess.run(
-                ["xcrun", "--sdk", "macosx", "--show-sdk-path"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            sdk = res.stdout.strip()
-            if res.returncode == 0 and sdk:
-                env["SDKROOT"] = sdk
-    return env
 
 
 def linear():
