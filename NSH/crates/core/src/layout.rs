@@ -20,9 +20,16 @@ pub fn is_compact() -> bool {
     }
 }
 
+/// Whether the app is rendering in a touch-first compact mobile layout (phone viewport on
+/// Android / iOS), where workspace chrome goes edge-to-edge and list rows / touch targets
+/// expand to comfortable Gmail-style mobile proportions.
+pub fn is_touch_compact() -> bool {
+    is_mobile() && is_compact()
+}
+
 /// Outer corner radius for top-level workspace islands (flush edge-to-edge on compact mobile).
 pub fn island_radius() -> Length {
-    if is_mobile() && is_compact() {
+    if is_touch_compact() {
         px(0.0).into()
     } else {
         px(14.0).into()
@@ -31,7 +38,7 @@ pub fn island_radius() -> Length {
 
 /// Outer border width for top-level workspace islands (borderless flush on compact mobile).
 pub fn island_border() -> AbsoluteLength {
-    if is_mobile() && is_compact() {
+    if is_touch_compact() {
         px(0.0).into()
     } else {
         px(1.0).into()

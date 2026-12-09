@@ -700,6 +700,7 @@ pub fn mail_list_island() -> View {
                             return empty_state(title, detail).into_element();
                         }
 
+                        let touch = mailstream_nsh_core::layout::is_touch_compact();
                         list(
                             move || rows.with(|r| r.len()),
                             move |at| mail_row_cell(rows, at),
@@ -707,8 +708,8 @@ pub fn mail_list_island() -> View {
                         .key_at(move |i| {
                             rows.with(|r| r.get(i).map(MailListRow::key).unwrap_or_default())
                         })
-                        .estimated_item_size(px(62.0))
-                        .content_padding_x(px(6.0))
+                        .estimated_item_size(if touch { px(92.0) } else { px(62.0) })
+                        .content_padding_x(if touch { px(0.0) } else { px(6.0) })
                         .content_padding_y(px(4.0))
                         .load_more_threshold(1.5)
                         .on_load_more(|| store::load_more_mail(store::PagedView::List, false))
@@ -1032,10 +1033,11 @@ fn account_notice_banner() -> impl IntoElement {
 /// capsule holding Refresh and Compose.
 fn list_header() -> View {
     let s = store::store();
+    let touch = mailstream_nsh_core::layout::is_touch_compact();
 
     view()
-        .h(px(50.0))
-        .px(px(14.0))
+        .h(if touch { px(56.0) } else { px(50.0) })
+        .px(if touch { px(16.0) } else { px(14.0) })
         .flex_row()
         .items_center()
         .justify_between()
@@ -1044,31 +1046,40 @@ fn list_header() -> View {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(if touch { px(10.0) } else { px(8.0) })
                 .flex_1()
                 .min_w(px(0.0))
                 .window_drag(false)
                 .child(dynamic(move || {
+                    let touch = mailstream_nsh_core::layout::is_touch_compact();
+                    let btn_sz = if touch { 38.0 } else { 30.0 };
+                    let icon_sz = if touch { 21.0 } else { 17.0 };
                     if s.search_active.get() {
-                        Some(icon_button(
-                            icons::CHEVRON_LEFT,
-                            18.0,
-                            Colors::glyph(),
-                            "Back",
-                            || {
-                                blur_search();
-                                store::clear_search();
-                            },
-                        ))
+                        Some(
+                            icon_button(
+                                icons::CHEVRON_LEFT,
+                                if touch { 22.0 } else { 18.0 },
+                                Colors::glyph(),
+                                "Back",
+                                || {
+                                    blur_search();
+                                    store::clear_search();
+                                },
+                            )
+                            .w(px(btn_sz))
+                            .h(px(btn_sz)),
+                        )
                     } else if mailstream_nsh_core::layout::is_compact() {
                         Some(
                             icon_button(
                                 icons::SIDEBAR,
-                                17.0,
+                                icon_sz,
                                 Colors::glyph(),
                                 "Show Sidebar",
                                 swipe::toggle_compact_drawer,
                             )
+                            .w(px(btn_sz))
+                            .h(px(btn_sz))
                             .test_id("mail-compact-menu"),
                         )
                     } else {
@@ -1079,7 +1090,7 @@ fn list_header() -> View {
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(1.0))
+                        .gap(if touch { px(2.0) } else { px(1.0) })
                         .child(
                             text(move || {
                                 if s.search_active.get() {
@@ -1088,7 +1099,7 @@ fn list_header() -> View {
                                     s.mailbox.get().title()
                                 }
                             })
-                            .text_size(px(15.0))
+                            .text_size(if touch { px(20.0) } else { px(15.0) })
                             .font_weight(FontWeight::BOLD)
                             .text_color(Colors::text())
                             .number_of_lines(1),
@@ -1111,7 +1122,7 @@ fn list_header() -> View {
                                     }
                                 }
                             })
-                            .text_size(px(11.0))
+                            .text_size(if touch { px(12.5) } else { px(11.0) })
                             .text_color(Colors::muted())
                             .number_of_lines(1),
                         ),
@@ -1120,8 +1131,8 @@ fn list_header() -> View {
         // Floating toolbar capsule (`GPUI/src/ui/toolbar.rs`: Refresh + Compose)
         .child(
             view()
-                .h(px(34.0))
-                .px(px(4.0))
+                .h(if touch { px(40.0) } else { px(34.0) })
+                .px(if touch { px(5.0) } else { px(4.0) })
                 .rounded_full()
                 .bg(Colors::capsule())
                 .border_1()
@@ -1129,19 +1140,23 @@ fn list_header() -> View {
                 .shadow(card_shadow())
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
+                .gap(if touch { px(4.0) } else { px(2.0) })
                 .window_drag(false)
-                .child(icon_button(
-                    icons::REFRESH,
-                    16.0,
-                    Colors::glyph(),
-                    "Get New Mail",
-                    store::refresh_all,
-                ))
+                .child(
+                    icon_button(
+                        icons::REFRESH,
+                        if touch { 19.0 } else { 16.0 },
+                        Colors::glyph(),
+                        "Get New Mail",
+                        store::refresh_all,
+                    )
+                    .w(if touch { px(34.0) } else { px(30.0) })
+                    .h(if touch { px(34.0) } else { px(30.0) }),
+                )
                 .child(
                     view()
-                        .w(px(30.0))
-                        .h(px(30.0))
+                        .w(if touch { px(34.0) } else { px(30.0) })
+                        .h(if touch { px(34.0) } else { px(30.0) })
                         .rounded(px(8.0))
                         .items_center()
                         .justify_center()
@@ -1152,37 +1167,46 @@ fn list_header() -> View {
                         .hover(|st| st.bg(Colors::hover()))
                         .active(|st| st.bg(Colors::pressed()))
                         .on_press(store::open_compose_new)
-                        .child(icon(icons::COMPOSE, 16.0, Colors::glyph())),
+                        .child(icon(
+                            icons::COMPOSE,
+                            if touch { 19.0 } else { 16.0 },
+                            Colors::glyph(),
+                        )),
                 ),
         )
 }
 
 fn search_bar() -> View {
     let s = store::store();
+    let touch = mailstream_nsh_core::layout::is_touch_compact();
     let input_handle = element_ref();
     ui_state().search_input_ref.set(Some(input_handle));
 
     view()
-        .px(px(12.0))
-        .pb(px(8.0))
+        .px(if touch { px(16.0) } else { px(12.0) })
+        .pb(if touch { px(10.0) } else { px(8.0) })
         .child(
             view()
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(9.0))
+                .h(if touch { px(44.0) } else { px(32.0) })
+                .px(if touch { px(14.0) } else { px(10.0) })
+                .rounded(if touch { px(22.0) } else { px(9.0) })
                 .bg(Colors::background())
                 .border_1()
                 .border_color(Colors::card_border())
                 .flex_row()
                 .items_center()
-                .gap(px(7.0))
-                .child(icon(icons::SEARCH, 15.0, Colors::muted()))
+                .gap(if touch { px(10.0) } else { px(7.0) })
+                .child(icon(
+                    icons::SEARCH,
+                    if touch { 18.0 } else { 15.0 },
+                    Colors::muted(),
+                ))
                 .child(
                     input()
                         .element_ref(&input_handle)
                         .flex_1()
-                        .h(px(28.0))
-                        .text_size(px(12.5))
+                        .h(if touch { px(36.0) } else { px(28.0) })
+                        .text_size(if touch { px(15.0) } else { px(12.5) })
                         .text_color(Colors::text())
                         .placeholder_color(Colors::placeholder_hsla)
                         .placeholder("Search mail…")
@@ -1196,7 +1220,7 @@ fn search_bar() -> View {
                     (!s.search_query.get().is_empty()).then(|| {
                         icon_button(
                             icons::CLOSE,
-                            14.0,
+                            if touch { 17.0 } else { 14.0 },
                             Colors::muted(),
                             "Clear search",
                             || {
@@ -1261,19 +1285,24 @@ fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement
 }
 
 fn section_header_row(title: String, count: usize, waiting: bool) -> View {
+    let touch = mailstream_nsh_core::layout::is_touch_compact();
     view()
-        .h(px(28.0))
-        .px(px(10.0))
-        .pt(px(6.0))
+        .h(if touch { px(36.0) } else { px(28.0) })
+        .px(if touch { px(16.0) } else { px(10.0) })
+        .pt(if touch { px(10.0) } else { px(6.0) })
         .flex_row()
         .items_center()
-        .gap(px(5.0))
+        .gap(if touch { px(6.0) } else { px(5.0) })
         .when(waiting, |v| {
-            v.child(icon(icons::SCHEDULE, 13.5, Colors::waiting()))
+            v.child(icon(
+                icons::SCHEDULE,
+                if touch { 15.5 } else { 13.5 },
+                Colors::waiting(),
+            ))
         })
         .child(
             text(title)
-                .text_size(px(11.5))
+                .text_size(if touch { px(13.0) } else { px(11.5) })
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if waiting {
                     Colors::waiting()
@@ -1283,7 +1312,7 @@ fn section_header_row(title: String, count: usize, waiting: bool) -> View {
         )
         .child(
             text(format!("{count}"))
-                .text_size(px(11.0))
+                .text_size(if touch { px(12.5) } else { px(11.0) })
                 .text_color(Colors::faint()),
         )
 }
@@ -1297,21 +1326,23 @@ fn bundle_row(
     rule: bool,
 ) -> View {
     let st = ui_state();
+    let touch = mailstream_nsh_core::layout::is_touch_compact();
     let accent = bundle_accent(category);
     let label = engine::category_label(category);
     let bkey = bundle_key(category);
     let bkey_bg = bkey.clone();
     let bkey_border = bkey.clone();
+    let badge_sz = if touch { 42.0 } else { 34.0 };
 
     view()
-        .px(px(10.0))
-        .py(px(8.0))
-        .rounded(px(10.0))
-        .border_1()
+        .px(if touch { px(16.0) } else { px(10.0) })
+        .py(if touch { px(12.0) } else { px(8.0) })
+        .rounded(if touch { px(0.0) } else { px(10.0) })
+        .border(if touch { px(0.0) } else { px(1.0) })
         .relative()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(if touch { px(14.0) } else { px(10.0) })
         .cursor(Cursor::Pointer)
         .test_id(&format!("bundle-{}", label.to_lowercase()))
         .bg(move || {
@@ -1336,20 +1367,24 @@ fn bundle_row(
         })
         .child(
             view()
-                .w(px(34.0))
-                .h(px(34.0))
+                .w(px(badge_sz))
+                .h(px(badge_sz))
                 .rounded_full()
                 .bg(Colors::chip())
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .child(icon(bundle_icon(category), 17.0, accent)),
+                .child(icon(
+                    bundle_icon(category),
+                    if touch { 20.0 } else { 17.0 },
+                    accent,
+                )),
         )
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .gap(px(1.5))
+                .gap(if touch { px(3.0) } else { px(1.5) })
                 .child(
                     view()
                         .flex_row()
@@ -1363,7 +1398,7 @@ fn bundle_row(
                                 .gap(px(6.0))
                                 .child(
                                     text(label)
-                                        .text_size(px(13.0))
+                                        .text_size(if touch { px(15.5) } else { px(13.0) })
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Colors::text()),
                                 )
@@ -1377,31 +1412,35 @@ fn bundle_row(
                                 .when(unread == 0, |v| {
                                     v.child(
                                         text(format!("{count}"))
-                                            .text_size(px(11.5))
+                                            .text_size(if touch { px(12.5) } else { px(11.5) })
                                             .text_color(Colors::muted()),
                                     )
                                 }),
                         )
                         .child(
                             text(latest_when)
-                                .text_size(px(11.0))
+                                .text_size(if touch { px(12.5) } else { px(11.0) })
                                 .text_color(Colors::muted()),
                         ),
                 )
                 .child(
                     text(senders)
-                        .text_size(px(12.0))
+                        .text_size(if touch { px(13.5) } else { px(12.0) })
                         .text_color(Colors::muted())
                         .number_of_lines(1),
                 ),
         )
-        .child(icon(icons::CHEVRON_RIGHT, 16.0, Colors::faint()))
+        .child(icon(
+            icons::CHEVRON_RIGHT,
+            if touch { 18.0 } else { 16.0 },
+            Colors::faint(),
+        ))
         .when(rule, |v| {
             v.child(
                 view()
                     .absolute()
-                    .left(px(54.0))
-                    .right(px(10.0))
+                    .left(if touch { px(72.0) } else { px(54.0) })
+                    .right(if touch { px(16.0) } else { px(10.0) })
                     .bottom(px(0.0))
                     .h(px(1.0))
                     .bg(Colors::line()),
@@ -1465,6 +1504,298 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
             None
         }
     });
+    let touch = mailstream_nsh_core::layout::is_touch_compact();
+
+    if touch {
+        let id_star_tap = id.clone();
+        return view()
+            .px(px(16.0))
+            .py(px(13.0))
+            .rounded(px(0.0))
+            .relative()
+            .flex_row()
+            .items_start()
+            .gap(px(14.0))
+            .cursor(Cursor::Pointer)
+            .test_id(&format!("conv-{}", conv.id))
+            .bg(move || {
+                let picked = is_multi_selected_tracked(&id_sel);
+                let focused = st.focused_id.get().as_deref() == Some(id_sel.as_str());
+                let open = s.selected_id.get().as_deref() == Some(id_sel.as_str());
+                if picked || open || focused {
+                    Colors::selected_card()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            })
+            .active(|st| st.bg(Colors::pressed()))
+            .on_press(move |e: &PressEvent| handle_row_press(&id_press, e.modifiers))
+            .on_context_menu(move |e: &ContextMenuEvent| {
+                menu::open_for_row(id_menu.clone(), e.page_position);
+            })
+            // Leading 42pt avatar (aligned with top sender line, matching Gmail Android)
+            .child(
+                view()
+                    .pt(px(2.0))
+                    .flex_shrink_0()
+                    .child(
+                        view()
+                            .w(px(42.0))
+                            .h(px(42.0))
+                            .rounded_full()
+                            .cursor(Cursor::Pointer)
+                            .test_id(&format!("avatar-{}", conv.id))
+                            .on_press(move |e: &PressEvent| {
+                                if e.modifiers.shift {
+                                    handle_row_press(&id_avatar_tap, e.modifiers);
+                                } else {
+                                    toggle_row_selection(&id_avatar_tap);
+                                }
+                            })
+                            .child(dynamic(move || {
+                                if is_multi_selected_tracked(&id_avatar) {
+                                    view()
+                                        .w(px(42.0))
+                                        .h(px(42.0))
+                                        .rounded_full()
+                                        .bg(Colors::accent())
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(icons::CHECK, 22.0, Colors::on_accent()))
+                                        .into_element()
+                                } else {
+                                    avatars::avatar(&avatar_email, &initials, slot, 42.0)
+                                        .into_element()
+                                }
+                            })),
+                    ),
+            )
+            // Three-line Gmail-style phone layout: Sender+Time / Subject / Snippet+Star
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(3.0))
+                    // Line 1: Sender, thread count, waiting indicator, time & unread dot
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(sender)
+                                            .text_size(px(16.0))
+                                            .font_weight(if unread {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(Colors::text())
+                                            .number_of_lines(1),
+                                    )
+                                    .when(msg_count > 1, |v| {
+                                        v.child(
+                                            text(format!("{msg_count}"))
+                                                .text_size(px(13.0))
+                                                .text_color(Colors::muted()),
+                                        )
+                                    })
+                                    .when(waiting, |v| {
+                                        v.child(icon(icons::REPLY, 14.5, Colors::waiting()))
+                                    }),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .when(has_attachment, |v| {
+                                        v.child(icon(icons::ATTACH, 14.5, Colors::muted()))
+                                    })
+                                    .when_some(account_idx, |v, idx| {
+                                        v.child(
+                                            view()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .bg(account_dot_color(idx)),
+                                        )
+                                    })
+                                    .child(
+                                        text(when)
+                                            .text_size(px(12.5))
+                                            .font_weight(if unread {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if unread {
+                                                Colors::accent()
+                                            } else {
+                                                Colors::muted()
+                                            }),
+                                    )
+                                    .when(unread, |v| {
+                                        v.child(
+                                            view()
+                                                .w(px(7.5))
+                                                .h(px(7.5))
+                                                .rounded_full()
+                                                .bg(Colors::accent()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // Line 2: Dedicated subject line
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .overflow_hidden()
+                            .when(!conv.tag.is_empty(), |v| {
+                                v.child(
+                                    text(conv.tag.clone())
+                                        .flex_shrink_0()
+                                        .mr(px(5.0))
+                                        .text_size(px(13.5))
+                                        .text_color(Colors::muted())
+                                        .number_of_lines(1),
+                                )
+                            })
+                            .child(
+                                text(subject)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(14.5))
+                                    .font_weight(if unread {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(Colors::text())
+                                    .number_of_lines(1),
+                            ),
+                    )
+                    // Line 3: Snippet + topic chip + tappable star button
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(if snippet.is_empty() {
+                                    " ".to_owned()
+                                } else {
+                                    snippet
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(13.5))
+                                .text_color(Colors::muted())
+                                .number_of_lines(1),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .when_some(first_topic, |v, topic| {
+                                        let dot_color = tags::topic_color(&topic);
+                                        let cid = id_tag.clone();
+                                        v.child(
+                                            view()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(6.0))
+                                                .bg(Colors::chip())
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .cursor(Cursor::Pointer)
+                                                .test_id(&format!("row-tag-{}", cid))
+                                                .on_press(move |e: &PressEvent| {
+                                                    tags::open_for(
+                                                        vec![cid.clone()],
+                                                        Some((
+                                                            e.page_position.x.0,
+                                                            e.page_position.y.0,
+                                                        )),
+                                                    );
+                                                })
+                                                .child(
+                                                    view()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    text(topic)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Colors::muted())
+                                                        .number_of_lines(1),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        view()
+                                            .w(px(28.0))
+                                            .h(px(24.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor(Cursor::Pointer)
+                                            .label(if starred { "Unstar" } else { "Star" })
+                                            .role(AccessibilityRole::Button)
+                                            .on_press(move || {
+                                                store::toggle_star(id_star_tap.clone())
+                                            })
+                                            .child(icon(
+                                                if starred {
+                                                    icons::STAR_FILL
+                                                } else {
+                                                    icons::STAR
+                                                },
+                                                17.5,
+                                                if starred {
+                                                    Colors::star()
+                                                } else {
+                                                    Colors::faint()
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+            // Indented hairline rule aligned with text column (16 + 42 + 14 = 72pt)
+            .when(rule, |v| {
+                v.child(dynamic(move || {
+                    let lifted = is_multi_selected_tracked(&id_rule)
+                        || st.focused_id.get().as_deref() == Some(id_rule.as_str())
+                        || s.selected_id.get().as_deref() == Some(id_rule.as_str());
+                    (!lifted).then(|| {
+                        view()
+                            .absolute()
+                            .left(px(72.0))
+                            .right(px(16.0))
+                            .bottom(px(0.0))
+                            .h(px(1.0))
+                            .bg(Colors::line())
+                    })
+                }))
+            });
+    }
 
     view()
         .px(px(10.0))
@@ -1844,6 +2175,7 @@ fn bundle_layer(category: Category) -> View {
     let items = computed(move || store::bundle_conversations(category));
     let label = engine::category_label(category);
     let accent = bundle_accent(category);
+    let touch = mailstream_nsh_core::layout::is_touch_compact();
 
     swipe::swipe_back_page(
         "bundle-swipe",
@@ -1859,8 +2191,8 @@ fn bundle_layer(category: Category) -> View {
                     selection_bar().into_element()
                 } else {
                     view()
-                        .h(px(50.0))
-                        .px(px(12.0))
+                        .h(if touch { px(56.0) } else { px(50.0) })
+                        .px(if touch { px(16.0) } else { px(12.0) })
                         .flex_row()
                         .items_center()
                         .justify_between()
@@ -1872,12 +2204,12 @@ fn bundle_layer(category: Category) -> View {
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(if touch { px(10.0) } else { px(8.0) })
                                 .window_drag(false)
                                 .child(
                                     view()
-                                        .h(px(28.0))
-                                        .px(px(8.0))
+                                        .h(if touch { px(36.0) } else { px(28.0) })
+                                        .px(if touch { px(10.0) } else { px(8.0) })
                                         .rounded(px(8.0))
                                         .flex_row()
                                         .items_center()
@@ -1886,54 +2218,62 @@ fn bundle_layer(category: Category) -> View {
                                         .test_id("bundle-back")
                                         .hover(|st| st.bg(Colors::hover()))
                                         .on_press(store::close_bundle)
-                                        .child(icon(icons::CHEVRON_LEFT, 16.0, Colors::glyph()))
+                                        .child(icon(
+                                            icons::CHEVRON_LEFT,
+                                            if touch { 19.0 } else { 16.0 },
+                                            Colors::glyph(),
+                                        ))
                                         .child(
                                             text("Inbox")
-                                                .text_size(px(12.5))
+                                                .text_size(if touch { px(14.5) } else { px(12.5) })
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(Colors::glyph()),
                                         ),
                                 )
-                                .child(icon(bundle_icon(category), 16.0, accent))
+                                .child(icon(
+                                    bundle_icon(category),
+                                    if touch { 19.0 } else { 16.0 },
+                                    accent,
+                                ))
                                 .child(
                                     text(label)
-                                        .text_size(px(15.0))
+                                        .text_size(if touch { px(18.0) } else { px(15.0) })
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(Colors::text()),
                                 ),
                         )
                         .child(
                             text(move || format!("{} conversations", items.with(|i| i.len())))
-                                .text_size(px(11.5))
+                                .text_size(if touch { px(12.5) } else { px(11.5) })
                                 .text_color(Colors::muted()),
                         )
                         .into_element()
                 }
             }))
-        .child(
-            list(
-                move || items.with(|list| list.len()),
-                move |at| {
-                    view().child(dynamic(move || {
-                        let (item, has_rule) = items.with(|list| {
-                            (list.get(at.index()).cloned(), at.index() + 1 < list.len())
-                        });
-                        item.map(|c| conversation_row(c, has_rule))
-                    }))
-                },
-            )
-            .key_at(move |i| {
-                items.with(|list| list.get(i).map(|c| c.id.clone()).unwrap_or_default())
-            })
-            .estimated_item_size(px(62.0))
-            .content_padding_x(px(6.0))
-            .content_padding_y(px(6.0))
-            .load_more_threshold(1.5)
-            .on_load_more(|| store::load_more_mail(store::PagedView::Bundle, false))
-            .footer(load_more_footer(store::PagedView::Bundle))
-            .flex_1()
-            .test_id("bundle-list"),
-        ),
+            .child(
+                list(
+                    move || items.with(|list| list.len()),
+                    move |at| {
+                        view().child(dynamic(move || {
+                            let (item, has_rule) = items.with(|list| {
+                                (list.get(at.index()).cloned(), at.index() + 1 < list.len())
+                            });
+                            item.map(|c| conversation_row(c, has_rule))
+                        }))
+                    },
+                )
+                .key_at(move |i| {
+                    items.with(|list| list.get(i).map(|c| c.id.clone()).unwrap_or_default())
+                })
+                .estimated_item_size(if touch { px(92.0) } else { px(62.0) })
+                .content_padding_x(if touch { px(0.0) } else { px(6.0) })
+                .content_padding_y(px(6.0))
+                .load_more_threshold(1.5)
+                .on_load_more(|| store::load_more_mail(store::PagedView::Bundle, false))
+                .footer(load_more_footer(store::PagedView::Bundle))
+                .flex_1()
+                .test_id("bundle-list"),
+            ),
     )
     .absolute()
     .inset_0()

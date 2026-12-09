@@ -1774,17 +1774,25 @@ pub fn swipeable_row(
         },
     );
 
+    let row_radius = move || {
+        if crate::layout::is_touch_compact() {
+            px(0.0)
+        } else {
+            px(10.0)
+        }
+    };
+
     view()
         .relative()
         .overflow_hidden()
-        .rounded(px(10.0))
+        .rounded(row_radius)
         .test_id(&row_test_id)
         // Leading (right-swipe) reveal: Read/Unread
         .child(
             view()
                 .absolute()
                 .inset_0()
-                .rounded(px(10.0))
+                .rounded(row_radius)
                 .bg(Colors::accent())
                 .bind_opacity(&read_opacity)
                 .px(px(16.0))
@@ -1814,7 +1822,7 @@ pub fn swipeable_row(
             view()
                 .absolute()
                 .inset_0()
-                .rounded(px(10.0))
+                .rounded(row_radius)
                 .bg(Colors::star())
                 .bind_opacity(&star_opacity)
                 .px(px(16.0))
@@ -1837,7 +1845,7 @@ pub fn swipeable_row(
                 view()
                     .absolute()
                     .inset_0()
-                    .rounded(px(10.0))
+                    .rounded(row_radius)
                     .bg(Colors::success())
                     .bind_opacity(&archive_opacity)
                     .px(px(16.0))
@@ -1860,7 +1868,7 @@ pub fn swipeable_row(
             view()
                 .absolute()
                 .inset_0()
-                .rounded(px(10.0))
+                .rounded(row_radius)
                 .bg(Colors::danger())
                 .bind_opacity(&trash_opacity)
                 .px(px(16.0))
@@ -1881,7 +1889,7 @@ pub fn swipeable_row(
         .child(
             view()
                 .relative()
-                .rounded(px(10.0))
+                .rounded(row_radius)
                 .bind_translate_x(&clamped_x)
                 .pan_values(Some(&drag_x), None)
                 .pan_activation(PanActivation::horizontal(px(10.0), px(10.0)))
@@ -1960,7 +1968,7 @@ pub fn swipeable_row(
                     view()
                         .absolute()
                         .inset_0()
-                        .rounded(px(10.0))
+                        .rounded(row_radius)
                         .bg(Colors::card())
                         .bind_opacity(&card_cover)
                         .pointer_events(PointerEvents::None),

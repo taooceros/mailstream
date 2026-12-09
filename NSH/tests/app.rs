@@ -1251,6 +1251,50 @@ fn android_phone_layout_safe_area_and_settings_exit_flow() {
             && !compose_layout.clipped,
         "compose button must clear top safe_area and stay inside 390pt width: {compose_layout:?}"
     );
+    // 1b. Mail list and rows span the full 390pt viewport edge-to-edge (no desktop side gaps)
+    //     and use Gmail-style adaptive 3-line phone row sizing (>= 76pt tall).
+    let list_bounds = app
+        .screen()
+        .layout("id:mail-list")
+        .expect("query mail list layout")
+        .expect("mail list renders")
+        .bounds;
+    assert!(
+        list_bounds.origin.x.0 <= 0.5 && list_bounds.size.width.0 >= 389.5,
+        "mail list must span full 390pt Android width without side gaps: {list_bounds:?}"
+    );
+    let sender_bounds = app
+        .screen()
+        .layout("id:mail-list >> Jordan Park")
+        .expect("query phone row sender layout")
+        .expect("phone row sender renders")
+        .bounds;
+    let subject_bounds = app
+        .screen()
+        .layout("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("query phone row subject layout")
+        .expect("phone row subject renders")
+        .bounds;
+    assert!(
+        subject_bounds.origin.y.0 > sender_bounds.origin.y.0 + 16.0
+            && subject_bounds.origin.x.0 >= 68.0
+            && subject_bounds.origin.x.0 + subject_bounds.size.width.0 <= 376.0,
+        "phone row must place subject on its own line below sender with 42pt avatar column: sender={sender_bounds:?}, subject={subject_bounds:?}"
+    );
+    let bundle_bounds = app
+        .screen()
+        .layout("id:bundle-newsletters")
+        .expect("query bundle row layout")
+        .expect("bundle row renders")
+        .bounds;
+    assert!(
+        bundle_bounds.origin.x.0 <= 1.0 && bundle_bounds.size.width.0 >= 388.0,
+        "phone bundle row must be full-width edge-to-edge: {bundle_bounds:?}"
+    );
+    assert!(
+        bundle_bounds.size.height.0 >= 62.0,
+        "phone bundle row must use adaptive mobile height (>= 62pt): {bundle_bounds:?}"
+    );
 
     // 2. Opening a conversation on 390pt phone fits within viewport (no 380pt min_w overflow)
     //    and Android Back button closes reader back to Inbox.
