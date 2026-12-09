@@ -305,13 +305,17 @@ pub mod icons {
 
 /// Encodes an inline Material SVG as a `data:image/svg+xml` URI with `fill="currentColor"` so
 /// NSH decodes it synchronously on frame 1 and tints it reactively via `.text_color(..)`.
-fn tintable_svg(raw: &str) -> String {
+pub fn icon_uri(raw: &str) -> String {
     let body = if raw.contains("fill=") {
         raw.to_owned()
     } else {
         raw.replacen("<svg ", "<svg fill=\"currentColor\" ", 1)
     };
     format!("data:image/svg+xml,{}", body.replace('#', "%23"))
+}
+
+fn tintable_svg(raw: &str) -> String {
+    icon_uri(raw)
 }
 
 /// Crisp vector icon drawn at native device pixels, inheriting `color` reactively across light/dark.

@@ -5,12 +5,12 @@ use nsh_base::input;
 use nsh_core::prelude::*;
 
 use crate::design::{
-    Colors, avatar_circle, card_shadow, icon, icon_button, icons, island_shadow, pill_button,
-    tag_chip,
+    Colors, card_shadow, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
 };
 use crate::engine::{ChatMessage, ChatSpace, ChatSpaceKind};
 use crate::store;
 use crate::swipe::{self, COMPACT_WIDTH};
+use crate::ui::avatars;
 
 fn close_active_chat() {
     let s = store::store();
@@ -201,8 +201,18 @@ fn new_chat_panel() -> View {
                 view().gap(px(3.0)).child(people.into_iter().take(5).map(|person| {
                     let key = person.email.clone().unwrap_or_else(|| person.id.clone());
                     let label = person.name.clone();
-                    let initials = person.avatar.initial.clone();
+                    let initials = if person.avatar.initial.is_empty() {
+                        "?".to_owned()
+                    } else {
+                        person.avatar.initial.clone()
+                    };
                     let slot = person.avatar.slot;
+                    let email = person
+                        .email
+                        .as_deref()
+                        .unwrap_or(&person.avatar_key)
+                        .to_owned();
+                    let photo_url = person.avatar_url.clone();
                     view()
                         .px(px(8.0))
                         .py(px(5.0))
@@ -213,8 +223,10 @@ fn new_chat_panel() -> View {
                         .cursor(Cursor::Pointer)
                         .hover(|st| st.bg(Colors::hover()))
                         .on_press(move || store::start_chat_with(key.clone()))
-                        .child(avatar_circle(
-                            if initials.is_empty() { "?".to_owned() } else { initials },
+                        .child(avatars::avatar_with_url(
+                            &email,
+                            photo_url.as_deref(),
+                            &initials,
                             slot,
                             24.0,
                         ))
@@ -279,7 +291,13 @@ fn space_row(sp: ChatSpace) -> View {
         })
         .hover(|st| st.bg(Colors::half_lifted()))
         .on_press(move || store::open_chat_space(acc.clone(), space_id.clone()))
-        .child(avatar_circle(initials, slot, 34.0))
+        .child(avatars::avatar_with_url(
+            &sp.avatar_key,
+            sp.avatar_url.as_deref(),
+            &initials,
+            slot,
+            34.0,
+        ))
         .child(
             view()
                 .flex_1()
@@ -475,7 +493,20 @@ fn chat_bubble(msg: ChatMessage) -> View {
         .items_start()
         .gap(px(10.0))
         .when(msg.mine, |v| v.justify_end())
-        .when(!msg.mine, |v| v.child(avatar_circle(initials, slot, 30.0)))
+        .when(!msg.mine, |v| {
+            let email = msg
+                .sender
+                .email
+                .as_deref()
+                .unwrap_or(&msg.sender.avatar_key);
+            v.child(avatars::avatar_with_url(
+                email,
+                msg.sender.avatar_url.as_deref(),
+                &initials,
+                slot,
+                30.0,
+            ))
+        })
         .child(
             view()
                 .max_w(px(520.0))

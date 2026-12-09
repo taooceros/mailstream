@@ -29,7 +29,6 @@ fn start_app() -> (Headless, MutexGuard<'static, ()>) {
         height: px(800.0),
     };
     cfg.environment.os = Os::MacOs;
-    #[cfg(target_os = "macos")]
     let app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
         .expect("headless app starts with CoreText");
     #[cfg(not(target_os = "macos"))]
@@ -328,4 +327,131 @@ fn reader_chat_log_folding_headers_quotes_and_invitations() {
         .expect("click Accept on invitation card");
     app.wait_for("Could not answer: Not Found")
         .expect("invitation card surfaces engine RSVP response");
+}
+
+#[test]
+fn multi_select_context_menu_tags_split_shortcuts_and_sidebar_folding() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("first thread loads");
+    app.wait_for("Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("second thread loads");
+
+    // 1. Sidebar sync status & account folding
+    assert!(
+        app.screen().layout("id:sidebar-sync-status").unwrap().is_some(),
+        "sidebar sync status footer renders"
+    );
+    app.wait_for("Design Reviews").expect("account folder visible initially");
+    app.press("id:account-toggle-0").expect("collapse Personal account");
+    assert!(
+        !app.screen().texts().iter().any(|t| *t == "Design Reviews"),
+        "collapsing account hides its folders"
+    );
+    app.press("id:account-toggle-0").expect("re-expand Personal account");
+    app.wait_for("Design Reviews").expect("account folder restored");
+
+    // 2. Gmail-style shortcuts (`j`, `o`, `c`, `Escape`, `/`) without hijacking input
+    app.press_key("j").expect("j moves focus");
+    app.press_key("o").expect("o opens focused thread");
+    app.wait_for("nsh-architecture.pdf").expect("reader opens via keyboard");
+    app.press_key("c").expect("c opens compose");
+    app.wait_for("New Message").expect("compose modal opens via c");
+    app.press_key("escape").expect("escape closes compose");
+    assert!(
+        !app.screen().texts().iter().any(|t| *t == "New Message"),
+        "compose closes on Escape"
+    );
+
+    // Typing `c` into the focused search bar must NOT open Compose.
+    app.type_text("id:search-input", "roadmap").expect("type into search");
+    assert!(
+        !app.screen().texts().iter().any(|t| *t == "New Message"),
+        "typing in search input does not trigger single-key shortcuts"
+    );
+    app.press("Clear search").expect("clear search");
+    app.wait_for("Waiting on you").expect("inbox returns after clearing search");
+
+    // 3. Resizable split handle renders in wide split mode & adjusts list width on drag
+    let before_split = app
+        .screen()
+        .layout("id:list-split")
+        .expect("query list-split")
+        .expect("list-split handle present when reader is open");
+    app.drag(
+        "id:list-split",
+        point(px(90.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .expect("drag split handle right");
+    let after_split = app
+        .screen()
+        .layout("id:list-split")
+        .expect("query list-split after drag")
+        .expect("list-split still present");
+    assert!(
+        after_split.bounds.origin.x.0 > before_split.bounds.origin.x.0 + 40.0,
+        "dragging split handle should widen list pane ({} -> {})",
+        before_split.bounds.origin.x.0,
+        after_split.bounds.origin.x.0
+    );
+
+    // 4. Multi-select via `mod+a` (Select All) shows batch action bar; right-click applies to all.
+    app.press_key("mod+a").expect("select all visible conversations");
+    app.wait_for("5 selected").expect("selection bar appears");
+    assert!(
+        app.screen().layout("id:selection-bar").unwrap().is_some(),
+        "bulk selection bar renders"
+    );
+    app.right_click("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("right-click inside multi-selection");
+    let multi_entries = app.menu().expect("multi-select context menu is open");
+    let multi_labels: Vec<&str> = multi_entries.iter().map(|e| e.label.as_str()).collect();
+    assert!(
+        !multi_labels.contains(&"Reply"),
+        "multi-select menu hides single-thread Reply: {multi_labels:?}"
+    );
+    assert!(multi_labels.contains(&"Tag…"), "multi-select menu has Tag…: {multi_labels:?}");
+    assert!(multi_labels.contains(&"Archive"), "multi-select menu has Archive: {multi_labels:?}");
+    app.close_menu().expect("close multi-select context menu");
+
+    app.press_key("escape").expect("escape clears selection");
+    assert!(
+        app.screen().layout("id:selection-bar").unwrap().is_none(),
+        "selection bar hides after Escape"
+    );
+
+    // 5. Right-click context menu on a single conversation row -> open Tag editor -> add topic label
+    app.right_click("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("right-click row");
+    let entries = app.menu().expect("context menu is open");
+    let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+    assert!(labels.contains(&"Reply"), "menu has Reply: {labels:?}");
+    assert!(labels.contains(&"Reply All"), "menu has Reply All: {labels:?}");
+    assert!(labels.contains(&"Forward"), "menu has Forward: {labels:?}");
+    assert!(labels.contains(&"Tag…"), "menu has Tag…: {labels:?}");
+    assert!(labels.contains(&"Archive"), "menu has Archive: {labels:?}");
+    assert!(labels.contains(&"Move to Trash"), "menu has Move to Trash: {labels:?}");
+
+    app.choose_menu_item("Tag…").expect("choose Tag… from context menu");
+    app.wait_for("Category").expect("tag editor popover opens");
+    assert!(
+        app.screen().layout("id:tag-editor").unwrap().is_some(),
+        "tag editor overlay renders"
+    );
+    app.type_text("id:tag-input", "priority").expect("type new topic label");
+    app.press("id:tag-create").expect("create new topic label");
+    app.wait_for("priority").expect("new topic label appears");
+    app.press_key("escape").expect("escape closes tag editor");
+    assert!(
+        app.screen().layout("id:tag-editor").unwrap().is_none(),
+        "tag editor closes on Escape"
+    );
+
+    // 6. Reader header Tag… chip opens tag editor too
+    app.press("id:reader-tag-button").expect("click Tag… in reader header");
+    app.wait_for("Category").expect("tag editor opens from reader header");
+    app.press_key("escape").expect("close tag editor from reader");
 }

@@ -1,6 +1,11 @@
 //! Sidebar tree and collapsed navigation rail modeled 1:1 on `GPUI/src/ui/sidebar.rs`:
 //! sits directly on the warm window backdrop under the macOS traffic lights, with Unified
-//! Mailboxes, Google Chat, Calendar, per-account folders/labels, and Settings.
+//! Mailboxes (Inbox expanding into per-account inboxes), Google Chat, Calendar, collapsible
+//! per-account folders/labels with connection problem warnings, Settings, and a live sync status
+//! footer.
+
+use std::collections::HashSet;
+use std::f32::consts::FRAC_PI_2;
 
 use nsh_core::{element::desktop::title_bar, prelude::*};
 
@@ -17,6 +22,72 @@ const UNIFIED_ROLES: [MailboxRole; 7] = [
     MailboxRole::Junk,
     MailboxRole::Trash,
 ];
+
+#[derive(Clone)]
+struct SidebarUiState {
+    collapsed: Signal<HashSet<String>>,
+}
+
+impl Default for SidebarUiState {
+    fn default() -> Self {
+        // Keep unified Inbox children folded initially (compact top list); Accounts start open.
+        let mut initial = HashSet::new();
+        initial.insert("unified:inbox".to_owned());
+        Self {
+            collapsed: signal(initial),
+        }
+    }
+}
+
+fn sidebar_state() -> SidebarUiState {
+    global::<SidebarUiState>().get_untracked()
+}
+
+fn is_expanded(key: &str) -> bool {
+    sidebar_state().collapsed.with(|set| !set.contains(key))
+}
+
+fn toggle_expanded(key: &str) {
+    let key = key.to_owned();
+    sidebar_state().collapsed.update(|set| {
+        if !set.remove(&key) {
+            set.insert(key);
+        }
+    });
+}
+
+fn account_problem(account_id: &str) -> Option<String> {
+    store::store().status.with(|st| {
+        st.as_ref()?
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .and_then(|a| a.problem.clone())
+    })
+}
+
+fn tooltip_bubble(msg: String) -> View {
+    view()
+        .px(px(8.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(Colors::toast())
+        .child(
+            text(msg)
+                .text_size(px(11.0))
+                .text_color(Colors::on_toast()),
+        )
+}
+
+fn disclosure_chevron(expanded: bool) -> View {
+    view()
+        .w(px(16.0))
+        .h(px(16.0))
+        .items_center()
+        .justify_center()
+        .rotate(Radians(if expanded { FRAC_PI_2 } else { 0.0 }))
+        .child(icon(icons::CHEVRON_RIGHT, 14.0, Colors::muted()))
+}
 
 fn role_icon(role: MailboxRole) -> &'static str {
     match role {
@@ -65,7 +136,7 @@ pub fn sidebar() -> View {
                     .pb(px(12.0))
                     .gap(px(2.0))
                     .child(group_title("Mailboxes"))
-                    .child(UNIFIED_ROLES.into_iter().map(unified_row))
+                    .child(UNIFIED_ROLES.into_iter().map(unified_section))
                     .child(view().h(px(8.0)))
                     .child(section_row(
                         "Chat",
@@ -87,15 +158,40 @@ pub fn sidebar() -> View {
                         "tab-calendar",
                         || 0,
                     ))
-                    // Per-account folders/labels
+                    // Collapsible per-account folders/labels
                     .child(view().mt(px(10.0)).gap(px(4.0)).child(dynamic(move || {
                         let accounts = s.accounts.get();
                         let boxes_map = s.mailboxes.get();
                         if accounts.is_empty() {
                             return Vec::new();
                         }
-                        let mut out: Vec<AnyElement> =
-                            vec![group_title("Accounts").into_element()];
+                        let section_open = is_expanded("section:accounts");
+                        let mut out: Vec<AnyElement> = vec![
+                            view()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .cursor(Cursor::Pointer)
+                                .test_id("accounts-section-toggle")
+                                .hover(|st| st.bg(Colors::hover()))
+                                .on_press(|| toggle_expanded("section:accounts"))
+                                .child(
+                                    text("Accounts")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Colors::muted()),
+                                )
+                                .child(disclosure_chevron(section_open))
+                                .into_element(),
+                        ];
+
+                        if !section_open {
+                            return out;
+                        }
+
                         for (idx, acc) in accounts.into_iter().enumerate() {
                             let title = if acc.label.is_empty() {
                                 acc.id.clone()
@@ -103,7 +199,11 @@ pub fn sidebar() -> View {
                                 acc.label.clone()
                             };
                             let acc_id = acc.id.clone();
+                            let acc_key = format!("account:{}", acc.id);
+                            let acc_key_press = acc_key.clone();
+                            let expanded = is_expanded(&acc_key);
                             let dot_color = account_dot_color(idx);
+                            let problem = account_problem(&acc.id);
                             let custom_boxes: Vec<_> = boxes_map
                                 .get(&acc.id)
                                 .cloned()
@@ -119,13 +219,18 @@ pub fn sidebar() -> View {
                                 })
                                 .collect();
 
-                            let mut group = view().mt(px(4.0)).gap(px(1.5)).child(
+                            let mut group = view().mt(px(2.0)).gap(px(1.5)).child(
                                 view()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(6.0))
                                     .px(px(10.0))
-                                    .py(px(3.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .cursor(Cursor::Pointer)
+                                    .test_id(&format!("account-toggle-{idx}"))
+                                    .hover(|st| st.bg(Colors::hover()))
+                                    .on_press(move || toggle_expanded(&acc_key_press))
                                     .child(
                                         view()
                                             .w(px(7.0))
@@ -138,9 +243,16 @@ pub fn sidebar() -> View {
                                             .flex_1()
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(Colors::muted())
+                                            .text_color(Colors::text())
                                             .number_of_lines(1),
                                     )
+                                    .when_some(problem, |v, prob| {
+                                        v.child(
+                                            view()
+                                                .tooltip(tooltip_bubble(format!("Can't connect: {prob}")))
+                                                .child(icon(icons::REPORT, 13.0, Colors::danger())),
+                                        )
+                                    })
                                     .child(
                                         text(match acc.provider {
                                             Provider::Google => "Gmail",
@@ -148,28 +260,31 @@ pub fn sidebar() -> View {
                                         })
                                         .text_size(px(10.5))
                                         .text_color(Colors::faint()),
-                                    ),
+                                    )
+                                    .child(disclosure_chevron(expanded)),
                             );
 
-                            for b in custom_boxes {
-                                let target = MailboxTarget::AccountFolder {
-                                    account: acc_id.clone(),
-                                    mailbox_id: b.id.clone(),
-                                    name: b.name.clone(),
-                                    role: b.role,
-                                };
-                                let unread = b
-                                    .unread
-                                    .and_then(|n| u32::try_from(n).ok())
-                                    .unwrap_or(0);
-                                let glyph = if b.role == MailboxRole::Inbox {
-                                    icons::INBOX
-                                } else if acc.provider == Provider::Google {
-                                    icons::LABEL
-                                } else {
-                                    icons::FOLDER
-                                };
-                                group = group.child(folder_row(target, b.name, glyph, unread));
+                            if expanded {
+                                for b in custom_boxes {
+                                    let target = MailboxTarget::AccountFolder {
+                                        account: acc_id.clone(),
+                                        mailbox_id: b.id.clone(),
+                                        name: b.name.clone(),
+                                        role: b.role,
+                                    };
+                                    let unread = b
+                                        .unread
+                                        .and_then(|n| u32::try_from(n).ok())
+                                        .unwrap_or(0);
+                                    let glyph = if b.role == MailboxRole::Inbox {
+                                        icons::INBOX
+                                    } else if acc.provider == Provider::Google {
+                                        icons::LABEL
+                                    } else {
+                                        icons::FOLDER
+                                    };
+                                    group = group.child(folder_row(target, b.name, glyph, unread));
+                                }
                             }
                             out.push(group.into_element());
                         }
@@ -184,6 +299,134 @@ pub fn sidebar() -> View {
                         || 0,
                     )),
             ),
+        )
+        // Real-time sync status & error footer
+        .child(sync_status_footer())
+}
+
+/// Live sync status & error strip pinned at the bottom of the sidebar.
+fn sync_status_footer() -> View {
+    let s = store::store();
+
+    view()
+        .px(px(12.0))
+        .py(px(9.0))
+        .border_t_1()
+        .border_color(Colors::line())
+        .test_id("sidebar-sync-status")
+        .child(dynamic(move || {
+            let status = s.status.get();
+            let Some(status) = status else {
+                return view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(Colors::faint()),
+                    )
+                    .child(
+                        text("Connecting…")
+                            .text_size(px(11.0))
+                            .text_color(Colors::muted()),
+                    );
+            };
+
+            let account_err = status
+                .accounts
+                .iter()
+                .find_map(|a| a.problem.as_ref().map(|p| (a.label.as_str(), p.as_str())));
+
+            if status.sync.loading {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(Colors::accent()),
+                    )
+                    .child(
+                        text("Syncing…")
+                            .flex_1()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Colors::text()),
+                    )
+            } else if let Some(err) = status.sync.last_error.as_deref() {
+                sync_error_row(err.to_owned())
+            } else if let Some((acc_name, prob)) = account_err {
+                let label = if acc_name.is_empty() {
+                    prob.to_owned()
+                } else {
+                    format!("{acc_name}: {prob}")
+                };
+                sync_error_row(label)
+            } else {
+                let (dot, label) = if status.sync.push_connected {
+                    (Colors::success(), "Live")
+                } else {
+                    (Colors::muted(), "Synced")
+                };
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor(Cursor::Pointer)
+                    .on_press(store::refresh_all)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(view().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
+                            .child(
+                                text(label)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Colors::muted()),
+                            ),
+                    )
+                    .child(icon(icons::REFRESH, 13.0, Colors::faint()))
+            }
+        }))
+}
+
+fn sync_error_row(message: String) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .tooltip(tooltip_bubble(message.clone()))
+        .child(icon(icons::REPORT, 13.5, Colors::danger()))
+        .child(
+            text(message)
+                .flex_1()
+                .text_size(px(11.0))
+                .text_color(Colors::danger())
+                .number_of_lines(1),
+        )
+        .child(
+            view()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .cursor(Cursor::Pointer)
+                .hover(|st| st.bg(Colors::hover()))
+                .on_press(store::refresh_all)
+                .child(
+                    text("Retry")
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Colors::accent()),
+                ),
         )
 }
 
@@ -238,7 +481,10 @@ pub fn rail() -> View {
                             rail_item(
                                 engine::role_label(role),
                                 role_icon(role),
-                                move || s.section.get() == Section::Mail && s.mailbox.get() == target_check,
+                                move || {
+                                    s.section.get() == Section::Mail
+                                        && s.mailbox.get() == target_check
+                                },
                                 move || store::unified_badge(role),
                                 move || store::select_mailbox(target_press.clone()),
                             )
@@ -348,6 +594,114 @@ fn group_title(label: &'static str) -> View {
     )
 }
 
+fn unified_section(role: MailboxRole) -> View {
+    if role != MailboxRole::Inbox {
+        return unified_row(role);
+    }
+    let s = store::store();
+    view()
+        .gap(px(1.5))
+        .child(unified_row(role))
+        .child(dynamic(move || {
+            let accounts = s.accounts.get();
+            if accounts.len() <= 1 || !is_expanded("unified:inbox") {
+                return Vec::new();
+            }
+            let boxes_map = s.mailboxes.get();
+            accounts
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, acc)| {
+                    let inbox = boxes_map
+                        .get(&acc.id)?
+                        .iter()
+                        .find(|b| b.role == MailboxRole::Inbox)?;
+                    let title = if acc.label.is_empty() {
+                        acc.id.clone()
+                    } else {
+                        acc.label.clone()
+                    };
+                    let unread = inbox
+                        .unread
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                    let target = MailboxTarget::AccountFolder {
+                        account: acc.id.clone(),
+                        mailbox_id: inbox.id.clone(),
+                        name: title.clone(),
+                        role: MailboxRole::Inbox,
+                    };
+                    Some(
+                        account_inbox_row(
+                            target,
+                            title,
+                            account_dot_color(idx),
+                            unread,
+                            account_problem(&acc.id),
+                        )
+                        .into_element(),
+                    )
+                })
+                .collect()
+        }))
+}
+
+fn account_inbox_row(
+    target: MailboxTarget,
+    title: String,
+    dot_color: AdaptiveColor,
+    unread: u32,
+    problem: Option<String>,
+) -> View {
+    let s = store::store();
+    let target_check = target.clone();
+    let target_press = target;
+
+    view()
+        .h(px(28.0))
+        .pl(px(22.0))
+        .pr(px(10.0))
+        .rounded(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .cursor(Cursor::Pointer)
+        .role(AccessibilityRole::Button)
+        .bg(move || {
+            if s.section.get() == Section::Mail && s.mailbox.get() == target_check {
+                Colors::selection()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .hover(|st| st.bg(Colors::hover()))
+        .active(|st| st.bg(Colors::pressed()))
+        .on_press(move || store::select_mailbox(target_press.clone()))
+        .child(view().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+        .child(
+            text(title)
+                .flex_1()
+                .text_size(px(12.5))
+                .text_color(Colors::text())
+                .number_of_lines(1),
+        )
+        .when_some(problem, |v, prob| {
+            v.child(
+                view()
+                    .tooltip(tooltip_bubble(format!("Can't connect: {prob}")))
+                    .child(icon(icons::REPORT, 13.0, Colors::danger())),
+            )
+        })
+        .when(unread > 0, |v| {
+            v.child(
+                text(unread.to_string())
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::muted()),
+            )
+        })
+}
+
 fn unified_row(role: MailboxRole) -> View {
     let s = store::store();
     let target = MailboxTarget::Unified(role);
@@ -388,6 +742,28 @@ fn unified_row(role: MailboxRole) -> View {
             let count = store::unified_badge(role);
             (count > 0).then(|| badge_pill(count))
         }))
+        .when(role == MailboxRole::Inbox, |v| {
+            v.child(dynamic(move || {
+                let multi = s.accounts.with(|accs| accs.len() > 1);
+                if !multi {
+                    return None;
+                }
+                let open = is_expanded("unified:inbox");
+                Some(
+                    view()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(5.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor(Cursor::Pointer)
+                        .test_id("unified-inbox-toggle")
+                        .hover(|st| st.bg(Colors::hover()))
+                        .on_press(|| toggle_expanded("unified:inbox"))
+                        .child(disclosure_chevron(open)),
+                )
+            }))
+        })
 }
 
 fn section_row(

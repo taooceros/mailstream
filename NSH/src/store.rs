@@ -299,7 +299,7 @@ pub fn store() -> AppStore {
 
 /// Spawns an engine/store async task under the root `App` owner so re-rendering or recycling a
 /// list row or closing a button/popover never cancels in-flight Mailstream engine requests.
-fn spawn_app(fut: impl std::future::Future<Output = ()> + 'static) {
+pub fn spawn_app(fut: impl Future<Output = ()> + 'static) {
     let owner = store().root_owner;
     owner.run(|| {
         spawn(fut);
@@ -319,16 +319,28 @@ pub fn bootstrap() {
     spawn_app(async move {
         while let Some(change) = rx.recv().await {
             match change.event {
-                Event::Conversations | Event::Mailboxes | Event::Previews | Event::Sync | Event::Tags => {
+                Event::Conversations | Event::Mailboxes | Event::Previews | Event::Tags => {
                     reload_mail_list(true);
                     load_mailboxes();
                     if let Some(id) = store().selected_id.get_untracked() {
                         load_thread_silent(id);
                     }
                 }
+                Event::Sync => {
+                    load_status();
+                    reload_mail_list(true);
+                    load_mailboxes();
+                    if let Some(id) = store().selected_id.get_untracked() {
+                        load_thread_silent(id);
+                    }
+                }
+                Event::Problems => {
+                    load_status();
+                }
                 Event::Accounts => {
                     load_accounts();
                     load_mailboxes();
+                    load_status();
                     reload_mail_list(true);
                 }
                 Event::Chat => {
@@ -1193,6 +1205,245 @@ fn remove_conversation_preserving_reader(id: &str) {
     }
 }
 
+/// Reply or forward mode triggered from context menu or keyboard shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyMode {
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+/// Looks up a conversation by id across the main list, active search results, or open thread.
+pub fn find_conversation(id: &str) -> Option<Conversation> {
+    let s = store();
+    s.conversations
+        .with_untracked(|list| list.iter().find(|c| c.id == id).cloned())
+        .or_else(|| {
+            s.search_results
+                .with_untracked(|list| list.iter().find(|c| c.id == id).cloned())
+        })
+        .or_else(|| {
+            s.active_thread.with_untracked(|t| {
+                t.as_ref()
+                    .filter(|th| th.conversation.id == id)
+                    .map(|th| th.conversation.clone())
+            })
+        })
+}
+
+/// Optimistically patches a conversation in list, search results, and active thread.
+pub fn mutate_conversation_by_id(id: &str, f: impl Fn(&mut Conversation)) {
+    mutate_conversation(id, &f);
+    let s = store();
+    s.active_thread.update(|slot| {
+        if let Some(thread) = slot
+            && thread.conversation.id == id
+        {
+            f(&mut thread.conversation);
+        }
+    });
+}
+
+pub fn set_read_many(ids: Vec<String>, read: bool) {
+    if ids.is_empty() {
+        return;
+    }
+    for id in &ids {
+        mutate_conversation_by_id(id, |c| c.unread = !read);
+    }
+    let count = ids.len();
+    spawn_app(async move {
+        match engine::engine().set_read(ids.clone(), read).await {
+            Ok(res) => {
+                if count > 1 {
+                    let verb = if read { "Marked as read" } else { "Marked as unread" };
+                    show_toast(format!("{verb} ({count})"), res.undo, false);
+                }
+            }
+            Err(err) => {
+                for id in &ids {
+                    mutate_conversation_by_id(id, |c| c.unread = read);
+                }
+                show_toast(format!("Read update failed: {err}"), None, true);
+            }
+        }
+    });
+}
+
+pub fn set_starred_many(ids: Vec<String>, starred: bool) {
+    if ids.is_empty() {
+        return;
+    }
+    let s = store();
+    for id in &ids {
+        mutate_conversation_by_id(id, |c| c.starred = starred);
+    }
+    if let Some(mut thread) = s.active_thread.get_untracked()
+        && ids.iter().any(|id| id == &thread.conversation.id)
+    {
+        for m in &mut thread.messages {
+            m.starred = starred;
+        }
+        s.active_thread.set(Some(thread));
+    }
+    let count = ids.len();
+    spawn_app(async move {
+        match engine::engine().set_starred(ids.clone(), starred).await {
+            Ok(res) => {
+                if count > 1 {
+                    let verb = if starred { "Starred" } else { "Unstarred" };
+                    show_toast(format!("{verb} {count} conversations"), res.undo, false);
+                }
+            }
+            Err(err) => {
+                for id in &ids {
+                    mutate_conversation_by_id(id, |c| c.starred = !starred);
+                }
+                show_toast(format!("Star failed: {err}"), None, true);
+            }
+        }
+    });
+}
+
+pub fn set_waiting_many(ids: Vec<String>, waiting: bool) {
+    if ids.is_empty() {
+        return;
+    }
+    for id in &ids {
+        mutate_conversation_by_id(id, |c| c.waiting = waiting);
+    }
+    let count = ids.len();
+    spawn_app(async move {
+        match engine::engine()
+            .tag(ids.clone(), None, Some(waiting), None, None, None)
+            .await
+        {
+            Ok(res) => {
+                let msg = if waiting {
+                    if count == 1 {
+                        "Marked as Waiting on you".to_owned()
+                    } else {
+                        format!("Marked {count} as Waiting on you")
+                    }
+                } else if count == 1 {
+                    "Cleared Waiting on you".to_owned()
+                } else {
+                    format!("Cleared Waiting on you ({count})")
+                };
+                show_toast(msg, res.undo, false);
+            }
+            Err(err) => {
+                for id in &ids {
+                    mutate_conversation_by_id(id, |c| c.waiting = !waiting);
+                }
+                show_toast(format!("Tag update failed: {err}"), None, true);
+            }
+        }
+    });
+}
+
+pub fn archive_many(ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    for id in &ids {
+        remove_conversation_preserving_reader(id);
+    }
+    let count = ids.len();
+    spawn_app(async move {
+        match engine::engine().archive(ids).await {
+            Ok(res) => {
+                let msg = if count == 1 {
+                    "Archived conversation".to_owned()
+                } else {
+                    format!("Archived {count} conversations")
+                };
+                show_toast(msg, res.undo, false);
+            }
+            Err(err) => {
+                reload_mail_list(true);
+                show_toast(format!("Archive failed: {err}"), None, true);
+            }
+        }
+    });
+}
+
+pub fn restore_many(ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    for id in &ids {
+        remove_conversation_preserving_reader(id);
+    }
+    let count = ids.len();
+    spawn_app(async move {
+        match engine::engine().restore(ids).await {
+            Ok(res) => {
+                let msg = if count == 1 {
+                    "Restored to Inbox".to_owned()
+                } else {
+                    format!("Restored {count} conversations to Inbox")
+                };
+                show_toast(msg, res.undo, false);
+            }
+            Err(err) => {
+                reload_mail_list(true);
+                show_toast(format!("Restore failed: {err}"), None, true);
+            }
+        }
+    });
+}
+
+pub fn trash_many(ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    for id in &ids {
+        remove_conversation_preserving_reader(id);
+    }
+    let count = ids.len();
+    spawn_app(async move {
+        match engine::engine().trash(ids, true).await {
+            Ok(res) => {
+                let msg = if count == 1 {
+                    "Moved to Trash".to_owned()
+                } else {
+                    format!("Moved {count} conversations to Trash")
+                };
+                show_toast(msg, res.undo, false);
+            }
+            Err(err) => {
+                reload_mail_list(true);
+                show_toast(format!("Trash failed: {err}"), None, true);
+            }
+        }
+    });
+}
+
+/// Opens Reply / Reply All / Forward for `id`, fetching the thread first if it is not open.
+pub fn open_compose_for_conversation(id: String, mode: ReplyMode) {
+    if let Some(thread) = store().active_thread.get_untracked()
+        && thread.conversation.id == id
+    {
+        match mode {
+            ReplyMode::Reply => open_compose_reply(&thread, false),
+            ReplyMode::ReplyAll => open_compose_reply(&thread, true),
+            ReplyMode::Forward => open_compose_forward(&thread),
+        }
+        return;
+    }
+    spawn_app(async move {
+        match engine::engine().show(id, 200_000, false).await {
+            Ok(thread) => match mode {
+                ReplyMode::Reply => open_compose_reply(&thread, false),
+                ReplyMode::ReplyAll => open_compose_reply(&thread, true),
+                ReplyMode::Forward => open_compose_forward(&thread),
+            },
+            Err(err) => show_toast(format!("Failed to load thread: {err}"), None, true),
+        }
+    });
+}
+
 pub fn run_search(query: String) {
     let s = store();
     let trimmed = query.trim().to_owned();
@@ -1556,6 +1807,27 @@ pub fn set_choice_setting(key: String, text: String) {
         {
             Ok(_) => load_settings(),
             Err(err) => show_toast(format!("Setting failed: {err}"), None, true),
+        }
+    });
+}
+
+pub fn set_number_setting(key: String, value: i64) {
+    spawn_app(async move {
+        match engine::engine()
+            .set_setting(key, SettingValue::Number { value })
+            .await
+        {
+            Ok(_) => load_settings(),
+            Err(err) => show_toast(format!("Setting failed: {err}"), None, true),
+        }
+    });
+}
+
+pub fn reset_setting(key: String) {
+    spawn_app(async move {
+        match engine::engine().reset_setting(key).await {
+            Ok(_) => load_settings(),
+            Err(err) => show_toast(format!("Setting reset failed: {err}"), None, true),
         }
     });
 }

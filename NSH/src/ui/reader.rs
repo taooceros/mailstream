@@ -18,12 +18,11 @@ use nsh_base::input;
 use nsh_core::prelude::*;
 use nsh_core::web_resource::WebResource;
 use crate::design::{
-    Colors, adaptive, avatar_circle, format_bytes, icon, icon_button, icons, island_shadow,
-    pill_button, tag_chip,
+    Colors, adaptive, format_bytes, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
 };
-use crate::engine::{Address, Attachment, InlineParts, MailWebView, Message, Thread};
+use crate::engine::{self, Address, Attachment, InlineParts, MailWebView, Message, Thread};
 use crate::store;
-use crate::ui::invitation;
+use crate::ui::{avatars, invitation, tags};
 
 const ICON_DOWNLOAD: &str = include_str!("../../../GPUI/assets/icons/download.svg");
 const ICON_HIDE_IMAGE: &str = include_str!("../../../GPUI/assets/icons/hide_image.svg");
@@ -44,7 +43,7 @@ pub fn reader_island() -> impl IntoElement {
 
     view()
         .flex_1()
-        .min_w(px(420.0))
+        .min_w(px(380.0))
         .rounded(px(14.0))
         .bg(Colors::background())
         .border_1()
@@ -102,7 +101,10 @@ fn thread_view(thread: Thread) -> View {
     let id_trash = id.clone();
     let id_read = id.clone();
     let id_wait = id.clone();
-
+    let id_tag = id.clone();
+    let id_tag_btn = id.clone();
+    let category = thread.conversation.category;
+    let topic_labels = thread.conversation.labels.clone();
     let starred = thread.messages.iter().any(|m| m.starred);
     let is_waiting = s.conversations.with_untracked(|list| {
         list.iter()
@@ -298,7 +300,7 @@ fn thread_view(thread: Thread) -> View {
                                         .flex_row()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(6.0))
                                         .when(is_waiting, |v| {
                                             v.child(tag_chip(
                                                 "Waiting on you",
@@ -325,7 +327,109 @@ fn thread_view(thread: Thread) -> View {
                                             account_label,
                                             Colors::chip(),
                                             Colors::muted(),
-                                        )),
+                                        ))
+                                        .when_some(category, |v, cat| {
+                                            let cid = id_tag.clone();
+                                            let accent = tags::category_accent(cat);
+                                            v.child(
+                                                view()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(Colors::chip())
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .cursor(Cursor::Pointer)
+                                                    .test_id("reader-category-chip")
+                                                    .hover(|st| st.bg(Colors::hover()))
+                                                    .on_press(move |e: &PressEvent| {
+                                                        tags::open_for(
+                                                            vec![cid.clone()],
+                                                            Some((
+                                                                e.page_position.x.0,
+                                                                e.page_position.y.0,
+                                                            )),
+                                                        );
+                                                    })
+                                                    .child(icon(
+                                                        tags::category_icon(cat),
+                                                        11.5,
+                                                        accent,
+                                                    ))
+                                                    .child(
+                                                        text(engine::category_label(cat))
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Colors::text()),
+                                                    ),
+                                            )
+                                        })
+                                        .child(topic_labels.into_iter().map(move |topic| {
+                                            let cid = id_tag.clone();
+                                            let dot = tags::topic_color(&topic);
+                                            view()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(Colors::chip())
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .cursor(Cursor::Pointer)
+                                                .hover(|st| st.bg(Colors::hover()))
+                                                .on_press(move |e: &PressEvent| {
+                                                    tags::open_for(
+                                                        vec![cid.clone()],
+                                                        Some((
+                                                            e.page_position.x.0,
+                                                            e.page_position.y.0,
+                                                        )),
+                                                    );
+                                                })
+                                                .child(
+                                                    view()
+                                                        .w(px(5.5))
+                                                        .h(px(5.5))
+                                                        .rounded_full()
+                                                        .bg(dot),
+                                                )
+                                                .child(
+                                                    text(topic)
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Colors::muted()),
+                                                )
+                                        }))
+                                        .child(
+                                            view()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(Colors::chip())
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .cursor(Cursor::Pointer)
+                                                .test_id("reader-tag-button")
+                                                .hover(|st| st.bg(Colors::hover()))
+                                                .on_press(move |e: &PressEvent| {
+                                                    tags::open_for(
+                                                        vec![id_tag_btn.clone()],
+                                                        Some((
+                                                            e.page_position.x.0,
+                                                            e.page_position.y.0,
+                                                        )),
+                                                    );
+                                                })
+                                                .child(icon(icons::LABEL, 11.5, Colors::muted()))
+                                                .child(
+                                                    text("Tag…")
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(Colors::muted()),
+                                                ),
+                                        ),
                                 ),
                         )
                         // Remote images bar (shown only when remote content is blocked)
@@ -522,7 +626,7 @@ fn message_card(
                 .flex_row()
                 .gap(px(10.0))
                 .test_id(&format!("message-header-{msg_id}"))
-                .child(avatar_circle(initials.clone(), slot, 32.0))
+                .child(avatars::avatar(&sender_email, &initials, slot, 32.0))
                 .child(header_meta)
                 .child(
                     view()
@@ -673,8 +777,9 @@ fn chat_log_message(
                     })
                     .into_element()
             }))
+            .into_element()
     } else {
-        avatar_circle(initials, slot, 32.0)
+        avatars::avatar(&sender.email, &initials, slot, 32.0).into_element()
     };
 
     let mut gutter = view().w(px(40.0)).flex_shrink_0().flex_row();

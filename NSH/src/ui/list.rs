@@ -1,35 +1,631 @@
-//! Virtualized conversation list island modeled 1:1 on `GPUI/src/ui/list.rs` and `toolbar.rs`:
-//! full-height warm tray island with floating `[Refresh | Compose]` capsule, embedded search bar,
-//! high-density two-line rows with hairline separators, lifted hover/selected states, floating
-//! hover action capsule, and a layered Smart Bundle overlay keeping the inbox list mounted beneath.
+//! Virtualized conversation list island modeled 1:1 on `GPUI/src/ui/list.rs`, `toolbar.rs`,
+//! `split.rs`, and `state/selection.rs`:
+//! full-height warm tray island with floating `[Refresh | Compose]` capsule (or bulk selection
+//! action bar when conversations are multi-selected), embedded search bar, account connection
+//! notice, high-density two-line rows with real avatars, clickable topic chips, row right-click
+//! menus, keyboard focus cursor, layered Smart Bundle overlay, and draggable split resize handle.
+
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use nsh_base::input;
+use nsh_core::keymap::Modifiers;
 use nsh_core::prelude::*;
 
 use crate::design::{
-    Colors, avatar_circle, card_shadow, icon, icon_button, icons, island_shadow, tag_chip,
+    Colors, card_shadow, icon, icon_button, icons, island_shadow, tag_chip,
 };
-use crate::engine::{self, Category, Conversation};
-use crate::store::{self, MailListRow};
+use crate::engine::{self, Category, Conversation, SettingEntry, SettingValue};
+use crate::store::{self, MailListRow, MailboxTarget};
 use crate::ui::sidebar::account_dot_color;
 use crate::swipe;
+use crate::ui::{avatars, menu, tags};
 
-fn bundle_icon(category: Category) -> &'static str {
-    match category {
-        Category::Notification => icons::NOTIFICATIONS,
-        Category::Newsletter => icons::NEWSPAPER,
-        Category::Invitation => icons::CALENDAR,
-        Category::People => icons::PERSON,
+const LIST_WIDTH_KEY: &str = "gpui.listWidth";
+pub const SPLIT_GAP: f32 = 10.0;
+pub const MIN_LIST_WIDTH: f32 = 300.0;
+pub const MIN_DETAIL_WIDTH: f32 = 380.0;
+const GRIP_WIDTH: f32 = 4.0;
+const GRIP_HEIGHT: f32 = 36.0;
+
+#[derive(Clone, Copy)]
+struct WidthShares {
+    default: f32,
+    least: f32,
+    most: f32,
+}
+
+fn list_width_shares() -> WidthShares {
+    static SHARES: LazyLock<WidthShares> = LazyLock::new(|| {
+        let defaults: Vec<SettingEntry> = mailstream::setting_defaults();
+        if let Some(entry) = defaults.iter().find(|e| e.key == LIST_WIDTH_KEY)
+            && let SettingValue::Number { value } = entry.default_value
+        {
+            let default = value as f32 / 1000.0;
+            let least = entry.minimum.unwrap_or(100) as f32 / 1000.0;
+            let most = entry.maximum.unwrap_or(900) as f32 / 1000.0;
+            return WidthShares {
+                default,
+                least,
+                most,
+            };
+        }
+        WidthShares {
+            default: 0.40,
+            least: 0.15,
+            most: 0.85,
+        }
+    });
+    *SHARES
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectionScope {
+    mailbox: MailboxTarget,
+    bundle: Option<Category>,
+    search_active: bool,
+}
+
+fn current_scope() -> SelectionScope {
+    let s = store::store();
+    SelectionScope {
+        mailbox: s.mailbox.get_untracked(),
+        bundle: s.open_bundle.get_untracked(),
+        search_active: s.search_active.get_untracked(),
     }
 }
 
-fn bundle_accent(category: Category) -> AdaptiveColor {
-    match category {
-        Category::Notification => Colors::accent(),
-        Category::Newsletter => Colors::star(),
-        Category::Invitation => Colors::waiting(),
-        Category::People => Colors::glyph(),
+fn current_scope_tracked() -> SelectionScope {
+    let s = store::store();
+    SelectionScope {
+        mailbox: s.mailbox.get(),
+        bundle: s.open_bundle.get(),
+        search_active: s.search_active.get(),
     }
+}
+
+/// Multi-selection state matching `GPUI/src/state/selection.rs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    scope: Option<SelectionScope>,
+    ids: HashSet<String>,
+    anchor: Option<String>,
+    base: HashSet<String>,
+}
+
+impl Selection {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// ⌘-click on `id`: toggles membership; the first ⌘-click also keeps `current`.
+    pub fn toggle(&mut self, id: &str, current: Option<&str>) {
+        if self.ids.is_empty()
+            && let Some(curr) = current.filter(|curr| *curr != id && !is_bundle_key(curr))
+        {
+            self.ids.insert(curr.to_owned());
+        }
+        if !self.ids.remove(id) {
+            self.ids.insert(id.to_owned());
+        }
+        self.anchor = Some(id.to_owned());
+        self.base = self.ids.clone();
+    }
+
+    /// ⇧-click or ⇧↑/↓ to `to`: selects the contiguous run from anchor (else `current`, else `to`).
+    pub fn extend(&mut self, to: &str, current: Option<&str>, lines: &[String]) {
+        if self
+            .anchor
+            .as_ref()
+            .is_none_or(|anchor| !lines.contains(anchor))
+        {
+            let seed = current
+                .filter(|c| lines.iter().any(|l| l == c))
+                .unwrap_or(to)
+                .to_owned();
+            self.anchor = Some(seed);
+            self.base = HashSet::new();
+        }
+        let anchor = self.anchor.as_deref().unwrap_or(to);
+        let (Some(from), Some(until)) = (
+            lines.iter().position(|l| l == anchor),
+            lines.iter().position(|l| l == to),
+        ) else {
+            return;
+        };
+        let run = &lines[from.min(until)..=from.max(until)];
+        self.ids = self
+            .base
+            .iter()
+            .cloned()
+            .chain(run.iter().cloned())
+            .collect();
+    }
+
+    pub fn select_all(&mut self, lines: &[String]) {
+        self.ids = lines.iter().cloned().collect();
+        self.base = self.ids.clone();
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.base.clear();
+        self.anchor = None;
+    }
+
+    pub fn retain(&mut self, lines: &[String]) {
+        let listed: HashSet<&str> = lines.iter().map(String::as_str).collect();
+        self.ids.retain(|id| listed.contains(id.as_str()));
+        self.base.retain(|id| listed.contains(id.as_str()));
+        if self
+            .anchor
+            .as_deref()
+            .is_some_and(|anchor| !listed.contains(anchor))
+        {
+            self.anchor = None;
+        }
+    }
+}
+
+fn is_bundle_key(id: &str) -> bool {
+    id.starts_with("bundle:")
+}
+
+fn bundle_key(category: Category) -> String {
+    format!("bundle:{category:?}")
+}
+
+fn parse_bundle_key(key: &str) -> Option<Category> {
+    match key {
+        "bundle:Notification" => Some(Category::Notification),
+        "bundle:Newsletter" => Some(Category::Newsletter),
+        "bundle:Invitation" => Some(Category::Invitation),
+        "bundle:People" => Some(Category::People),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct ListUiState {
+    selection: Signal<Selection>,
+    focused_id: Signal<Option<String>>,
+    search_input_ref: Signal<Option<ElementRef>>,
+    dismissed_notice: Signal<Option<String>>,
+    split_share: Signal<f32>,
+    split_loaded: Signal<bool>,
+    split_dragging: Signal<bool>,
+    split_drag_start: Signal<Option<(f32, f32)>>,
+}
+
+impl Default for ListUiState {
+    fn default() -> Self {
+        Self {
+            selection: signal(Selection::default()),
+            focused_id: signal(None),
+            search_input_ref: signal(None),
+            dismissed_notice: signal(None),
+            split_share: signal(list_width_shares().default),
+            split_loaded: signal(false),
+            split_dragging: signal(false),
+            split_drag_start: signal(None),
+        }
+    }
+}
+
+fn ui_state() -> ListUiState {
+    global::<ListUiState>().get_untracked()
+}
+
+/// Visible selectable conversation IDs in order for the active list or open Smart Bundle.
+fn visible_conversation_ids() -> Vec<String> {
+    let s = store::store();
+    if let Some(cat) = s.open_bundle.get_untracked() {
+        return s
+            .conversations
+            .with_untracked(|list| {
+                list.iter()
+                    .filter(|c| c.bundle() == Some(cat))
+                    .map(|c| c.id.clone())
+                    .collect()
+            });
+    }
+    store::build_mail_rows()
+        .into_iter()
+        .filter_map(|row| match row {
+            MailListRow::Conversation(c) => Some(c.id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// All navigable row keys in order (bundles + conversations) for `j`/`k` keyboard navigation.
+fn navigable_row_ids() -> Vec<String> {
+    let s = store::store();
+    if let Some(cat) = s.open_bundle.get_untracked() {
+        return s.conversations.with_untracked(|list| {
+            list.iter()
+                .filter(|c| c.bundle() == Some(cat))
+                .map(|c| c.id.clone())
+                .collect()
+        });
+    }
+    store::build_mail_rows()
+        .into_iter()
+        .filter_map(|row| match row {
+            MailListRow::Bundle { category, .. } => Some(bundle_key(category)),
+            MailListRow::Conversation(c) => Some(c.id),
+            MailListRow::SectionHeader { .. } => None,
+        })
+        .collect()
+}
+
+fn active_selection_count_tracked() -> usize {
+    let scope = current_scope_tracked();
+    ui_state().selection.with(|sel| {
+        if sel.scope.as_ref() == Some(&scope) {
+            sel.len()
+        } else {
+            0
+        }
+    })
+}
+
+/// Whether `id` is currently part of the active multi-selection.
+pub fn is_multi_selected(id: &str) -> bool {
+    let scope = current_scope();
+    ui_state()
+        .selection
+        .with_untracked(|sel| sel.scope.as_ref() == Some(&scope) && sel.contains(id))
+}
+
+fn is_multi_selected_tracked(id: &str) -> bool {
+    let scope = current_scope_tracked();
+    ui_state()
+        .selection
+        .with(|sel| sel.scope.as_ref() == Some(&scope) && sel.contains(id))
+}
+
+/// Selected conversation IDs in display order (empty when no multi-selection is active).
+pub fn selected_ids() -> Vec<String> {
+    let scope = current_scope();
+    let visible = visible_conversation_ids();
+    ui_state().selection.with_untracked(|sel| {
+        if sel.scope.as_ref() != Some(&scope) || sel.is_empty() {
+            return Vec::new();
+        }
+        visible
+            .into_iter()
+            .filter(|id| sel.contains(id))
+            .collect()
+    })
+}
+
+fn selected_ids_tracked() -> Vec<String> {
+    let scope = current_scope_tracked();
+    let s = store::store();
+    let visible: Vec<String> = if let Some(cat) = s.open_bundle.get() {
+        s.conversations
+            .get()
+            .into_iter()
+            .filter(|c| c.bundle() == Some(cat))
+            .map(|c| c.id)
+            .collect()
+    } else {
+        store::build_mail_rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                MailListRow::Conversation(c) => Some(c.id),
+                _ => None,
+            })
+            .collect()
+    };
+    ui_state().selection.with(|sel| {
+        if sel.scope.as_ref() != Some(&scope) || sel.is_empty() {
+            return Vec::new();
+        }
+        visible
+            .into_iter()
+            .filter(|id| sel.contains(id))
+            .collect()
+    })
+}
+
+/// Clears any active multi-selection; returns `true` if something was cleared.
+pub fn clear_selection() -> bool {
+    let st = ui_state();
+    let had = st.selection.with_untracked(|sel| !sel.is_empty());
+    if had {
+        st.selection.update(Selection::clear);
+    }
+    had
+}
+
+/// Selects every conversation in the active list or open bundle (`⌘A`).
+pub fn select_all_visible() {
+    let lines = visible_conversation_ids();
+    if lines.is_empty() {
+        return;
+    }
+    let scope = current_scope();
+    ui_state().selection.update(|sel| {
+        sel.scope = Some(scope);
+        sel.select_all(&lines);
+    });
+}
+
+/// Toggles multi-selection on `id` directly (used by avatar tap / ⌘-click).
+pub fn toggle_row_selection(id: &str) {
+    if is_bundle_key(id) {
+        return;
+    }
+    let scope = current_scope();
+    let st = ui_state();
+    let current = st
+        .focused_id
+        .get_untracked()
+        .or_else(|| store::store().selected_id.get_untracked());
+    let lines = visible_conversation_ids();
+    st.selection.update(|sel| {
+        if sel.scope.as_ref() != Some(&scope) {
+            *sel = Selection {
+                scope: Some(scope),
+                ..Selection::default()
+            };
+        }
+        sel.retain(&lines);
+        sel.toggle(id, current.as_deref());
+    });
+    st.focused_id.set(Some(id.to_owned()));
+}
+
+fn handle_row_press(id: &str, modifiers: Modifiers) {
+    blur_search();
+    let secondary = modifiers.cmd || modifiers.ctrl;
+    let picking = secondary || modifiers.shift;
+    let st = ui_state();
+    if !picking {
+        st.selection.update(Selection::clear);
+        st.focused_id.set(Some(id.to_owned()));
+        store::select_conversation(id.to_owned());
+        return;
+    }
+
+    let scope = current_scope();
+    let lines = visible_conversation_ids();
+    let current = st
+        .focused_id
+        .get_untracked()
+        .or_else(|| store::store().selected_id.get_untracked())
+        .filter(|c| lines.contains(c));
+
+    st.selection.update(|sel| {
+        if sel.scope.as_ref() != Some(&scope) {
+            *sel = Selection {
+                scope: Some(scope),
+                ..Selection::default()
+            };
+        }
+        sel.retain(&lines);
+        if modifiers.shift {
+            sel.extend(id, current.as_deref(), &lines);
+        } else {
+            sel.toggle(id, current.as_deref());
+        }
+    });
+    st.focused_id.set(Some(id.to_owned()));
+}
+
+/// Moves the keyboard cursor by `delta` (`+1` for `j`/`down`, `-1` for `k`/`up`).
+/// When `extend_selection` is true (`⇧↓`/`⇧↑`), extends the multi-selection range.
+pub fn move_focus(delta: isize, extend_selection: bool) {
+    let st = ui_state();
+    let lines = if extend_selection {
+        visible_conversation_ids()
+    } else {
+        navigable_row_ids()
+    };
+    if lines.is_empty() {
+        return;
+    }
+
+    let current = st
+        .focused_id
+        .get_untracked()
+        .or_else(|| store::store().selected_id.get_untracked());
+
+    let next_idx = match current.as_deref().and_then(|c| lines.iter().position(|id| id == c)) {
+        Some(pos) => (pos as isize + delta).clamp(0, (lines.len() - 1) as isize) as usize,
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                lines.len() - 1
+            }
+        }
+    };
+    let next_id = lines[next_idx].clone();
+
+    if extend_selection {
+        let scope = current_scope();
+        st.selection.update(|sel| {
+            if sel.scope.as_ref() != Some(&scope) {
+                *sel = Selection {
+                    scope: Some(scope),
+                    ..Selection::default()
+                };
+            }
+            sel.extend(&next_id, current.as_deref(), &lines);
+        });
+    } else {
+        st.selection.update(Selection::clear);
+    }
+
+    st.focused_id.set(Some(next_id));
+}
+
+/// Opens the currently focused conversation or Smart Bundle (`Enter` / `o`).
+pub fn open_focused() {
+    let st = ui_state();
+    let target = st
+        .focused_id
+        .get_untracked()
+        .or_else(|| store::store().selected_id.get_untracked())
+        .or_else(|| navigable_row_ids().into_iter().next());
+    let Some(id) = target else {
+        return;
+    };
+    st.focused_id.set(Some(id.clone()));
+    if let Some(cat) = parse_bundle_key(&id) {
+        store::open_bundle(cat);
+    } else {
+        st.selection.update(Selection::clear);
+        store::select_conversation(id);
+    }
+}
+
+/// Conversation IDs targeted by a keyboard shortcut: multi-selection if non-empty, else focused or
+/// open conversation.
+pub fn action_target_ids() -> Vec<String> {
+    let picked = selected_ids();
+    if !picked.is_empty() {
+        return picked;
+    }
+    let st = ui_state();
+    let candidate = st
+        .focused_id
+        .get_untracked()
+        .filter(|id| !is_bundle_key(id))
+        .or_else(|| store::store().selected_id.get_untracked());
+    candidate.into_iter().collect()
+}
+
+/// Focuses the mail list search input (`/` shortcut).
+pub fn focus_search() {
+    if let Some(r) = ui_state().search_input_ref.get_untracked() {
+        r.focus();
+    }
+}
+
+/// Removes keyboard focus from the search input so mail-list shortcuts resume immediately.
+pub fn blur_search() {
+    if let Some(r) = ui_state().search_input_ref.get_untracked() {
+        r.blur();
+    }
+}
+
+/// Computes the clamped mail list width in split mode given available `mail_width` beside sidebar.
+pub fn split_list_width(mail_width: f32) -> f32 {
+    let st = ui_state();
+    // Synchronize once from persisted `gpui.listWidth` setting when settings arrive.
+    if !st.split_loaded.get_untracked()
+        && let Some(SettingEntry {
+            value: SettingValue::Number { value },
+            ..
+        }) = store::setting_entry(LIST_WIDTH_KEY)
+    {
+        let shares = list_width_shares();
+        st.split_share
+            .set((value as f32 / 1000.0).clamp(shares.least, shares.most));
+        st.split_loaded.set(true);
+    }
+
+    let share = st.split_share.get();
+    let max_list = MIN_LIST_WIDTH.max(mail_width - SPLIT_GAP - MIN_DETAIL_WIDTH);
+    (share * mail_width).clamp(MIN_LIST_WIDTH, max_list)
+}
+
+/// Resets the split width back to engine default and persists the reset.
+pub fn reset_split_width() {
+    let shares = list_width_shares();
+    ui_state().split_share.set(shares.default);
+    store::reset_setting(LIST_WIDTH_KEY.to_owned());
+}
+
+/// Draggable split divider between the mail list and reading pane (`GPUI/src/split.rs`).
+pub fn split_handle(mail_width_fn: impl Fn() -> f32 + Copy + 'static) -> View {
+    let st = ui_state();
+    let hovered = signal(false);
+
+    view()
+        .w(px(SPLIT_GAP))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ColResize)
+        .test_id("list-split")
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .on_press(move |e: &PressEvent| {
+            if e.clicks >= 2 {
+                reset_split_width();
+            }
+        })
+        .claim_touches(TouchClaim::on_start())
+        .on_responder_grant(move |e: &ResponderEvent| {
+            let mail_w = mail_width_fn();
+            let cur_w = split_list_width(mail_w);
+            st.split_dragging.set(true);
+            st.split_drag_start.set(Some((cur_w, e.page.x.0)));
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            let Some((start_w, start_x)) = st.split_drag_start.get_untracked() else {
+                return;
+            };
+            let mail_w = mail_width_fn();
+            if mail_w <= 1.0 {
+                return;
+            }
+            let shares = list_width_shares();
+            let max_list = MIN_LIST_WIDTH.max(mail_w - SPLIT_GAP - MIN_DETAIL_WIDTH);
+            let next_w = (start_w + (e.page.x.0 - start_x)).clamp(MIN_LIST_WIDTH, max_list);
+            let next_share = (next_w / mail_w).clamp(shares.least, shares.most);
+            st.split_share.set(next_share);
+        })
+        .on_responder_release(move |_: &ResponderEvent| {
+            if st.split_dragging.get_untracked() {
+                st.split_dragging.set(false);
+                st.split_drag_start.set(None);
+                st.split_loaded.set(true);
+                let thousandths = (st.split_share.get_untracked() * 1000.0).round() as i64;
+                store::set_number_setting(LIST_WIDTH_KEY.to_owned(), thousandths);
+            }
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            st.split_dragging.set(false);
+            st.split_drag_start.set(None);
+        })
+        .child(dynamic(move || {
+            let dragging = st.split_dragging.get();
+            let hover = hovered.get();
+            if !dragging && !hover {
+                return None;
+            }
+            let opacity = if dragging { 0.85 } else { 0.42 };
+            Some(
+                view()
+                    .w(px(GRIP_WIDTH))
+                    .h(px(GRIP_HEIGHT))
+                    .rounded_full()
+                    .bg(Colors::muted().opacity(opacity)),
+            )
+        }))
+}
+
+
+fn bundle_icon(category: Category) -> &'static str {
+    tags::category_icon(category)
+}
+
+fn bundle_accent(category: Category) -> AdaptiveColor {
+    tags::category_accent(category)
 }
 
 /// Main mail list island (full window height, with Smart Bundle overlay layer above it).
@@ -39,7 +635,7 @@ pub fn mail_list_island() -> impl IntoElement {
 
     view()
         .flex_1()
-        .min_w(px(340.0))
+        .min_w(px(MIN_LIST_WIDTH))
         .rounded(px(14.0))
         .bg(Colors::tray())
         .border_1()
@@ -55,11 +651,21 @@ pub fn mail_list_island() -> impl IntoElement {
                 move || s.search_active.get() && s.open_bundle.get().is_none(),
                 || 420.0,
                 false,
-                store::clear_search,
+                || {
+                    blur_search();
+                    store::clear_search();
+                },
                 view()
                     .flex_1()
-                    .child(list_header())
+                    .child(dynamic(move || {
+                        if active_selection_count_tracked() > 0 && s.open_bundle.get().is_none() {
+                            selection_bar().into_element()
+                        } else {
+                            list_header().into_element()
+                        }
+                    }))
                     .child(search_bar())
+                    .child(account_notice_banner())
                     .child(
                     view().flex_1().child(dynamic(move || {
                         let loading = s.loading_list.get();
@@ -108,6 +714,310 @@ pub fn mail_list_island() -> impl IntoElement {
         .child(dynamic(move || s.open_bundle.get().map(bundle_layer)))
 }
 
+/// Bulk action bar shown in place of the title row when conversations are multi-selected.
+fn selection_bar() -> View {
+    let picked_ids = selected_ids_tracked();
+    let picked: Vec<Conversation> = picked_ids
+        .iter()
+        .filter_map(|id| store::find_conversation(id))
+        .collect();
+    let count = picked.len();
+    let any_unread = picked.iter().any(|c| c.unread);
+    let all_starred = !picked.is_empty() && picked.iter().all(|c| c.starred);
+    let waitable: Vec<String> = picked
+        .iter()
+        .filter(|c| c.can_mark_waiting())
+        .map(|c| c.id.clone())
+        .collect();
+    let any_waiting = picked
+        .iter()
+        .filter(|c| c.can_mark_waiting())
+        .any(|c| c.waiting);
+    let archivable: Vec<String> = picked
+        .iter()
+        .filter(|c| c.can_archive())
+        .map(|c| c.id.clone())
+        .collect();
+    let restorable: Vec<String> = picked
+        .iter()
+        .filter(|c| c.can_restore())
+        .map(|c| c.id.clone())
+        .collect();
+
+    let ids_read = picked_ids.clone();
+    let ids_star = picked_ids.clone();
+    let ids_tag = picked_ids.clone();
+    let ids_trash = picked_ids;
+
+    view()
+        .h(px(50.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .window_drag(true)
+        .test_id("selection-bar")
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .window_drag(false)
+                .child(
+                    view()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .items_center()
+                        .justify_center()
+                        .cursor(Cursor::Pointer)
+                        .test_id("selection-clear")
+                        .label("Clear Selection")
+                        .role(AccessibilityRole::Button)
+                        .hover(|st| st.bg(Colors::hover()))
+                        .on_press(|| {
+                            clear_selection();
+                        })
+                        .child(icon(icons::CLOSE, 16.0, Colors::glyph())),
+                )
+                .child(
+                    text(format!("{count} selected"))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(Colors::text())
+                        .number_of_lines(1),
+                ),
+        )
+        .child(
+            view()
+                .h(px(34.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(Colors::capsule())
+                .border_1()
+                .border_color(Colors::card_border())
+                .shadow(card_shadow())
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .window_drag(false)
+                .child(bar_icon(
+                    "selection-read",
+                    if any_unread {
+                        icons::MARK_READ
+                    } else {
+                        icons::MARK_UNREAD
+                    },
+                    Colors::glyph(),
+                    if any_unread {
+                        "Mark as Read"
+                    } else {
+                        "Mark as Unread"
+                    },
+                    move || store::set_read_many(ids_read.clone(), any_unread),
+                ))
+                .child(bar_icon(
+                    "selection-star",
+                    if all_starred {
+                        icons::STAR_FILL
+                    } else {
+                        icons::STAR
+                    },
+                    if all_starred {
+                        Colors::star()
+                    } else {
+                        Colors::glyph()
+                    },
+                    if all_starred { "Unstar" } else { "Star" },
+                    move || store::set_starred_many(ids_star.clone(), !all_starred),
+                ))
+                .when(!waitable.is_empty(), |v| {
+                    let wait_ids = waitable.clone();
+                    v.child(bar_icon(
+                        "selection-waiting",
+                        if any_waiting {
+                            icons::CHECK_CIRCLE
+                        } else {
+                            icons::SCHEDULE
+                        },
+                        if any_waiting {
+                            Colors::waiting()
+                        } else {
+                            Colors::glyph()
+                        },
+                        if any_waiting {
+                            "Resolve"
+                        } else {
+                            "Mark as Waiting on You"
+                        },
+                        move || store::set_waiting_many(wait_ids.clone(), !any_waiting),
+                    ))
+                })
+                .child(bar_icon(
+                    "selection-tag",
+                    icons::LABEL,
+                    Colors::glyph(),
+                    "Tag…",
+                    move || tags::open_for(ids_tag.clone(), None),
+                ))
+                .when(!archivable.is_empty(), |v| {
+                    let ids = archivable.clone();
+                    v.child(bar_icon(
+                        "selection-archive",
+                        icons::ARCHIVE,
+                        Colors::glyph(),
+                        "Archive",
+                        move || {
+                            clear_selection();
+                            store::archive_many(ids.clone());
+                        },
+                    ))
+                })
+                .when(archivable.is_empty() && !restorable.is_empty(), |v| {
+                    let ids = restorable.clone();
+                    v.child(bar_icon(
+                        "selection-restore",
+                        icons::MOVE_INBOX,
+                        Colors::glyph(),
+                        "Move to Inbox",
+                        move || {
+                            clear_selection();
+                            store::restore_many(ids.clone());
+                        },
+                    ))
+                })
+                .child(bar_icon(
+                    "selection-trash",
+                    icons::DELETE,
+                    Colors::danger(),
+                    "Move to Trash",
+                    move || {
+                        clear_selection();
+                        store::trash_many(ids_trash.clone());
+                    },
+                )),
+        )
+}
+
+fn bar_icon(
+    tid: &'static str,
+    svg_raw: &'static str,
+    tint: AdaptiveColor,
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> View {
+    view()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .test_id(tid)
+        .label(label)
+        .role(AccessibilityRole::Button)
+        .hover(|st| st.bg(Colors::hover()))
+        .active(|st| st.bg(Colors::pressed()))
+        .on_press(on_press)
+        .child(icon(svg_raw, 15.5, tint))
+}
+
+/// Account connection problem banner (matching `GPUI/src/ui/list.rs::render_account_notice`).
+fn account_notice_banner() -> impl IntoElement {
+    let s = store::store();
+    let st = ui_state();
+
+    dynamic(move || {
+        let status = s.status.get()?;
+        let target = s.mailbox.get();
+        let failing: Vec<(String, String)> = status
+            .accounts
+            .iter()
+            .filter(|acc| match &target {
+                MailboxTarget::AccountFolder { account, .. } => *account == acc.id,
+                MailboxTarget::Unified(_) => true,
+            })
+            .filter_map(|acc| {
+                let prob = acc.problem.as_ref()?;
+                let name = if acc.label.is_empty() {
+                    acc.id.clone()
+                } else {
+                    acc.label.clone()
+                };
+                Some((name, prob.clone()))
+            })
+            .collect();
+
+        let (name, problem) = failing.first()?;
+        let msg = if failing.len() == 1 {
+            format!("{name} can't connect: {problem}")
+        } else {
+            format!("{} accounts can't connect", failing.len())
+        };
+        if st.dismissed_notice.get().as_deref() == Some(msg.as_str()) {
+            return None;
+        }
+        let dismiss_msg = msg.clone();
+
+        Some(
+            view()
+                .px(px(12.0))
+                .pb(px(8.0))
+                .child(
+                    view()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(9.0))
+                        .bg(Colors::danger_fill())
+                        .border_1()
+                        .border_color(Colors::danger().opacity(0.35))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .test_id("account-notice")
+                        .child(icon(icons::REPORT, 14.0, Colors::danger()))
+                        .child(
+                            text(msg)
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(Colors::text())
+                                .number_of_lines(1),
+                        )
+                        .child(
+                            view()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .cursor(Cursor::Pointer)
+                                .hover(|st| st.bg(Colors::hover()))
+                                .on_press(store::refresh_all)
+                                .child(
+                                    text("Try Again")
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Colors::accent()),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .cursor(Cursor::Pointer)
+                                .hover(|st| st.bg(Colors::hover()))
+                                .on_press(move || {
+                                    st.dismissed_notice.set(Some(dismiss_msg.clone()))
+                                })
+                                .child(icon(icons::CLOSE, 12.0, Colors::muted())),
+                        ),
+                ),
+        )
+    })
+}
+
 /// GPUI-style island title row: draggable top band, mailbox title + unread count, and a floating
 /// capsule holding Refresh and Compose.
 fn list_header() -> View {
@@ -133,7 +1043,10 @@ fn list_header() -> View {
                             18.0,
                             Colors::glyph(),
                             "Back",
-                            store::clear_search,
+                            || {
+                                blur_search();
+                                store::clear_search();
+                            },
                         ))
                     } else if window().width.0 > 0.0 && window().width.0 < swipe::COMPACT_WIDTH {
                         Some(icon_button(
@@ -227,6 +1140,8 @@ fn list_header() -> View {
 
 fn search_bar() -> View {
     let s = store::store();
+    let input_handle = element_ref();
+    ui_state().search_input_ref.set(Some(input_handle));
 
     view()
         .px(px(12.0))
@@ -245,6 +1160,7 @@ fn search_bar() -> View {
                 .child(icon(icons::SEARCH, 15.0, Colors::muted()))
                 .child(
                     input()
+                        .element_ref(&input_handle)
                         .flex_1()
                         .h(px(28.0))
                         .text_size(px(12.5))
@@ -264,7 +1180,10 @@ fn search_bar() -> View {
                             14.0,
                             Colors::muted(),
                             "Clear search",
-                            store::clear_search,
+                            || {
+                                blur_search();
+                                store::clear_search();
+                            },
                         )
                     })
                 })),
@@ -354,22 +1273,44 @@ fn bundle_row(
     latest_when: String,
     rule: bool,
 ) -> View {
+    let st = ui_state();
     let accent = bundle_accent(category);
     let label = engine::category_label(category);
+    let bkey = bundle_key(category);
+    let bkey_bg = bkey.clone();
+    let bkey_border = bkey.clone();
 
     view()
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(10.0))
+        .border_1()
         .relative()
         .flex_row()
         .items_center()
         .gap(px(10.0))
         .cursor(Cursor::Pointer)
         .test_id(&format!("bundle-{}", label.to_lowercase()))
+        .bg(move || {
+            if st.focused_id.get().as_deref() == Some(bkey_bg.as_str()) {
+                Colors::selected_card()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .border_color(move || {
+            if st.focused_id.get().as_deref() == Some(bkey_border.as_str()) {
+                Colors::selected_rim()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
         .hover(|st| st.bg(Colors::half_lifted()))
         .active(|st| st.bg(Colors::pressed()))
-        .on_press(move || store::open_bundle(category))
+        .on_press(move || {
+            ui_state().focused_id.set(Some(bkey.clone()));
+            store::open_bundle(category);
+        })
         .child(
             view()
                 .w(px(34.0))
@@ -446,10 +1387,11 @@ fn bundle_row(
 }
 
 /// Two-line high-density Mailstream row matching `GPUI/src/ui/list.rs::render_row`:
-/// rests flat on the tray with an indented hairline, half-lifts on hover with a floating action
-/// capsule over its trailing edge, and lifts as a rimmed card when selected.
+/// supports ⌘/⇧ multi-selection, right-click context menu, real cached avatars, clickable topic
+/// tag chips, keyboard focus highlight, and floating hover action capsule.
 pub fn conversation_row(conv: Conversation, rule: bool) -> View {
     let s = store::store();
+    let st = ui_state();
     let id = conv.id.clone();
     let id_sel = id.clone();
     let id_sel_border = id.clone();
@@ -457,7 +1399,11 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
     let id_hover_border = id.clone();
     let id_enter = id.clone();
     let id_leave = id.clone();
-    let id_open = id.clone();
+    let id_press = id.clone();
+    let id_menu = id.clone();
+    let id_avatar = id.clone();
+    let id_avatar_tap = id.clone();
+    let id_tag = id.clone();
     let id_star = id.clone();
     let id_arch = id.clone();
     let id_trash = id.clone();
@@ -466,6 +1412,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
     let id_rule_hover = id.clone();
 
     let sender = engine::conversation_sender(&conv);
+    let avatar_email = avatars::conversation_avatar_email(&conv);
     let subject = if !conv.title.is_empty() {
         conv.title.clone()
     } else if !conv.subject.is_empty() {
@@ -508,7 +1455,10 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
         .cursor(Cursor::Pointer)
         .test_id(&format!("conv-{}", conv.id))
         .bg(move || {
-            if s.selected_id.get().as_deref() == Some(id_sel.as_str()) {
+            let picked = is_multi_selected_tracked(&id_sel);
+            let focused = st.focused_id.get().as_deref() == Some(id_sel.as_str());
+            let open = s.selected_id.get().as_deref() == Some(id_sel.as_str());
+            if picked || open || focused {
                 Colors::selected_card()
             } else if s.hovered_id.get().as_deref() == Some(id_hover.as_str()) {
                 Colors::half_lifted()
@@ -517,7 +1467,10 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
             }
         })
         .border_color(move || {
-            if s.selected_id.get().as_deref() == Some(id_sel_border.as_str()) {
+            let picked = is_multi_selected_tracked(&id_sel_border);
+            let focused = st.focused_id.get().as_deref() == Some(id_sel_border.as_str());
+            let open = s.selected_id.get().as_deref() == Some(id_sel_border.as_str());
+            if picked || open || focused {
                 Colors::selected_rim()
             } else if s.hovered_id.get().as_deref() == Some(id_hover_border.as_str()) {
                 Colors::card_border()
@@ -533,8 +1486,11 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                 s.hovered_id.set(None);
             }
         })
-        .on_press(move || store::select_conversation(id_open.clone()))
-        // Unread dot + circular avatar (`GPUI`: 34pt avatar with small leading blue dot)
+        .on_press(move |e: &PressEvent| handle_row_press(&id_press, e.modifiers))
+        .on_context_menu(move |e: &ContextMenuEvent| {
+            menu::open_for_row(id_menu.clone(), e.page_position);
+        })
+        // Unread dot + circular real avatar (or check mark when multi-selected)
         .child(
             view()
                 .flex_row()
@@ -551,7 +1507,36 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                             AdaptiveColor::TRANSPARENT
                         }),
                 )
-                .child(avatar_circle(initials, slot, 34.0)),
+                .child(
+                    view()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded_full()
+                        .cursor(Cursor::Pointer)
+                        .test_id(&format!("avatar-{}", conv.id))
+                        .on_press(move |e: &PressEvent| {
+                            if e.modifiers.shift {
+                                handle_row_press(&id_avatar_tap, e.modifiers);
+                            } else {
+                                toggle_row_selection(&id_avatar_tap);
+                            }
+                        })
+                        .child(dynamic(move || {
+                            if is_multi_selected_tracked(&id_avatar) {
+                                view()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .bg(Colors::accent())
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(icons::CHECK, 18.0, Colors::on_accent()))
+                                    .into_element()
+                            } else {
+                                avatars::avatar(&avatar_email, &initials, slot, 34.0).into_element()
+                            }
+                        })),
+                ),
         )
         // Two-line body
         .child(
@@ -628,7 +1613,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                 ),
                         ),
                 )
-                // Line 2: Subject — Snippet + topic tag + star
+                // Line 2: Subject — Snippet + clickable topic tag + star
                 .child(
                     view()
                         .flex_row()
@@ -682,7 +1667,41 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                 .items_center()
                                 .gap(px(4.0))
                                 .when_some(first_topic, |v, topic| {
-                                    v.child(tag_chip(topic, Colors::chip(), Colors::muted()))
+                                    let dot_color = tags::topic_color(&topic);
+                                    let cid = id_tag.clone();
+                                    v.child(
+                                        view()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(Colors::chip())
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .cursor(Cursor::Pointer)
+                                            .test_id(&format!("row-tag-{}", cid))
+                                            .hover(|st| st.bg(Colors::hover()))
+                                            .on_press(move |e: &PressEvent| {
+                                                tags::open_for(
+                                                    vec![cid.clone()],
+                                                    Some((e.page_position.x.0, e.page_position.y.0)),
+                                                );
+                                            })
+                                            .child(
+                                                view()
+                                                    .w(px(5.5))
+                                                    .h(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                text(topic)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Colors::muted())
+                                                    .number_of_lines(1),
+                                            ),
+                                    )
                                 })
                                 .when(starred, |v| {
                                     v.child(icon(icons::STAR_FILL, 13.0, Colors::star()))
@@ -718,32 +1737,52 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                         .items_center()
                         .gap(px(2.0))
                         .when(can_archive, |v| {
-                            v.child(mini_action(icons::ARCHIVE, Colors::glyph(), "Archive", move || {
-                                store::archive(id_arch.clone())
-                            }))
+                            v.child(mini_action(
+                                icons::ARCHIVE,
+                                Colors::glyph(),
+                                "Archive",
+                                move || store::archive(id_arch.clone()),
+                            ))
                         })
                         .child(mini_action(
-                            if unread { icons::MARK_READ } else { icons::MARK_UNREAD },
+                            if unread {
+                                icons::MARK_READ
+                            } else {
+                                icons::MARK_UNREAD
+                            },
                             Colors::glyph(),
                             "Toggle read",
                             move || store::toggle_read(id_read.clone()),
                         ))
-                        .child(mini_action(icons::DELETE, Colors::danger(), "Trash", move || {
-                            store::trash(id_trash.clone())
-                        }))
                         .child(mini_action(
-                            if starred { icons::STAR_FILL } else { icons::STAR },
-                            if starred { Colors::star() } else { Colors::glyph() },
+                            icons::DELETE,
+                            Colors::danger(),
+                            "Trash",
+                            move || store::trash(id_trash.clone()),
+                        ))
+                        .child(mini_action(
+                            if starred {
+                                icons::STAR_FILL
+                            } else {
+                                icons::STAR
+                            },
+                            if starred {
+                                Colors::star()
+                            } else {
+                                Colors::glyph()
+                            },
                             "Star",
                             move || store::toggle_star(id_star.clone()),
                         )),
                 )
             }
         }))
-        // Indented hairline rule (hidden when row is selected or hovered)
+        // Indented hairline rule (hidden when row is selected, focused, or hovered)
         .when(rule, |v| {
             v.child(dynamic(move || {
-                let lifted = s.selected_id.get().as_deref() == Some(id_rule.as_str())
+                let lifted = is_multi_selected_tracked(&id_rule)
+                    || st.focused_id.get().as_deref() == Some(id_rule.as_str())
+                    || s.selected_id.get().as_deref() == Some(id_rule.as_str())
                     || s.hovered_id.get().as_deref() == Some(id_rule_hover.as_str());
                 (!lifted).then(|| {
                     view()
@@ -792,57 +1831,62 @@ fn bundle_layer(category: Category) -> View {
         view()
             .flex_1()
             .bg(Colors::tray())
-        .child(
-            view()
-                .h(px(50.0))
-                .px(px(12.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(Colors::line())
-                .bg(Colors::background())
-                .window_drag(true)
-                .child(
+            .child(dynamic(move || {
+                if active_selection_count_tracked() > 0 {
+                    selection_bar().into_element()
+                } else {
                     view()
+                        .h(px(50.0))
+                        .px(px(12.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .window_drag(false)
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(Colors::line())
+                        .bg(Colors::background())
+                        .window_drag(true)
                         .child(
                             view()
-                                .h(px(28.0))
-                                .px(px(8.0))
-                                .rounded(px(8.0))
                                 .flex_row()
                                 .items_center()
-                                .gap(px(3.0))
-                                .cursor(Cursor::Pointer)
-                                .test_id("bundle-back")
-                                .hover(|st| st.bg(Colors::hover()))
-                                .on_press(store::close_bundle)
-                                .child(icon(icons::CHEVRON_LEFT, 16.0, Colors::glyph()))
+                                .gap(px(8.0))
+                                .window_drag(false)
                                 .child(
-                                    text("Inbox")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(Colors::glyph()),
+                                    view()
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(8.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .cursor(Cursor::Pointer)
+                                        .test_id("bundle-back")
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .on_press(store::close_bundle)
+                                        .child(icon(icons::CHEVRON_LEFT, 16.0, Colors::glyph()))
+                                        .child(
+                                            text("Inbox")
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Colors::glyph()),
+                                        ),
+                                )
+                                .child(icon(bundle_icon(category), 16.0, accent))
+                                .child(
+                                    text(label)
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(Colors::text()),
                                 ),
                         )
-                        .child(icon(bundle_icon(category), 16.0, accent))
                         .child(
-                            text(label)
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(Colors::text()),
-                        ),
-                )
-                .child(
-                    text(move || format!("{} conversations", items.with(|i| i.len())))
-                        .text_size(px(11.5))
-                        .text_color(Colors::muted()),
-                ),
-        )
+                            text(move || format!("{} conversations", items.with(|i| i.len())))
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted()),
+                        )
+                        .into_element()
+                }
+            }))
         .child(
             virtual_list(
                 move || items.with(|list| list.len()),

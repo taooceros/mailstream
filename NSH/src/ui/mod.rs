@@ -6,15 +6,19 @@
 //! - Responsive compact mode (`window().width < 680pt`) hides the desktop sidebar and overlays
 //!   the reader over the list for mobile/narrow windows.
 
+pub mod avatars;
 pub mod calendar;
 pub mod chat;
 pub mod compose;
 pub mod invitation;
 pub mod list;
+pub mod menu;
 pub mod reader;
 pub mod settings;
 pub mod sidebar;
+pub mod tags;
 
+use nsh_core::keymap::When;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::current_window,
@@ -37,7 +41,24 @@ pub fn shell() -> impl IntoElement {
     attrs.title_bar = Some(bar);
     current_window().set(attrs);
 
-    // Keyboard shortcuts matching GPUI/macOS mail conventions.
+    // Keyboard shortcuts matching GPUI / Gmail conventions (`When::NotEditing` never hijacks
+    // focused text inputs or web views).
+    let nav_opts = KeyOptions {
+        when: When::NotEditing,
+        repeat: true,
+        ..Default::default()
+    };
+    let mail_opts = KeyOptions {
+        when: When::NotEditing,
+        ..Default::default()
+    };
+    let mail_browse_ready = || {
+        let st = store::store();
+        st.section.get_untracked() == Section::Mail
+            && st.compose.get_untracked().is_none()
+            && !tags::is_open()
+    };
+
     on_key("cmd+n", |_| store::open_compose_new());
     on_key("cmd+r", |_| store::refresh_all());
     on_key("cmd+\\", |_| {
@@ -49,21 +70,188 @@ pub fn shell() -> impl IntoElement {
         }
     });
     on_key("cmd+,", |_| store::select_section(Section::Settings));
-    on_key("escape", |_| {
+    on_key_with("mod+z", mail_opts, move |_| {
+        if mail_browse_ready() {
+            store::undo_action(None);
+        }
+    });
+    on_key_with("mod+a", mail_opts, move |_| {
+        if mail_browse_ready() {
+            list::select_all_visible();
+        }
+    });
+    on_key_with("j", nav_opts, move |_| {
+        if mail_browse_ready() {
+            list::move_focus(1, false);
+        }
+    });
+    on_key_with("down", nav_opts, move |_| {
+        if mail_browse_ready() {
+            list::move_focus(1, false);
+        }
+    });
+    on_key_with("k", nav_opts, move |_| {
+        if mail_browse_ready() {
+            list::move_focus(-1, false);
+        }
+    });
+    on_key_with("up", nav_opts, move |_| {
+        if mail_browse_ready() {
+            list::move_focus(-1, false);
+        }
+    });
+    on_key_with("shift+down", nav_opts, move |_| {
+        if mail_browse_ready() {
+            list::move_focus(1, true);
+        }
+    });
+    on_key_with("shift+up", nav_opts, move |_| {
+        if mail_browse_ready() {
+            list::move_focus(-1, true);
+        }
+    });
+    on_key_with("enter", mail_opts, move |_| {
+        if mail_browse_ready() {
+            list::open_focused();
+        }
+    });
+    on_key_with("o", mail_opts, move |_| {
+        if mail_browse_ready() {
+            list::open_focused();
+        }
+    });
+    on_key_with("e", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids = list::action_target_ids();
+            if !ids.is_empty() {
+                list::clear_selection();
+                store::archive_many(ids);
+            }
+        }
+    });
+    on_key_with("shift+3", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids = list::action_target_ids();
+            if !ids.is_empty() {
+                list::clear_selection();
+                store::trash_many(ids);
+            }
+        }
+    });
+    on_key_with("mod+backspace", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids = list::action_target_ids();
+            if !ids.is_empty() {
+                list::clear_selection();
+                store::trash_many(ids);
+            }
+        }
+    });
+    on_key_with("s", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids = list::action_target_ids();
+            if !ids.is_empty() {
+                let all_starred = ids
+                    .iter()
+                    .filter_map(|id| store::find_conversation(id))
+                    .all(|c| c.starred);
+                store::set_starred_many(ids, !all_starred);
+            }
+        }
+    });
+    on_key_with("u", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids = list::action_target_ids();
+            if !ids.is_empty() {
+                let any_unread = ids
+                    .iter()
+                    .filter_map(|id| store::find_conversation(id))
+                    .any(|c| c.unread);
+                store::set_read_many(ids, any_unread);
+            }
+        }
+    });
+    on_key_with("d", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids: Vec<String> = list::action_target_ids()
+                .into_iter()
+                .filter(|id| {
+                    store::find_conversation(id).is_some_and(|c| c.can_mark_waiting())
+                })
+                .collect();
+            if !ids.is_empty() {
+                let any_waiting = ids
+                    .iter()
+                    .filter_map(|id| store::find_conversation(id))
+                    .any(|c| c.waiting);
+                store::set_waiting_many(ids, !any_waiting);
+            }
+        }
+    });
+    on_key_with("l", mail_opts, move |_| {
+        if mail_browse_ready() {
+            let ids = list::action_target_ids();
+            if !ids.is_empty() {
+                tags::open_for(ids, None);
+            }
+        }
+    });
+    on_key_with("r", mail_opts, move |_| {
+        if mail_browse_ready()
+            && let Some(id) = list::action_target_ids().into_iter().next()
+        {
+            store::open_compose_for_conversation(id, store::ReplyMode::Reply);
+        }
+    });
+    on_key_with("a", mail_opts, move |_| {
+        if mail_browse_ready()
+            && let Some(id) = list::action_target_ids().into_iter().next()
+        {
+            store::open_compose_for_conversation(id, store::ReplyMode::ReplyAll);
+        }
+    });
+    on_key_with("f", mail_opts, move |_| {
+        if mail_browse_ready()
+            && let Some(id) = list::action_target_ids().into_iter().next()
+        {
+            store::open_compose_for_conversation(id, store::ReplyMode::Forward);
+        }
+    });
+    on_key_with("/", mail_opts, move |_| {
+        if mail_browse_ready() {
+            list::focus_search();
+        }
+    });
+    on_key_with("c", mail_opts, move |_| {
+        if mail_browse_ready() {
+            store::open_compose_new();
+        }
+    });
+    let always_opts = KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key_with("escape", always_opts, |_| {
         let st = store::store();
-        if swipe::is_compact_drawer_open() {
+        if tags::is_open() {
+            tags::close();
+        } else if swipe::is_compact_drawer_open() {
             swipe::close_compact_drawer();
         } else if st.compose.get_untracked().is_some() {
             st.compose.set(None);
+        } else if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
+            list::blur_search();
+            store::clear_search();
+        } else if list::clear_selection() {
+            // Multi-selection cleared.
         } else if st.open_bundle.get_untracked().is_some() {
             store::close_bundle();
         } else if st.selected_id.get_untracked().is_some() {
             store::close_reader();
-        } else if st.search_active.get_untracked() {
-            store::clear_search();
+        } else {
+            list::blur_search();
         }
     });
-
     view()
         .flex_1()
         .flex_row()
@@ -104,6 +292,8 @@ pub fn shell() -> impl IntoElement {
         // Compact left-edge gesture strip & slide-over navigation drawer
         .child(swipe::compact_drawer_edge())
         .child(swipe::compact_drawer_overlay(sidebar::sidebar))
+        // Floating Tag & Category editor popover
+        .child(tags::tag_editor_overlay())
         // Floating Compose modal overlay
         .child(compose::compose_modal())
         // Floating Toast banner with Undo
@@ -112,16 +302,54 @@ pub fn shell() -> impl IntoElement {
 
 fn mail_workspace() -> View {
     let s = store::store();
+    let mail_width = move || {
+        let win_w = window().width.0;
+        let total = if win_w > 0.0 { win_w } else { 1240.0 };
+        let compact = win_w > 0.0 && win_w < COMPACT_WIDTH;
+        if compact {
+            (total - 20.0).max(0.0)
+        } else {
+            let sidebar_w = if s.sidebar_open.get() { 220.0 } else { 68.0 };
+            (total - sidebar_w - 10.0).max(0.0)
+        }
+    };
 
     view()
         .flex_1()
         .min_w(px(0.0))
         .flex_row()
-        .gap(px(10.0))
         .relative()
-        .child(list::mail_list_island())
-        // Single-column default; opening a conversation shows the right-side reading island on wide
-        // viewports, or slides over the list on compact viewports (`GPUI/src/ui/mod.rs`).
+        // Single-column default (`flex_1()`); when a thread is open on a wide viewport, size the
+        // list island by the persisted split share (`gpui.listWidth`) with a draggable gap handle.
+        .child(
+            view()
+                .min_w(px(0.0))
+                .flex_grow(move || {
+                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                    if s.selected_id.get().is_none() || compact {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .flex_shrink(move || {
+                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                    if s.selected_id.get().is_none() || compact {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .w(move || {
+                    let compact = window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
+                    if s.selected_id.get().is_some() && !compact {
+                        Length::from(px(list::split_list_width(mail_width())))
+                    } else {
+                        Length::Auto
+                    }
+                })
+                .child(list::mail_list_island()),
+        )
         .child(dynamic(move || {
             if s.selected_id.get().is_none() {
                 return None;
@@ -143,15 +371,20 @@ fn mail_workspace() -> View {
                 )
             } else {
                 Some(
-                    swipe::swipe_back_page(
-                        "reader-swipe",
-                        || true,
-                        || (window().width.0 * 0.52).max(420.0),
-                        false,
-                        store::close_reader,
-                        reader::reader_island(),
-                    )
-                    .into_element(),
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .child(list::split_handle(mail_width))
+                        .child(swipe::swipe_back_page(
+                            "reader-swipe",
+                            || true,
+                            || (window().width.0 * 0.52).max(420.0),
+                            false,
+                            store::close_reader,
+                            reader::reader_island(),
+                        ))
+                        .into_element(),
                 )
             }
         }))
