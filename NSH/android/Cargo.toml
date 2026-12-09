@@ -1,0 +1,14 @@
+[package]
+name = "mailstream-nsh-android"
+version = "0.1.0"
+edition = "2024"
+description = "Android cdylib entry point for Mailstream NSH (`libnsh.so`)"
+publish = false
+
+[lib]
+name = "nsh"
+crate-type = ["cdylib"]
+
+[dependencies]
+mailstream-nsh = { path = ".." }
+nsh-platform-android = { version = "0.9", default-features = false, features = ["svg"] }

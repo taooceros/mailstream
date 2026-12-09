@@ -254,10 +254,10 @@ Response:
 Mailstream decouples front-end presentation from core email synchronisation and protocol logic:
 
 ```
-┌────────────────────────────────────────────────────────┐
-│                   Desktop Front Ends                   │
-│    GPUI (Primary)    │  Flutter (paused)   │   AppKit  │
-└───────────────────────────┬────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│                  Desktop & Mobile Front Ends                    │
+│  NSH (Primary)  │   GPUI   │  AppKit  │   Flutter (paused)     │
+└──────────────────────────────┬──────────────────────────────────┘
                             │ UniFFI / FFI Layer
 ┌───────────────────────────▼────────────────────────────┐
 │                   Rust Engine (Engine/)                │

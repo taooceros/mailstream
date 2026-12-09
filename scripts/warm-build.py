@@ -176,8 +176,9 @@ def remove_stale():
 
 # Packages excluded from desktop `cargo test -p MEMBER --no-run`:
 # - `mailstream-bindgen`: Flutter's Dart binding generator (Flutter is paused, MS-300).
-# - `mailstream-android-poc`: Android-only entry crate cross-compiled via `AndroidPoc/build-apk.sh`.
-SKIP = {"mailstream-bindgen", "mailstream-android-poc"}
+# - `mailstream-android-poc` / `mailstream-nsh-android`: Android-only entry crates cross-compiled
+#   via `AndroidPoc/build-apk.sh` / `NSH/build-apk.sh`.
+SKIP = {"mailstream-bindgen", "mailstream-android-poc", "mailstream-nsh-android"}
 
 
 def members():
@@ -200,13 +201,15 @@ def build(open_before):
         ("turso.sh", capped(["sh", "scripts/turso.sh"]), {}),
         ("ffi.py", [sys.executable, "scripts/ffi.py"], {"CONFIG": "release"}),
     ]
+    nsh = ["cargo", "build", "-p", "mailstream-nsh"]
     gpui = ["cargo", "build", "-p", "mailstream-gpui"]
     if sys.platform == "darwin":
         steps += [(f"{member} tests", capped(["cargo", "test", "-p", member, "--no-run"]), {})
                   for member in members()]
-        # GPUI as its scripts build it (MS-273): release for install.sh, bench.sh and
-        # gpui-bundle.sh, release with `shots` for scripts/shots.py, debug for GPUI/run.sh.
+        # NSH (primary, MS-482) and GPUI as their scripts build them (MS-273).
         steps += [
+            ("NSH release", capped([*nsh, "-p", "mailstream-engine", "--bin", "mailstream-nsh", "--bin", "mailstream", "--release"]), {}),
+            ("NSH debug", capped(nsh), {}),
             ("GPUI release", capped([*gpui, "-p", "mailstream-engine", "--bin", "mailstream-gpui", "--bin", "mailstream", "--release"]), {}),
             ("GPUI shots", capped([*gpui, "--release", "--features", "shots"]), {}),
             ("GPUI debug", capped(gpui), {}),

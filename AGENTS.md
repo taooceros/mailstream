@@ -1,11 +1,11 @@
 # AGENTS.md
 
-## Current focus: GPUI
+## Current focus: NSH
 
-- Product work, new features and UI acceptance go to `GPUI/` unless the user names another
-  front end (MS-240; until then it was Flutter). The AppKit front end stays (not deprecated) and
-  keeps working through engine changes, but doesn't grow its features or get new GPUI features
-  ported to it.
+- Product work, new features and UI acceptance go to `NSH/` unless the user names another
+  front end (MS-482; previously GPUI from MS-240, Flutter before that). The GPUI and AppKit
+  front ends stay (not deprecated) and keep working through engine changes, but don't grow
+  their features or get new NSH features ported to them.
 - Flutter is paused (MS-300): `Flutter/` stays in the repo, but nobody works on it, nothing
   builds, installs or publishes it, and engine changes no longer update it or keep it compiling
   (its Dart bindings and `lib/backend/models.dart` may fall behind the FFI). The installed
@@ -64,13 +64,13 @@ Colocated jj repo (`.jj` + `.git`), pushed to `github.com/taooceros/mailstream` 
   `linear-poll.py watch` locks it again whenever anything there is writable. A `jj` command that
   rewrites its working copy fails there and leaves it stale; the script's header says how to
   recover.
-- One line: every front end (the AppKit app, `GPUI/`, Android's `AndroidPoc/` which reuses `GPUI/`
-  over `gpui-mobile` + `gpui-fast`, and the paused `Flutter/`) and the engine they share
-  (`Engine/`, `Sources/MailstreamKit`, `FFI/`) live on `main`, and every checkout starts from it
-  and lands on it; `ms-<n>` bookmarks live only until their issue lands; the `gpui-ui` and
-  `flutter-ui` bookmarks are history and take no new commits. An engine change updates the
-  AppKit app and GPUI where they call what it changed, in the same change; not Flutter (paused,
-  MS-300).
+- One line: every front end (`NSH/` + `NSH/android` for Android APK via `NSH/build-apk.sh`,
+  `GPUI/`, the AppKit app, Android's `AndroidPoc/` which reuses `GPUI/` over `gpui-mobile` +
+  `gpui-fast`, and the paused `Flutter/`) and the engine they share (`Engine/`,
+  `Sources/MailstreamKit`, `FFI/`) live on `main`, and every checkout starts from it and lands on
+  it; `ms-<n>` bookmarks live only until their issue lands; the `gpui-ui` and `flutter-ui`
+  bookmarks are history and take no new commits. An engine change updates `NSH/`, `GPUI/` and the
+  AppKit app where they call what it changed, in the same change; not Flutter (paused, MS-300).
 - The repo is public: never commit secrets, tokens, OAuth client files or personal mail data.
 
 ## Work tracking: Linear
@@ -437,13 +437,14 @@ The code agent:
      twice on 11-11, resetting the GPU and crashing the user's session.
 2. Lands its `ms-<n>` bookmark on live `main` with `python3 scripts/land.py MS-<n>` ([Version
    control](#version-control-jj)), which keeps other agents' changes.
-3. Picks the targets: `gpui` (`Mailstream GPUI.app`) by default; `native` (`Mailstream.app`)
-   only when the user asks or its installed behavior is directly affected; never an app that
-   isn't installed yet. On Linux: `gpui` (`~/.local/opt/mailstream-gpui`). Never `flutter`:
-   Flutter is paused (MS-300) and `install.sh` refuses it. Tooling-only changes
-   install nothing (In Review directly, [Finish](#working-an-issue)). Changes to deployment
-   itself (`install.sh`, `install-linux.py`, signing, updates) exercise the real path: their own
-   agent installs them as below.
+3. Picks the targets: `nsh` (`Mailstream NSH.app`) by default on macOS; `gpui`
+   (`Mailstream GPUI.app`) or `native` (`Mailstream.app`) only when the user asks or its
+   installed behavior is directly affected; never an app that isn't installed yet (pass `--fresh`
+   to `install.sh` for a first install). For Android, build the signed APK with `NSH/build-apk.sh`.
+   On Linux: `gpui` (`~/.local/opt/mailstream-gpui`). Never `flutter`: Flutter is paused (MS-300)
+   and `install.sh` refuses it. Tooling-only changes install nothing (In Review directly,
+   [Finish](#working-an-issue)). Changes to deployment itself (`install.sh`, `install-linux.py`,
+   signing, updates) exercise the real path: their own agent installs them as below.
 4. Hands over: a comment whose prefix is followed by `**待安装**`, with what changed, the commit,
    the targets and what it verified, with its screenshots; nothing is left for the installer to
    test. Then it adds the `install` label, removes `claimed`, moves the issue to In Review, does

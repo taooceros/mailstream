@@ -3,8 +3,8 @@
 # warm build (scripts/warm-build.py) covers every member without naming it. New crates go in
 # `members`.
 [workspace]
-members = ["Engine", "FFI", "FFI/bindgen", "GPUI", "AndroidPoc", "AndroidPoc/android-fonts", "NSH"]
-default-members = ["Engine", "FFI", "FFI/bindgen", "GPUI"]
+members = ["Engine", "FFI", "FFI/bindgen", "GPUI", "AndroidPoc", "AndroidPoc/android-fonts", "NSH", "NSH/android"]
+default-members = ["Engine", "FFI", "FFI/bindgen", "GPUI", "NSH"]
 # Not members: the patched copies of crates.io crates ([patch.crates-io] below) in GPUI/vendor and
 # Engine/vendor, AndroidPoc's vendored gpui-mobile, and Flutter's Linux runner, which only Flutter's
 # CMake build compiles, with a target folder of its own in Flutter/build (Flutter/linux/runner/CMakeLists.txt).
