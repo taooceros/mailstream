@@ -4,15 +4,17 @@
 //! All reads are tracked at signal granularity; mutations update signals optimistically and
 //! synchronize asynchronously with `mailstream::Mailstream`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use nsh_core::file_dialog::SaveDialog;
 use nsh_core::prelude::*;
 
 use crate::engine::{
     self, Account, CalendarAgenda, CalendarItem, Category, ChatSpaces, ChatThread, ChatUser,
-    Conversation, Draft, Event, ListQuery, Mailbox, MailboxRole, ReplyOverrides, SettingEntry,
-    SettingValue, Settings, Status, Thread,
+    Conversation, Draft, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole, Message,
+    RemoteContent, ReplyOverrides, SettingEntry, SettingValue, Settings, Status, Thread,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -157,6 +159,17 @@ pub struct ToastNotice {
     pub is_error: bool,
 }
 
+/// Cached calendar state for one message's meeting invitation card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InvitationCardState {
+    pub conversation: String,
+    pub status: Option<InvitationStatus>,
+    pub sending: Option<&'static str>,
+    pub error: Option<String>,
+    pub reading: bool,
+    pub again: bool,
+}
+
 /// Appearance preference displayed in Settings & toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppearanceChoice {
@@ -191,9 +204,15 @@ pub struct AppStore {
     pub hovered_id: Signal<Option<String>>,
     pub active_thread: Signal<Option<Thread>>,
     pub loading_thread: Signal<bool>,
+    pub thread_error: Signal<Option<String>>,
     pub quick_reply: Signal<String>,
-    pub show_remote_images: Signal<bool>,
-
+    pub remote_content: Signal<HashMap<String, RemoteContent>>,
+    pub remote_loaded: Signal<HashSet<String>>,
+    pub remote_blocked_msgs: Signal<HashSet<String>>,
+    pub unfolded_messages: Signal<HashMap<String, bool>>,
+    pub headers_open: Signal<HashSet<String>>,
+    pub quotes_open: Signal<HashSet<String>>,
+    pub invitations: Signal<HashMap<String, InvitationCardState>>,
     pub compose: Signal<Option<ComposeDraft>>,
     pub toast: Signal<Option<ToastNotice>>,
     pub toast_seq: Signal<u64>,
@@ -243,9 +262,15 @@ impl Default for AppStore {
             hovered_id: signal(None),
             active_thread: signal(None),
             loading_thread: signal(false),
+            thread_error: signal(None),
             quick_reply: signal(String::new()),
-            show_remote_images: signal(false),
-
+            remote_content: signal(HashMap::new()),
+            remote_loaded: signal(HashSet::new()),
+            remote_blocked_msgs: signal(HashSet::new()),
+            unfolded_messages: signal(HashMap::new()),
+            headers_open: signal(HashSet::new()),
+            quotes_open: signal(HashSet::new()),
+            invitations: signal(HashMap::new()),
             compose: signal(None),
             toast: signal(None),
             toast_seq: signal(0),
@@ -316,9 +341,13 @@ pub fn bootstrap() {
                 }
                 Event::Calendar => {
                     load_calendar();
+                    refresh_invitations();
                 }
                 Event::Settings => {
                     load_settings();
+                    if let Some(id) = store().selected_id.get_untracked() {
+                        check_remote(id);
+                    }
                 }
                 _ => {}
             }
@@ -562,42 +591,70 @@ pub fn select_conversation(id: String) {
     batch(|| {
         s.selected_id.set(Some(id.clone()));
         s.loading_thread.set(true);
+        s.thread_error.set(None);
         s.quick_reply.set(String::new());
-        s.show_remote_images.set(false);
+        s.unfolded_messages.set(HashMap::new());
+        s.headers_open.set(HashSet::new());
+        s.quotes_open.set(HashSet::new());
     });
 
     if was_unread {
         set_read(id.clone(), true);
     }
 
+    check_remote(id.clone());
+    load_thread(id, 200_000, false);
+}
+
+pub fn reload_active_thread(max_chars: u32) {
+    let Some(id) = store().selected_id.get_untracked() else {
+        return;
+    };
+    batch(|| {
+        store().loading_thread.set(true);
+        store().thread_error.set(None);
+    });
+    check_remote(id.clone());
+    load_thread(id, max_chars, false);
+}
+
+fn load_thread(id: String, max_chars: u32, silent: bool) {
     spawn_app(async move {
-        match engine::engine().show(id.clone(), 200_000, true).await {
+        match engine::engine().show(id.clone(), max_chars, true).await {
             Ok(thread) => {
                 if store().selected_id.get_untracked().as_deref() == Some(id.as_str()) {
+                    let msgs = thread.messages.clone();
                     batch(|| {
                         store().active_thread.set(Some(thread));
                         store().loading_thread.set(false);
+                        store().thread_error.set(None);
                     });
+                    read_invitations(&id, &msgs);
                 }
             }
             Err(err) => {
-                if store().selected_id.get_untracked().as_deref() == Some(id.as_str()) {
-                    store().loading_thread.set(false);
+                if !silent
+                    && store().selected_id.get_untracked().as_deref() == Some(id.as_str())
+                {
+                    let msg = err.to_string();
+                    batch(|| {
+                        store().loading_thread.set(false);
+                        if store()
+                            .active_thread
+                            .with_untracked(|t| t.as_ref().is_none_or(|t| t.conversation.id != id))
+                        {
+                            store().thread_error.set(Some(msg.clone()));
+                        }
+                    });
+                    show_toast(format!("Failed to load thread: {msg}"), None, true);
                 }
-                show_toast(format!("Failed to load thread: {err}"), None, true);
             }
         }
     });
 }
 
 fn load_thread_silent(id: String) {
-    spawn_app(async move {
-        if let Ok(thread) = engine::engine().show(id.clone(), 200_000, true).await
-            && store().selected_id.get_untracked().as_deref() == Some(id.as_str())
-        {
-            store().active_thread.set(Some(thread));
-        }
-    });
+    load_thread(id, 200_000, true);
 }
 
 pub fn close_reader() {
@@ -606,10 +663,368 @@ pub fn close_reader() {
         s.selected_id.set(None);
         s.active_thread.set(None);
         s.loading_thread.set(false);
+        s.thread_error.set(None);
         s.quick_reply.set(String::new());
     });
 }
 
+// MARK: - Reader helpers (remote content, folding, headers, invitations, attachments)
+
+const TRUSTED_SENDERS_KEY: &str = "remoteContent.trustedSenders";
+
+/// Queries the engine (`mail.remote`) to see whether conversation `id`'s senders are already
+/// trusted for remote images/stylesheets/fonts.
+pub fn check_remote(id: String) {
+    spawn_app(async move {
+        if let Ok(remote) = engine::engine().remote_content(id.clone()).await {
+            store().remote_content.update(|map| {
+                if map.get(&id) != Some(&remote) {
+                    map.insert(id, remote);
+                }
+            });
+        }
+    });
+}
+
+/// Whether conversation `id` may load remote web content: either the engine trusts its senders or
+/// the user clicked "Load Images" for this session.
+pub fn remote_allowed(id: &str) -> bool {
+    let s = store();
+    s.remote_loaded.with(|set| set.contains(id))
+        || s.remote_content
+            .with(|map| map.get(id).is_some_and(|r| r.allowed))
+}
+
+/// Allows remote images for conversation `id` for the current session.
+pub fn load_remote_content(id: String) {
+    store().remote_loaded.update(|set| {
+        set.insert(id);
+    });
+}
+
+/// Permanently adds conversation `id`'s untrusted senders to `remoteContent.trustedSenders`.
+pub fn trust_senders(id: String) {
+    let senders: Vec<String> = store().remote_content.with_untracked(|map| {
+        map.get(&id)
+            .map(|r| r.untrusted.iter().map(|a| a.email.clone()).collect())
+            .unwrap_or_default()
+    });
+    if senders.is_empty() {
+        return;
+    }
+    spawn_app(async move {
+        match engine::engine()
+            .add_to_setting(TRUSTED_SENDERS_KEY.to_owned(), senders)
+            .await
+        {
+            Ok(_) => check_remote(id),
+            Err(err) => show_toast(format!("Couldn't trust sender: {err}"), None, true),
+        }
+    });
+}
+
+/// Records whether an HTML message's page references remote (`https:`) content that is being held
+/// back so the remote-content bar appears only when needed.
+pub fn set_message_remote_blocked(msg_id: String, blocked: bool) {
+    let already = store()
+        .remote_blocked_msgs
+        .with_untracked(|set| set.contains(&msg_id));
+    if already == blocked {
+        return;
+    }
+    store().remote_blocked_msgs.update(|set| {
+        if blocked {
+            set.insert(msg_id);
+        } else {
+            set.remove(&msg_id);
+        }
+    });
+}
+
+/// Toggles expanded/collapsed state of a non-last message in a multi-message thread.
+pub fn toggle_message_fold(msg_id: String, currently_open: bool) {
+    store().unfolded_messages.update(|map| {
+        map.insert(msg_id, !currently_open);
+    });
+}
+
+/// Toggles expanded full headers (`From`/`To`/`Cc`/`Date`) on a message.
+pub fn toggle_headers(msg_id: String) {
+    store().headers_open.update(|set| {
+        if !set.remove(&msg_id) {
+            set.insert(msg_id);
+        }
+    });
+}
+
+/// Toggles quoted history (`•••`) on a message (returns the new open state).
+pub fn toggle_quotes(msg_id: String) -> bool {
+    let mut now_open = false;
+    store().quotes_open.update(|set| {
+        if set.remove(&msg_id) {
+            now_open = false;
+        } else {
+            set.insert(msg_id);
+            now_open = true;
+        }
+    });
+    now_open
+}
+
+/// All lowercased addresses belonging to the user's connected accounts (shown as `"me"`).
+pub fn own_addresses() -> HashSet<String> {
+    store().accounts.with(|accounts| {
+        let mut own = HashSet::new();
+        for acc in accounts {
+            own.insert(acc.id.to_ascii_lowercase());
+            for identity in &acc.identities {
+                own.insert(identity.email.to_ascii_lowercase());
+            }
+        }
+        own
+    })
+}
+
+/// Fetches calendar invitation status for any message carrying a meeting invitation.
+pub fn read_invitations(conversation_id: &str, messages: &[Message]) {
+    let mut to_read = Vec::new();
+    store().invitations.update(|map| {
+        for msg in messages.iter().filter(|m| m.invitation.is_some()) {
+            if !map.contains_key(&msg.id) {
+                map.insert(
+                    msg.id.clone(),
+                    InvitationCardState {
+                        conversation: conversation_id.to_owned(),
+                        status: None,
+                        sending: None,
+                        error: None,
+                        reading: false,
+                        again: false,
+                    },
+                );
+                to_read.push(msg.id.clone());
+            }
+        }
+    });
+    for msg_id in to_read {
+        read_invitation(msg_id);
+    }
+}
+
+pub fn refresh_invitations() {
+    let ids: Vec<String> = store()
+        .invitations
+        .with_untracked(|map| map.keys().cloned().collect());
+    for id in ids {
+        read_invitation(id);
+    }
+}
+
+fn read_invitation(message_id: String) {
+    let mut conv_id = None;
+    store().invitations.update(|map| {
+        if let Some(card) = map.get_mut(&message_id) {
+            if card.reading {
+                card.again = true;
+            } else {
+                card.reading = true;
+                conv_id = Some(card.conversation.clone());
+            }
+        }
+    });
+    let Some(conv_id) = conv_id else { return };
+    let asked = message_id.clone();
+    spawn_app(async move {
+        let result = engine::engine()
+            .calendar_invitation(conv_id, asked)
+            .await;
+        let mut rerun = false;
+        store().invitations.update(|map| {
+            let Some(card) = map.get_mut(&message_id) else {
+                return;
+            };
+            card.reading = false;
+            match result {
+                Ok(status) => {
+                    card.status = Some(status);
+                    if card.sending.is_none() {
+                        card.error = None;
+                    }
+                }
+                Err(err) => card.error = Some(err.to_string()),
+            }
+            rerun = std::mem::take(&mut card.again);
+        });
+        if rerun {
+            read_invitation(message_id);
+        }
+    });
+}
+
+/// Sends a calendar RSVP (`"accepted"`, `"tentative"`, `"declined"`) for `message_id`'s invitation.
+pub fn respond_invitation(message_id: String, response: &'static str) {
+    let mut call_args = None;
+    store().invitations.update(|map| {
+        let Some(card) = map.get_mut(&message_id) else {
+            return;
+        };
+        if card.sending.is_some() {
+            return;
+        }
+        let Some(status) = card.status.as_ref() else {
+            return;
+        };
+        let Some(target) = status.target.clone() else {
+            return;
+        };
+        card.sending = Some(response);
+        card.error = None;
+        call_args = Some((
+            card.conversation.clone(),
+            status.account.clone(),
+            status.calendar.clone(),
+            target,
+        ));
+    });
+    let Some((conv_id, account, calendar, target)) = call_args else {
+        return;
+    };
+    let asked = message_id.clone();
+    spawn_app(async move {
+        let result = async {
+            engine::engine()
+                .calendar_respond(account, calendar, target, response.to_owned(), true)
+                .await
+                .map_err(|err| format!("Could not answer: {err}"))?;
+            engine::engine()
+                .calendar_invitation(conv_id, asked)
+                .await
+                .map_err(|err| err.to_string())
+        }
+        .await;
+        store().invitations.update(|map| {
+            let Some(card) = map.get_mut(&message_id) else {
+                return;
+            };
+            card.sending = None;
+            match result {
+                Ok(status) => card.status = Some(status),
+                Err(err) => card.error = Some(err),
+            }
+        });
+    });
+}
+
+/// Opens a compose reply targeting a specific message in a thread (used by chat-log hover actions).
+pub fn open_compose_reply_message(thread: &Thread, msg: &Message, all: bool) {
+    let own = own_addresses();
+    let is_mine = |a: &&engine::Address| own.contains(&a.normalized_email());
+    let primary = if msg.from.iter().any(|a| is_mine(&a)) {
+        &msg.to
+    } else {
+        &msg.from
+    };
+    let mut seen = HashSet::new();
+    let mut to_addrs: Vec<String> = primary
+        .iter()
+        .filter(|a| !is_mine(a) && seen.insert(a.normalized_email()))
+        .map(|a| a.email.clone())
+        .collect();
+    if to_addrs.is_empty() {
+        for a in primary {
+            if seen.insert(a.normalized_email()) {
+                to_addrs.push(a.email.clone());
+            }
+        }
+    }
+    let cc_addrs: Vec<String> = if all {
+        msg.to
+            .iter()
+            .chain(&msg.cc)
+            .chain(&msg.from)
+            .filter(|a| !is_mine(a) && seen.insert(a.normalized_email()))
+            .map(|a| a.email.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let subject = mailstream::reply_subject(thread.conversation.subject.clone());
+    store().compose.set(Some(ComposeDraft {
+        title: if all { "Reply All" } else { "Reply" }.to_owned(),
+        from: thread.conversation.account.clone(),
+        to: to_addrs.join(", "),
+        cc: cc_addrs.join(", "),
+        subject,
+        body: String::new(),
+        reply_id: Some(thread.conversation.id.clone()),
+        reply_all: all,
+        forward_id: None,
+        sending: false,
+        error: None,
+    }));
+}
+
+/// Opens a compose forward targeting a specific message in a thread.
+pub fn open_compose_forward_message(thread: &Thread, msg: &Message) {
+    let subject = mailstream::forward_subject(thread.conversation.subject.clone());
+    let body = mailstream::forward_body(
+        msg.from.clone(),
+        msg.to.clone(),
+        msg.cc.clone(),
+        msg.date.clone(),
+        thread.conversation.subject.clone(),
+        msg.text.clone().unwrap_or_default(),
+    );
+    store().compose.set(Some(ComposeDraft {
+        title: "Forward".to_owned(),
+        from: thread.conversation.account.clone(),
+        to: String::new(),
+        cc: String::new(),
+        subject,
+        body,
+        reply_id: None,
+        reply_all: false,
+        forward_id: Some(thread.conversation.id.clone()),
+        sending: false,
+        error: None,
+    }));
+}
+
+/// Opens a downloaded attachment file in the system default application.
+pub fn open_attachment(path: String) {
+    if path.is_empty() {
+        return;
+    }
+    spawn_app(async move {
+        if let Err(err) = open_path(PathBuf::from(&path)).await {
+            show_toast(format!("Could not open attachment: {err}"), None, true);
+        }
+    });
+}
+
+/// Prompts the user with a native save dialog and copies the attachment to the chosen destination.
+pub fn save_attachment(path: String, filename: String) {
+    if path.is_empty() {
+        return;
+    }
+    spawn_app(async move {
+        let mut dialog = SaveDialog::new().file_name(filename.clone());
+        if let Some(home) = std::env::var_os("HOME") {
+            let downloads = PathBuf::from(home).join("Downloads");
+            if downloads.is_dir() {
+                dialog = dialog.directory(downloads);
+            }
+        }
+        match pick_save_path(dialog).await {
+            Ok(Some(dest)) => match std::fs::copy(&path, &dest) {
+                Ok(_) => show_toast(format!("Saved {filename}"), None, false),
+                Err(err) => show_toast(format!("Could not save {filename}: {err}"), None, true),
+            },
+            Ok(None) => {}
+            Err(err) => show_toast(format!("Could not ask where to save {filename}: {err}"), None, true),
+        }
+    });
+}
 pub fn toggle_star(id: String) {
     let s = store();
     let next = !s

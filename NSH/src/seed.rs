@@ -147,7 +147,7 @@ fn write_fixture(support: &Path, cache_dir: &Path) {
         .expect("seed runtime");
     rt.block_on(async {
         let db = MailCache::new(support.join("mail.db"), cache_dir.to_path_buf());
-        write_mail(&db);
+        write_mail(&db, cache_dir);
         write_chat(&db);
         write_calendar(&db);
         db.flush().await;
@@ -161,18 +161,121 @@ struct SeedMsg {
     thread: &'static str,
     from: (&'static str, &'static str),
     to: (&'static str, &'static str),
+    cc: &'static [(&'static str, &'static str)],
     subject: &'static str,
     mins_ago: f64,
     unread: bool,
     starred: bool,
     text: &'static str,
-    html: Option<&'static str>,
+    html: Option<String>,
     attachments: &'static [(&'static str, &'static str, i64)],
+    invitation: Option<Value>,
     tag: Option<(&'static str, bool, &'static [&'static str])>,
 }
 
-fn write_mail(db: &MailCache) {
+/// Encodes a valid solid-colour RGB PNG in pure std (uncompressed zlib block), used for synthetic
+/// `mscid://` inline images and image attachment thumbnails without extra dependencies.
+fn solid_png(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn adler32(bytes: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in bytes {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        (b << 16) | a
+    }
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity((height as usize) * (1 + (width as usize) * 3));
+    for y in 0..height {
+        raw.push(0);
+        let shade = ((y * 32) / height.max(1)) as u8;
+        for _ in 0..width {
+            raw.push(r.saturating_sub(shade));
+            raw.push(g.saturating_sub(shade / 2));
+            raw.push(b);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut pos = 0;
+    while pos < raw.len() {
+        let take = (raw.len() - pos).min(65_535);
+        let last = pos + take == raw.len();
+        zlib.push(u8::from(last));
+        let len = take as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + take]);
+        pos += take;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn long_newsletter_html(inline_banner_url: &str) -> String {
+    let mut body = format!(
+        "<!doctype html><html><body style=\"font-family:-apple-system,system-ui,sans-serif;\">\
+         <h2 style=\"margin:0 0 8px 0;color:#b45309;\">Rust Weekly #592</h2>\
+         <img src=\"{inline_banner_url}\" alt=\"Inline issue banner\" style=\"display:block;width:100%;height:72px;object-fit:cover;border-radius:8px;margin:8px 0 12px 0;\" />\
+         <img src=\"https://rustweekly.example/issues/592/hero.png\" alt=\"Remote hero\" style=\"display:block;max-width:100%;margin-bottom:10px;\" />\
+         <p>Highlights from this week in systems &amp; UI engineering (<a href=\"https://rustweekly.example/issues/592\">read online</a>):</p>"
+    );
+    for i in 1..=14 {
+        body.push_str(&format!(
+            "<section style=\"margin:14px 0;padding:12px 14px;border:1px solid #e4ddd4;border-radius:8px;\">\
+             <h3 style=\"margin:0 0 6px 0;font-size:15px;\">Article #{i}: Native Shell &amp; 120Hz Rendering Notes</h3>\
+             <p style=\"margin:0 0 6px 0;\">Fine-grained signals in Rust avoid full-tree reconciliation while keeping AppKit, UIKit, GTK4, and Win32 surfaces synchronized with zero-copy Taffy layout passes.</p>\
+             <p style=\"margin:0;color:#7a6f67;font-size:12.5px;\">Section {i} of 14 · Benchmark delta: -1.8 ms p99 frame interval.</p>\
+             </section>"
+        ));
+    }
+    body.push_str(
+        "<footer style=\"margin-top:16px;padding-top:12px;border-top:1px solid #e4ddd4;color:#7a6f67;\">\
+         End of Issue #592 — Full Archive\
+         </footer></body></html>",
+    );
+    body
+}
+
+fn write_mail(db: &MailCache, cache_dir: &Path) {
     let t = now();
+    // Seed a real cached inline image for `mscid://` testing (`InlineParts::Served`).
+    let parts_dir = MailCache::parts_folder(cache_dir);
+    let inline_msg_dir = parts_dir.join("a1b2c3d4");
+    let _ = std::fs::create_dir_all(&inline_msg_dir);
+    let _ = std::fs::write(inline_msg_dir.join("banner.png"), solid_png(320, 72, 217, 107, 67));
+    let inline_banner_url = format!("{}a1b2c3d4/banner.png", MailCache::folder_url(&parts_dir));
+
     let cache_accounts: Vec<Account> = [(GMAIL, "google", "Personal"), (OUTLOOK, "microsoft", "Work")]
         .into_iter()
         .map(|(id, provider, label)| {
@@ -214,15 +317,20 @@ fn write_mail(db: &MailCache) {
             thread: "t-design",
             from: ("Jordan Park", "jordan.park@northwind.example"),
             to: (ME, GMAIL),
+            cc: &[("Devon Kim", "devon@northwind.example")],
             subject: "Native Shell prototype review & Friday demo",
             mins_ago: 95.0,
             unread: false,
             starred: true,
             text: "Hey Sam,\n\nWe tried longbridge/nsh on macOS AppKit and the frame times stayed rock solid at 120 Hz. Attached the updated architecture notes.",
             html: Some(
-                "<!doctype html><html><body><p>Hey Sam,</p><p>We tried <strong>longbridge/nsh</strong> on macOS AppKit and the frame times stayed rock solid at <strong>120 Hz</strong>. Attached the updated architecture notes.</p><p>Could you review the layout density before Friday's demo?</p></body></html>",
+                "<!doctype html><html><body><p>Hey Sam,</p><p>We tried <strong>longbridge/nsh</strong> on macOS AppKit and the frame times stayed rock solid at <strong>120 Hz</strong>. Attached the updated architecture notes.</p><p>Could you review the layout density before Friday's demo?</p></body></html>".to_owned(),
             ),
-            attachments: &[("nsh-architecture.pdf", "application/pdf", 248_320)],
+            attachments: &[
+                ("nsh-architecture.pdf", "application/pdf", 248_320),
+                ("layout-preview.png", "image/png", 18_400),
+            ],
+            invitation: None,
             tag: None,
         },
         SeedMsg {
@@ -232,15 +340,35 @@ fn write_mail(db: &MailCache) {
             thread: "t-design",
             from: ("Devon Kim", "devon@northwind.example"),
             to: (ME, GMAIL),
+            cc: &[("Jordan Park", "jordan.park@northwind.example")],
             subject: "Re: Native Shell prototype review & Friday demo",
-            mins_ago: 18.0,
+            mins_ago: 36.0,
             unread: true,
             starred: true,
             text: "I verified the virtual list recycling and native WKWebView rendering too. Sam — can you sign off on the sidebar & reading pane proportions today?",
             html: Some(
-                "<!doctype html><html><body><p>I verified the <code>virtual_list</code> recycling and native <code>WKWebView</code> rendering too.</p><div style=\"background:#f6efe6;border-left:3px solid #007aff;padding:10px 14px;border-radius:6px;margin:10px 0;\"><strong>Action needed:</strong> Sam — can you sign off on the sidebar &amp; reading pane proportions today?</div><blockquote class=\"gmail_quote\">On Thu, Jordan Park wrote: We tried longbridge/nsh on macOS AppKit...</blockquote></body></html>",
+                "<!doctype html><html><body><p>I verified the <code>virtual_list</code> recycling and native <code>WKWebView</code> rendering too.</p><div style=\"background:#f6efe6;border-left:3px solid #007aff;padding:10px 14px;border-radius:6px;margin:10px 0;\"><strong>Action needed:</strong> Sam — can you sign off on the sidebar &amp; reading pane proportions today?</div><blockquote class=\"gmail_quote\">On Thu, Jordan Park wrote: We tried longbridge/nsh on macOS AppKit...</blockquote></body></html>".to_owned(),
             ),
             attachments: &[],
+            invitation: None,
+            tag: None,
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-design-3",
+            thread: "t-design",
+            from: (ME, GMAIL),
+            to: ("Jordan Park", "jordan.park@northwind.example"),
+            cc: &[("Devon Kim", "devon@northwind.example")],
+            subject: "Re: Native Shell prototype review & Friday demo",
+            mins_ago: 18.0,
+            unread: false,
+            starred: true,
+            text: "Looks great! Let's lock the island padding at 10pt and verify uncapped WebView height before Friday's demo.",
+            html: None,
+            attachments: &[],
+            invitation: None,
             tag: Some(("people", true, &["design", "nsh"])),
         },
         SeedMsg {
@@ -250,19 +378,21 @@ fn write_mail(db: &MailCache) {
             thread: "t-q4",
             from: ("Dana White", "dana@contoso.example"),
             to: (ME, OUTLOOK),
+            cc: &[],
             subject: "Q4 Desktop & Mobile Roadmap Sign-off",
             mins_ago: 42.0,
             unread: true,
             starred: false,
             text: "Hi Sam,\n\nPlease confirm whether we are targeting macOS, Windows, Linux, iOS, and Android from one shared Rust UI crate next quarter.",
             html: Some(
-                "<!doctype html><html><body><p>Hi Sam,</p><p>Please confirm whether we are targeting <strong>macOS, Windows, Linux, iOS, and Android</strong> from one shared Rust UI crate next quarter.</p><ul><li>Shared Turso local cache &amp; Rust Engine</li><li>Native platform views via Native Shell</li><li>Sub-8ms frame budget at 120fps</li></ul><p>Best,<br>Dana</p></body></html>",
+                "<!doctype html><html><body><p>Hi Sam,</p><p>Please confirm whether we are targeting <strong>macOS, Windows, Linux, iOS, and Android</strong> from one shared Rust UI crate next quarter.</p><ul><li>Shared Turso local cache &amp; Rust Engine</li><li>Native platform views via Native Shell</li><li>Sub-8ms frame budget at 120fps</li></ul><p>Best,<br>Dana</p></body></html>".to_owned(),
             ),
             attachments: &[(
                 "q4-roadmap.xlsx",
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 64_100,
             )],
+            invitation: None,
             tag: Some(("people", true, &["roadmap"])),
         },
         SeedMsg {
@@ -272,13 +402,15 @@ fn write_mail(db: &MailCache) {
             thread: "t-cjk",
             from: ("王小明", "xiaoming.wang@example.cn"),
             to: (ME, GMAIL),
+            cc: &[],
             subject: "周末徒步路线确认",
             mins_ago: 130.0,
             unread: false,
             starred: false,
-            text: "Sam 你好，\n\n周六上午 8:30 在北门集合，预计全程 12 公里，天气晴朗温度适宜。需要我帮忙带能量胶吗？",
+            text: "Sam 你好，\n\n周六上午 8:30 在北门集合，预计全程 12 公里，天气晴朗温度适宜。路线详情见 https://maps.example.cn/trail-12k 。需要我帮忙带能量胶吗？\n\n在 2026年12月7日 写道：\n> 周六几点在哪里集合？需要带什么装备吗？",
             html: None,
             attachments: &[],
+            invitation: None,
             tag: Some(("people", false, &["weekend"])),
         },
         SeedMsg {
@@ -288,16 +420,36 @@ fn write_mail(db: &MailCache) {
             thread: "t-priya",
             from: ("Priya Shah", "priya@example.org"),
             to: (ME, GMAIL),
+            cc: &[],
             subject: "Benchmark numbers from MacBook Pro M4",
             mins_ago: 260.0,
             unread: true,
             starred: false,
             text: "Quick update: cold launch dropped under 140 ms and idle RSS is 58 MB on the native AppKit backend.",
             html: Some(
-                "<!doctype html><html><body><p>Quick update:</p><table style=\"border-collapse:collapse;width:100%;font-size:13px;\"><tr style=\"border-bottom:1px solid #ddd;\"><th align=\"left\" style=\"padding:6px;\">Metric</th><th align=\"right\" style=\"padding:6px;\">NSH AppKit</th></tr><tr><td style=\"padding:6px;\">Cold Launch</td><td align=\"right\" style=\"padding:6px;\"><strong>138 ms</strong></td></tr><tr><td style=\"padding:6px;\">Idle Memory</td><td align=\"right\" style=\"padding:6px;\"><strong>58 MB</strong></td></tr><tr><td style=\"padding:6px;\">Scroll p99</td><td align=\"right\" style=\"padding:6px;\"><strong>4.2 ms</strong></td></tr></table></body></html>",
+                "<!doctype html><html><body><p>Quick update:</p><table style=\"border-collapse:collapse;width:100%;font-size:13px;\"><tr style=\"border-bottom:1px solid #ddd;\"><th align=\"left\" style=\"padding:6px;\">Metric</th><th align=\"right\" style=\"padding:6px;\">NSH AppKit</th></tr><tr><td style=\"padding:6px;\">Cold Launch</td><td align=\"right\" style=\"padding:6px;\"><strong>138 ms</strong></td></tr><tr><td style=\"padding:6px;\">Idle Memory</td><td align=\"right\" style=\"padding:6px;\"><strong>58 MB</strong></td></tr><tr><td style=\"padding:6px;\">Scroll p99</td><td align=\"right\" style=\"padding:6px;\"><strong>4.2 ms</strong></td></tr></table></body></html>".to_owned(),
             ),
             attachments: &[],
+            invitation: None,
             tag: Some(("people", false, &["perf"])),
+        },
+        SeedMsg {
+            account: GMAIL,
+            mailbox: "INBOX",
+            id: "m-gh-0",
+            thread: "t-gh-1",
+            from: ("GitHub", "notifications@github.com"),
+            to: (ME, GMAIL),
+            cc: &[("Platform Team", "platform@northwind.example")],
+            subject: "[longbridge/nsh] Release v0.8.1 published",
+            mins_ago: 120.0,
+            unread: false,
+            starred: false,
+            text: "Release candidate v0.8.1-rc1 passed all macOS and Linux smoke checks.",
+            html: None,
+            attachments: &[],
+            invitation: None,
+            tag: None,
         },
         SeedMsg {
             account: GMAIL,
@@ -306,15 +458,17 @@ fn write_mail(db: &MailCache) {
             thread: "t-gh-1",
             from: ("GitHub", "notifications@github.com"),
             to: (ME, GMAIL),
+            cc: &[("Platform Team", "platform@northwind.example")],
             subject: "[longbridge/nsh] Release v0.8.1 published",
             mins_ago: 55.0,
             unread: true,
             starred: false,
             text: "longbridge/nsh v0.8.1 is now available with CoreText measurement improvements and macOS AppKit virtual list updates.",
             html: Some(
-                "<!doctype html><html><body><div style=\"padding:12px;border:1px solid #d0d7de;border-radius:8px;\"><h3 style=\"margin:0 0 8px 0;\">longbridge/nsh v0.8.1</h3><p style=\"margin:0;\">Native Shell 0.8.1 brings improved macOS AppKit layout, CoreText metrics, and faster headless tests.</p></div></body></html>",
+                "<!doctype html><html><body><div style=\"padding:12px;border:1px solid #d0d7de;border-radius:8px;\"><h3 style=\"margin:0 0 8px 0;\">longbridge/nsh v0.8.1</h3><p style=\"margin:0;\">Native Shell 0.8.1 brings improved macOS AppKit layout, CoreText metrics, and faster headless tests.</p></div></body></html>".to_owned(),
             ),
             attachments: &[],
+            invitation: None,
             tag: Some(("notification", false, &["github"])),
         },
         SeedMsg {
@@ -324,6 +478,7 @@ fn write_mail(db: &MailCache) {
             thread: "t-linear",
             from: ("Linear", "notifications@linear.app"),
             to: (ME, GMAIL),
+            cc: &[],
             subject: "MS-474 delegated to mac-omp",
             mins_ago: 185.0,
             unread: false,
@@ -331,6 +486,7 @@ fn write_mail(db: &MailCache) {
             text: "Hongtao Zhang delegated MS-474 (https://github.com/longbridge/nsh) to mac-omp.",
             html: None,
             attachments: &[],
+            invitation: None,
             tag: Some(("notification", false, &["linear"])),
         },
         SeedMsg {
@@ -340,15 +496,15 @@ fn write_mail(db: &MailCache) {
             thread: "t-news-1",
             from: ("Rust Weekly", "digest@rustweekly.example"),
             to: (ME, GMAIL),
+            cc: &[],
             subject: "Issue #592: Native cross-platform UI in pure Rust",
             mins_ago: 320.0,
             unread: true,
             starred: false,
             text: "This week: fine-grained signals in Rust, zero-copy layout with Taffy 0.16, and native view trees on macOS & iOS.",
-            html: Some(
-                "<!doctype html><html><body><h2 style=\"margin:0 0 8px 0;color:#b45309;\">Rust Weekly #592</h2><p>Highlights from this week in systems &amp; UI engineering:</p><ul><li>Native Shell 0.8: Solid-style signals driving AppKit, UIKit, GTK4, and Win32</li><li>Taffy 0.16 flexbox &amp; grid performance deep dive</li></ul></body></html>",
-            ),
+            html: Some(long_newsletter_html(&inline_banner_url)),
             attachments: &[],
+            invitation: None,
             tag: Some(("newsletter", false, &["rust"])),
         },
         SeedMsg {
@@ -358,13 +514,23 @@ fn write_mail(db: &MailCache) {
             thread: "t-invite-1",
             from: ("Alex Rivera", "alex.rivera@example.org"),
             to: (ME, GMAIL),
+            cc: &[],
             subject: "Invitation: NSH Architecture Walkthrough @ Fri 2pm",
             mins_ago: 210.0,
             unread: false,
             starred: false,
             text: "You have been invited to NSH Architecture Walkthrough on Friday at 2:00 PM in Studio B.",
             html: None,
-            attachments: &[],
+            attachments: &[("invite.ics", "text/calendar", 1_420)],
+            invitation: Some(json!({
+                "method": "request",
+                "uid": "nsh-walkthrough@example.org",
+                "title": "NSH Architecture Walkthrough",
+                "start": at(1, 14, 0),
+                "end": at(1, 15, 0),
+                "location": "Studio B",
+                "organizer": { "name": "Alex Rivera", "email": "alex.rivera@example.org" },
+            })),
             tag: Some(("invitation", false, &["meeting"])),
         },
         SeedMsg {
@@ -374,6 +540,7 @@ fn write_mail(db: &MailCache) {
             thread: "t-sent-1",
             from: (ME, GMAIL),
             to: ("Jordan Park", "jordan.park@northwind.example"),
+            cc: &[],
             subject: "Shared Mailstream Turso cache notes",
             mins_ago: 410.0,
             unread: false,
@@ -381,10 +548,10 @@ fn write_mail(db: &MailCache) {
             text: "Hi Jordan,\n\nSharing the notes on how Mailstream shares one Turso local database across frontends via FFI.",
             html: None,
             attachments: &[],
+            invitation: None,
             tag: Some(("people", false, &[])),
         },
     ];
-
     let mut listings: HashMap<(&'static str, &'static str), Vec<Arc<Envelope>>> = HashMap::new();
     let mut tags = HashMap::new();
 
@@ -445,24 +612,39 @@ fn write_mail(db: &MailCache) {
                 })
             })
             .collect();
-        let content: MessageContent = parse(json!({
+        let cc_json: Vec<Value> = msg.cc.iter().map(|&(n, e)| person(n, e)).collect();
+        let mut content_json = json!({
             "text": msg.text,
             "html": msg.html,
-            "cc": [],
+            "cc": cc_json,
             "replyTo": [],
             "references": [],
             "attachments": atts,
             "snippet": snippet,
-        }));
-        db.save_content(
-            &content,
-            &MessageRef {
-                account: msg.account.into(),
-                mailbox: msg.mailbox.into(),
-                id: msg.id.into(),
-            },
-        );
+        });
+        if let Some(inv) = &msg.invitation {
+            content_json["invitation"] = inv.clone();
+        }
+        let content: MessageContent = parse(content_json);
+        let msg_ref = MessageRef {
+            account: msg.account.into(),
+            mailbox: msg.mailbox.into(),
+            id: msg.id.into(),
+        };
+        db.save_content(&content, &msg_ref);
 
+        // Materialize synthetic attachment files on disk so thumbnails, Open, and Save work.
+        for &(name, mime, _) in msg.attachments {
+            let dest = db.attachment_path(name, &msg_ref);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if mime.starts_with("image/") {
+                let _ = std::fs::write(&dest, solid_png(96, 96, 59, 125, 216));
+            } else {
+                let _ = std::fs::write(&dest, format!("Synthetic Mailstream fixture: {name}\n"));
+            }
+        }
         if let Some((category, waiting, labels)) = msg.tag {
             let until = if waiting { Some(t + 3.0 * 86_400.0) } else { None };
             let tag_val = json!({
@@ -658,6 +840,18 @@ fn write_calendar(db: &MailCache) {
                         "start": at(1, 11, 0),
                         "end": at(1, 12, 0),
                         "location": "Main Conference Room",
+                        "response": "needsAction",
+                        "mine": false
+                    },
+                    {
+                        "id": "ev-walkthrough",
+                        "calendar": "work",
+                        "title": "NSH Architecture Walkthrough",
+                        "uid": "nsh-walkthrough@example.org",
+                        "start": at(1, 14, 0),
+                        "end": at(1, 15, 0),
+                        "location": "Studio B",
+                        "organizer": { "name": "Alex Rivera", "email": "alex.rivera@example.org" },
                         "response": "needsAction",
                         "mine": false
                     }

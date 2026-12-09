@@ -237,3 +237,95 @@ fn compact_drawer_edge_drag_and_reader_overlay_swipe() {
     app.wait_for("Waiting on you")
         .expect("compact inbox list reappears underneath");
 }
+
+#[test]
+fn reader_chat_log_folding_headers_quotes_and_invitations() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+
+    // 1. Multi-message People thread renders in chat-log mode with own & peer messages,
+    //    attachment tiles (PDF + PNG thumbnail), and expandable full headers.
+    app.press("Native Shell prototype review & Friday demo")
+        .expect("open people chat-log thread");
+    app.wait_for("nsh-architecture.pdf")
+        .expect("PDF attachment tile renders");
+    app.wait_for("layout-preview.png")
+        .expect("image attachment tile renders");
+    app.wait_for("18 KB · Image")
+        .expect("image attachment detail renders");
+    app.wait_for(
+        "Looks great! Let's lock the island padding at 10pt and verify uncapped WebView height before Friday's demo.",
+    )
+    .expect("own plain-text reply renders in chat log");
+
+    // Expanding recipients opens full headers (From / To / Cc / Date).
+    app.press("id:recipients-m-design-1")
+        .expect("expand full headers");
+    app.wait_for("Jordan Park <jordan.park@northwind.example>")
+        .expect("full From address shows in expanded headers");
+    app.wait_for("Devon Kim <devon@northwind.example>")
+        .expect("full Cc address shows in expanded headers");
+
+    // 2. Plain-text email with quoted history folds quotes behind `•••` toggle.
+    app.press("周末徒步路线确认").expect("open plain-text CJK thread");
+    app.wait_for("text:https://maps.example.cn/trail-12k")
+        .expect("written plain body with link renders");
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("需要带什么装备吗")),
+        "quoted history should be folded by default"
+    );
+    app.press("id:fold-m-cjk").expect("expand quoted history");
+    app.wait_for("在 2026年12月7日 写道：\n> 周六几点在哪里集合？需要带什么装备吗？")
+        .expect("expanded quoted history renders after clicking •••");
+    app.press("id:fold-m-cjk").expect("collapse quoted history");
+
+    // 3. Non-People multi-message thread folds older read messages until clicked.
+    app.press("id:bundle-notifications")
+        .expect("open Notifications bundle");
+    app.wait_for("Release v0.8.1 published")
+        .expect("notification thread visible");
+    app.press("Release v0.8.1 published")
+        .expect("select multi-message notification thread");
+    app.wait_for("2 messages")
+        .expect("reader opens 2-message notification thread");
+    // Expanding older folded message reveals its recipients toggle (`to me · cc Platform Team`).
+    app.press("id:message-header-m-gh-0")
+        .expect("expand folded older message");
+    app.wait_for("to me · cc Platform Team")
+        .expect("expanded older message shows recipients line");
+    app.press("id:bundle-back").expect("return to inbox");
+
+    // 4. Meeting invitation email renders invitation card, hides invite.ics, and supports RSVP.
+    app.press("id:bundle-invitations")
+        .expect("open Invitations bundle");
+    app.wait_for("text:Invitation: NSH Architecture Walkthrough @ Fri 2pm")
+        .expect("invitation thread visible");
+    app.press("text:Invitation: NSH Architecture Walkthrough @ Fri 2pm")
+        .expect("open invitation thread");
+    app.wait_for("Organized by Alex Rivera <alex.rivera@example.org>")
+        .expect("invitation card renders organizer");
+    app.wait_for("Studio B")
+        .expect("invitation card renders location");
+    assert!(
+        !app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("invite.ics")),
+        "invite.ics attachment should be hidden when invitation card is shown"
+    );
+    app.wait_for("Going?")
+        .expect("invitation card loads calendar status and shows RSVP controls");
+    app.wait_for("Accept").expect("Accept button renders");
+    app.wait_for("Tentative").expect("Tentative button renders");
+    app.wait_for("Decline").expect("Decline button renders");
+    // Clicking Accept dispatches `calendar_respond` to the engine (shots stand-in returns Not Found
+    // for read-only seeded Google events, which the card surfaces inline without crashing).
+    app.press("id:invitation-accepted-m-invite-1")
+        .expect("click Accept on invitation card");
+    app.wait_for("Could not answer: Not Found")
+        .expect("invitation card surfaces engine RSVP response");
+}

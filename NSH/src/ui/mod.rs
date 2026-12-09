@@ -9,6 +9,7 @@
 pub mod calendar;
 pub mod chat;
 pub mod compose;
+pub mod invitation;
 pub mod list;
 pub mod reader;
 pub mod settings;

@@ -9,10 +9,11 @@ use std::sync::{Arc, LazyLock};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 pub use mailstream::{
-    Account, Address, Attachment, BatchFailure, BatchResult, CalendarAgenda, CalendarItem, Category,
-    Change, ChatAccount, ChatMessage, ChatSpace, ChatSpaceKind, ChatSpaces, ChatThread, ChatUser,
-    Conversation, Draft, Event, EventListener, InlineParts, ListQuery, Listing, MailError,
-    MailWebView, Mailbox, MailboxRole, Mailstream, Message, Provider, ReplyOverrides, SettingEntry,
+    Account, Address, Attachment, BatchFailure, BatchResult, CalendarAgenda, CalendarItem,
+    CalendarPerson, Category, Change, ChatAccount, ChatMessage, ChatSpace, ChatSpaceKind,
+    ChatSpaces, ChatThread, ChatUser, Conversation, Draft, Event, EventListener, InlineParts,
+    InvitationStatus, ListQuery, Listing, MailError, MailWebView, Mailbox, MailboxRole, Mailstream,
+    MeetingInvitation, Message, Provider, RemoteContent, ReplyOverrides, SettingEntry,
     SettingValue, Settings, Status, Thread,
 };
 
