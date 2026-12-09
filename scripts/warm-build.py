@@ -242,14 +242,16 @@ def build(open_before):
     if sys.platform == "darwin":
         steps += [(f"{member} tests", capped(["cargo", "test", "-p", member, "--no-run"]), {})
                   for member in members()]
-        # NSH (primary, MS-482) and GPUI as their scripts build them (MS-273).
+        # GPUI, then NSH (primary, MS-482) last so NSH keeps the unhashed FFI cdylib outputs
+        # and warms `cargo check -p mailstream-nsh` (MS-273, MS-485).
         steps += [
-            ("NSH seed tests", capped(["cargo", "test", "-p", "mailstream-nsh", "--features", "seed", "--no-run"]), {}),
-            ("NSH release", capped([*nsh, "-p", "mailstream-engine", "--bin", "mailstream-nsh", "--bin", "mailstream", "--release"]), {}),
-            ("NSH debug", capped(nsh), {}),
             ("GPUI release", capped([*gpui, "-p", "mailstream-engine", "--bin", "mailstream-gpui", "--bin", "mailstream", "--release"]), {}),
             ("GPUI shots", capped([*gpui, "--release", "--features", "shots"]), {}),
             ("GPUI debug", capped(gpui), {}),
+            ("NSH release", capped([*nsh, "-p", "mailstream-engine", "--bin", "mailstream-nsh", "--bin", "mailstream", "--release"]), {}),
+            ("NSH debug", capped(nsh), {}),
+            ("NSH check", capped(["cargo", "check", "-p", "mailstream-nsh"]), {}),
+            ("NSH seed tests", capped(["cargo", "test", "-p", "mailstream-nsh", "--features", "seed", "--no-run"]), {}),
         ]
     else:
         steps.append(("engine tests", capped(["cargo", "test", "-p", "mailstream-engine", "--no-run"]), {}))
@@ -269,6 +271,9 @@ def build(open_before):
         print(f"{name}: {time.monotonic() - step:.0f} s" + (f", FAILED ({code})" if code else ""), flush=True)
         if code:
             failed.append(name)
+    # Workspace incremental sessions belong to the default checkout's path and bloat target/debug
+    # (~19 GB across all members); deleting them leaves every Cargo fingerprint 100% Fresh (MS-485).
+    shutil.rmtree(ROOT / "target/debug/incremental", ignore_errors=True)
     print(f"Warm build done in {time.monotonic() - started:.0f} s; " +
           ", ".join(f"{path} {size(path)}" for path in OUTPUT))
 
