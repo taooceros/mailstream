@@ -864,3 +864,143 @@ fn calendar_agenda_day_week_rsvp_editor_and_shared_calendars() {
     app.wait_for_gone("id:side-cal-alex@northwind.example", Duration::from_secs(3))
         .expect("removed shared calendar disappears from sidebar");
 }
+
+#[test]
+fn settings_accounts_oauth_menu_bar_and_trusted_senders_flow() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+
+    // 1. Native desktop menu bar shortcuts navigate across sections (`⌘2` Chat, `⌘3` Calendar, `⌘,` Settings).
+    app.press_key("cmd+2").expect("menu shortcut cmd+2 switches to Chat");
+    app.wait_for("Google Chat").expect("Chat section opens via menu shortcut");
+    app.press_key("cmd+3").expect("menu shortcut cmd+3 switches to Calendar");
+    app.wait_for("id:calendar-up-next")
+        .expect("Calendar section opens via menu shortcut");
+    app.press_key("cmd+,").expect("menu shortcut cmd+, opens Settings");
+    app.wait_for("Appearance & Runtime").expect("Settings opens via cmd+,");
+
+    // 2. All engine settings categories render without the old 14-item truncation.
+    app.wait_for("Accounts").expect("Accounts card renders");
+    app.wait_for("Sync").expect("Sync section renders");
+    app.wait_for("Notifications").expect("Notifications section renders");
+    app.wait_for("AI tagging").expect("AI tagging section renders");
+    app.wait_for("Auto-read").expect("Auto-read section renders");
+    app.wait_for("Remote content").expect("Remote content section renders");
+    app.wait_for("Layout").expect("Layout section renders");
+    app.wait_for("Performance").expect("Performance section renders");
+    app.wait_for("Status").expect("Status card renders");
+    app.wait_for("Mail notifications")
+        .expect("settings past the old 14-item cutoff render");
+    app.wait_for("Show frame rate")
+        .expect("gpui.showFrameRate renders in Performance section");
+
+    // 3. Choice setting + Reset restores default.
+    app.press("id:setting-choice-notifications.mail=all")
+        .expect("choose All mail notifications");
+    app.wait_for("id:setting-reset-notifications.mail")
+        .expect("Reset button appears for modified choice setting");
+    app.press("id:setting-reset-notifications.mail")
+        .expect("reset notifications.mail to default");
+    app.wait_for_gone("id:setting-reset-notifications.mail", Duration::from_secs(3))
+        .expect("Reset button disappears after restoring default");
+
+    // 4. Number setting validation error on non-integer input.
+    app.type_text("id:setting-input-autoRead.days", "abc")
+        .expect("type invalid text into number setting");
+    app.press_key("enter").expect("submit invalid number");
+    app.wait_for("Enter a whole number.")
+        .expect("validation error renders under invalid number setting");
+
+    // 5. Trusted senders: add 5 more addresses (total 6 > PREVIEW_LIMIT 5) -> View All searchable subpage -> Back.
+    app.wait_for("jordan.park@northwind.example")
+        .expect("seeded trusted sender pill renders");
+    app.type_text(
+        "id:add-address-input-remoteContent.trustedSenders",
+        "one@example.com, two@example.com, three@example.com, four@example.com, five@example.com",
+    )
+    .expect("type multiple trusted senders");
+    app.press("id:add-address-btn-remoteContent.trustedSenders")
+        .expect("add trusted senders");
+    app.wait_for("id:view-all-remoteContent.trustedSenders")
+        .expect("View All button appears once trusted senders exceed preview limit");
+    app.press("id:view-all-remoteContent.trustedSenders")
+        .expect("open full trusted senders list subpage");
+    app.wait_for("id:settings-list-filter")
+        .expect("searchable full list subpage opens");
+    app.type_text("id:settings-list-filter", "five@")
+        .expect("filter trusted senders");
+    app.wait_for("five@example.com")
+        .expect("filtered trusted sender remains visible");
+    app.press("id:settings-list-back")
+        .expect("return from full list subpage to Settings");
+    app.wait_for("Appearance & Runtime")
+        .expect("returned to main Settings view");
+    // Restore trusted senders default via Reset, then restore seeded trusted sender so other tests stay isolated.
+    app.press("id:setting-reset-remoteContent.trustedSenders")
+        .expect("reset trusted senders");
+    app.wait_for_gone("id:view-all-remoteContent.trustedSenders", Duration::from_secs(3))
+        .expect("View All button disappears after reset");
+    app.type_text(
+        "id:add-address-input-remoteContent.trustedSenders",
+        "jordan.park@northwind.example",
+    )
+    .expect("restore seeded trusted sender");
+    app.press("id:add-address-btn-remoteContent.trustedSenders")
+        .expect("submit restored trusted sender");
+    app.wait_for("jordan.park@northwind.example")
+        .expect("seeded trusted sender restored");
+
+    // 6. Accounts OAuth client form validation, inline rename, and remove confirmation cancel.
+    app.wait_for("Personal · sam@example.com")
+        .expect("Google account renders");
+    app.wait_for("Work · sam.lee@contoso.example")
+        .expect("Microsoft account renders");
+    app.press("id:add-google-account")
+        .expect("open Google OAuth client form");
+    app.wait_for("Sign in with Google")
+        .expect("Google OAuth client form renders");
+    app.press("id:oauth-client-continue")
+        .expect("submit empty OAuth client form");
+    app.wait_for("Enter your OAuth client's ID to sign in.")
+        .expect("empty client ID validation error shows");
+    app.type_text("id:oauth-client-id", "test-client-id.apps.googleusercontent.com")
+        .expect("type Google client ID without secret");
+    app.press("id:oauth-client-continue")
+        .expect("submit Google client without secret");
+    app.wait_for(
+        "Google needs the client secret too; the Cloud Console shows it next to the client ID.",
+    )
+    .expect("missing Google client secret validation error shows");
+    app.press("id:oauth-client-cancel")
+        .expect("cancel Google OAuth client form");
+    app.wait_for_gone("id:oauth-client-form", Duration::from_secs(2))
+        .expect("OAuth client form closes on cancel");
+
+    app.press("id:add-microsoft-account")
+        .expect("open Microsoft OAuth client form");
+    app.wait_for("Sign in with Microsoft")
+        .expect("Microsoft OAuth client form renders");
+    app.press("id:oauth-client-cancel")
+        .expect("cancel Microsoft OAuth client form");
+
+    // Remove confirmation dialog opens and cancels cleanly without removing account.
+    app.press("id:remove-account-sam.lee@contoso.example")
+        .expect("click Remove on Work account");
+    app.wait_for("Remove Work · sam.lee@contoso.example?")
+        .expect("inline remove confirmation renders");
+    app.press("id:remove-cancel-sam.lee@contoso.example")
+        .expect("cancel account removal");
+    app.wait_for_gone("id:remove-confirm-sam.lee@contoso.example", Duration::from_secs(2))
+        .expect("remove confirmation closes");
+
+    // Inline rename opens and cancels cleanly.
+    app.press("id:rename-account-sam@example.com")
+        .expect("open inline rename for Personal account");
+    app.wait_for("id:rename-input-sam@example.com")
+        .expect("rename input renders");
+    app.press("id:rename-cancel-sam@example.com")
+        .expect("cancel rename");
+    app.wait_for_gone("id:rename-input-sam@example.com", Duration::from_secs(2))
+        .expect("rename input closes");
+}

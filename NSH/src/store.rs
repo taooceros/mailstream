@@ -1975,6 +1975,15 @@ pub fn connect_calendar_account(
 pub fn load_settings() {
     spawn_app(async move {
         if let Ok(settings) = engine::engine().settings().await {
+            if let Some(SettingValue::Flag { enabled }) = settings
+                .settings
+                .iter()
+                .find(|e| e.key == "gpui.showFrameRate")
+                .map(|e| &e.value)
+                && store().fps_on.get_untracked() != *enabled
+            {
+                set_fps(*enabled);
+            }
             store().settings.set(Some(settings));
         }
     });
@@ -2025,6 +2034,66 @@ pub fn reset_setting(key: String) {
     });
 }
 
+pub fn set_text_setting(key: String, text: String) {
+    set_choice_setting(key, text);
+}
+
+pub fn set_addresses_setting(key: String, addresses: Vec<String>) {
+    spawn_app(async move {
+        match engine::engine()
+            .set_setting(key, SettingValue::Addresses { addresses })
+            .await
+        {
+            Ok(_) => load_settings(),
+            Err(err) => show_toast(format!("Setting failed: {err}"), None, true),
+        }
+    });
+}
+
+pub fn set_strings_setting(key: String, values: Vec<String>) {
+    spawn_app(async move {
+        match engine::engine()
+            .set_setting(key, SettingValue::Strings { values })
+            .await
+        {
+            Ok(_) => load_settings(),
+            Err(err) => show_toast(format!("Setting failed: {err}"), None, true),
+        }
+    });
+}
+
+pub fn retag_all() {
+    spawn_app(async move {
+        match engine::engine().retag().await {
+            Ok(()) => {
+                show_toast("Re-tagging all conversations started", None, false);
+                load_status();
+            }
+            Err(err) => show_toast(format!("Re-tag failed: {err}"), None, true),
+        }
+    });
+}
+
+/// Navigates directly to a conversation opened from an OS notification click.
+pub fn open_notification_mail(conversation_id: String) {
+    let s = store();
+    batch(|| {
+        s.section.set(Section::Mail);
+        s.open_bundle.set(None);
+        s.search_active.set(false);
+        s.search_query.set(String::new());
+    });
+    select_conversation(conversation_id);
+}
+
+/// Navigates directly to a Google Chat space opened from an OS notification click.
+pub fn open_notification_chat(account: String, space: String) {
+    let s = store();
+    s.section.set(Section::Chat);
+    load_chat_spaces();
+    open_chat_space(account, space);
+}
+
 pub fn set_appearance(choice: AppearanceChoice) {
     store().appearance.set(choice);
     let app = match choice {
@@ -2035,10 +2104,14 @@ pub fn set_appearance(choice: AppearanceChoice) {
     set_color_scheme(app);
 }
 
+pub fn set_fps(enabled: bool) {
+    store().fps_on.set(enabled);
+    set_fps_enabled(enabled);
+}
+
 pub fn toggle_fps() {
     let next = !store().fps_on.get_untracked();
-    store().fps_on.set(next);
-    set_fps_enabled(next);
+    set_fps(next);
 }
 
 // MARK: - Toast

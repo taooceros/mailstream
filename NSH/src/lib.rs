@@ -2,14 +2,19 @@
 //! (`Engine/` + `FFI/`) with Mailstream's other front ends.
 
 pub mod design;
+pub mod desktop_menu;
 pub mod engine;
+pub mod notifications;
 #[cfg(any(feature = "seed", test))]
 pub mod seed;
 pub mod store;
 pub mod swipe;
 pub mod ui;
 
-use nsh_core::{element::desktop::window as app_window, prelude::*};
+use nsh_core::{
+    element::desktop::{current_window, window as app_window},
+    prelude::*,
+};
 
 /// Exports [`App`] to `nsh` CLI runners (`nsh.json` `"root": "App"`).
 #[native_module("mailstream/native")]
@@ -23,9 +28,14 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     store::bootstrap();
     swipe::prefetch_preferences();
+    desktop_menu::install();
     app_window()
         .id("main")
         .title("Mailstream")
         .default_size(size(px(1240.0), px(800.0)))
-        .content(ui::shell)
+        .content(|| {
+            notifications::attach_window(current_window());
+            notifications::start();
+            ui::shell()
+        })
 }

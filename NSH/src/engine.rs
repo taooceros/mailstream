@@ -9,13 +9,14 @@ use std::sync::{Arc, LazyLock};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 pub use mailstream::{
-    Account, Address, Attachment, Avatar, BatchFailure, BatchResult, CalendarAgenda, CalendarItem,
-    CalendarPerson, Category, Change, ChatAccount, ChatAttachment, ChatBlock, ChatBlockKind,
-    ChatMessage, ChatRun, ChatRunEntry, ChatSpace, ChatSpaceKind, ChatSpaces, ChatSpan, ChatStyle,
-    ChatThread, ChatUser, Conversation, Draft, Event, EventListener, InlineParts,
-    InvitationStatus, ListQuery, Listing, MailError, MailWebView, Mailbox, MailboxRole, Mailstream,
-    MeetingInvitation, Message, Person, Provider, RemoteContent, ReplyOverrides, SettingEntry,
-    SettingValue, Settings, Status, Thread,
+    Account, Address, Attachment, AutoReadEntry, AutoReadLog, AutoReadReason, Avatar,
+    BatchFailure, BatchResult, CalendarAgenda, CalendarItem, CalendarPerson, Category, Change,
+    ChatAccount, ChatAttachment, ChatBlock, ChatBlockKind, ChatMessage, ChatRun, ChatRunEntry,
+    ChatSpace, ChatSpaceKind, ChatSpaces, ChatSpan, ChatStyle, ChatThread, ChatUser, Conversation,
+    DeviceSyncStatus, Draft, Event, EventListener, InlineParts, InvitationStatus, ListQuery,
+    Listing, MailError, MailWebView, Mailbox, MailboxRole, Mailstream, MeetingInvitation, Message,
+    NewChat, NewMail, OAuthClientInfo, Person, Provider, RemoteContent, ReplyOverrides,
+    SettingEntry, SettingValue, Settings, Status, SyncDevice, TaggingStatus, Thread,
 };
 
 static ENGINE: LazyLock<Arc<Mailstream>> = LazyLock::new(Mailstream::new);
