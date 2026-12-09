@@ -3,15 +3,19 @@
 //! - Connected Accounts with Google/Microsoft OAuth sign-in form, per-service authorization
 //!   status & incremental consent (`Mail`, `Contacts`, `Chat`, `Calendar`), per-account sync
 //!   error banners, inline rename, and confirmed removal
-//! - Full grouped `settings.json` editor without truncation (Sync, Notifications + macOS OS
-//!   permission status, AI tagging + tagging device picker + server-sync toggles + Re-tag All,
-//!   Auto-read + Recently Marked Read undo log, Remote content + Trusted Senders pill manager,
-//!   Layout, Performance, and any uncategorized keys) with boolean switches, choice pills,
-//!   validated number/text inputs, per-setting Reset, and searchable full-list sub-pages
+//! - Device Sync (iroh sync group: enable/pause toggle, this device + Sync Now, paired devices
+//!   with confirmed removal, one-time pairing code with live countdown and clipboard copy, join
+//!   by pairing code, Cloudflare Worker fallback, and confirmed group reset)
+//! - Full grouped `settings.json` editor without truncation (Sync, Notifications + OS permission
+//!   status, AI tagging + tagging device picker + server-sync toggles + Re-tag All, Auto-read +
+//!   Recently Marked Read undo log, Remote content + Trusted Senders pill manager, Layout,
+//!   Performance, and any uncategorized keys) with boolean switches, choice pills, validated
+//!   number/text inputs, per-setting Reset, and searchable full-list sub-pages
 //! - Engine Status card (version, last refresh, push state, AI tagging status, sync error)
-
 use std::collections::HashMap;
+use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use nsh_base::input;
 use nsh_core::notifications::NotificationPermission;
 use nsh_core::prelude::*;
@@ -19,10 +23,16 @@ use nsh_core::prelude::*;
 use crate::design::{Colors, account_color, icon, icon_button, icons, island_shadow, tag_chip};
 use crate::engine::{
     self, Account, AutoReadEntry, AutoReadLog, AutoReadReason, Category, DeviceSyncStatus,
-    OAuthClientInfo, Provider, SettingEntry, SettingValue, SyncDevice, TaggingStatus,
+    OAuthClientInfo, Provider, SettingEntry, SettingValue, SyncDevice, SyncMail, SyncTicket,
+    TaggingStatus,
 };
 use crate::notifications;
 use crate::store::{self, AppearanceChoice};
+
+#[cfg(target_os = "macos")]
+const MONO_FONT: &str = "Menlo";
+#[cfg(not(target_os = "macos"))]
+const MONO_FONT: &str = "monospace";
 
 /// Maximum number of items previewed inline before showing "View All (N)" (matching GPUI MS-422).
 const PREVIEW_LIMIT: usize = 5;
@@ -225,6 +235,42 @@ enum FullListKind {
     Addresses { key: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncBusy {
+    Toggle,
+    Pair,
+    Join,
+    Reset,
+    Remove,
+    Now,
+    Cloud,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PairCode {
+    code: String,
+    expires: Option<DateTime<Utc>>,
+}
+
+impl PairCode {
+    fn from_ticket(ticket: SyncTicket) -> Self {
+        let expires = DateTime::parse_from_rfc3339(&ticket.expires_at)
+            .ok()
+            .map(|at| at.with_timezone(&Utc));
+        Self {
+            code: ticket.ticket,
+            expires,
+        }
+    }
+
+    /// Remaining validity duration, or `None` once expired.
+    fn left_at(&self, now: DateTime<Utc>) -> Option<chrono::Duration> {
+        self.expires
+            .map(|at| at - now)
+            .filter(|left| *left > chrono::Duration::zero())
+    }
+}
+
 #[derive(Clone)]
 struct SettingsUiState {
     loaded_aux: Signal<bool>,
@@ -249,7 +295,20 @@ struct SettingsUiState {
     // Auxiliary engine views
     retag_started: Signal<bool>,
     auto_read_log: Signal<Option<AutoReadLog>>,
-    device_sync: Signal<Option<DeviceSyncStatus>>,
+    // Device sync (Sync Group) transient UI state
+    sync_busy: Signal<Option<SyncBusy>>,
+    sync_error: Signal<Option<String>>,
+    sync_ticket: Signal<Option<PairCode>>,
+    ticket_gen: Signal<u64>,
+    ticket_tick: Signal<u64>,
+    ticket_copied: Signal<bool>,
+    join_draft: Signal<String>,
+    sync_confirm_reset: Signal<bool>,
+    sync_confirm_remove: Signal<Option<String>>,
+    cloud_url_draft: Signal<String>,
+    cloud_url_synced: Signal<String>,
+    cloud_url_focused: Signal<bool>,
+    cloud_error: Signal<Option<String>>,
 
     // Full-list searchable subpage (GPUI `settings_list.rs` parity)
     full_list: Signal<Option<FullListKind>>,
@@ -279,7 +338,19 @@ impl Default for SettingsUiState {
 
             retag_started: signal(false),
             auto_read_log: signal(None),
-            device_sync: signal(None),
+            sync_busy: signal(None),
+            sync_error: signal(None),
+            sync_ticket: signal(None),
+            ticket_gen: signal(0),
+            ticket_tick: signal(0),
+            ticket_copied: signal(false),
+            join_draft: signal(String::new()),
+            sync_confirm_reset: signal(false),
+            sync_confirm_remove: signal(None),
+            cloud_url_draft: signal(String::new()),
+            cloud_url_synced: signal(String::new()),
+            cloud_url_focused: signal(false),
+            cloud_error: signal(None),
 
             full_list: signal(None),
             list_filter: signal(String::new()),
@@ -300,7 +371,7 @@ fn ensure_auxiliary_loaded() {
         store::load_accounts();
         store::load_status();
         load_auto_read_log();
-        load_device_sync();
+        store::load_device_sync();
         notifications::refresh_permission();
     }
 }
@@ -309,14 +380,6 @@ fn load_auto_read_log() {
     store::spawn_app(async move {
         if let Ok(log) = engine::engine().auto_read_log().await {
             ui_state().auto_read_log.set(Some(log));
-        }
-    });
-}
-
-fn load_device_sync() {
-    store::spawn_app(async move {
-        if let Ok(status) = engine::engine().sync_status().await {
-            ui_state().device_sync.set(Some(status));
         }
     });
 }
@@ -708,6 +771,358 @@ fn close_full_list() {
     ui_state().full_list.set(None);
 }
 
+// MARK: - Device Sync (Sync Group) Actions
+
+fn sync_cloud_url_from(status: &DeviceSyncStatus) {
+    let st = ui_state();
+    if st.cloud_url_focused.get_untracked() {
+        return;
+    }
+    let saved = status.cloud.url.clone().unwrap_or_default();
+    if st.cloud_url_synced.get_untracked() != saved {
+        batch(|| {
+            st.cloud_url_draft.set(saved.clone());
+            st.cloud_url_synced.set(saved);
+            st.cloud_error.set(None);
+        });
+    }
+}
+
+fn apply_device_sync_status(status: DeviceSyncStatus) {
+    let s = store::store();
+    sync_cloud_url_from(&status);
+    batch(|| {
+        s.device_sync.set(Some(status));
+        s.device_sync_error.set(None);
+    });
+}
+
+fn start_ticket_countdown(ticket: PairCode) {
+    let st = ui_state();
+    let expires = ticket.expires;
+    let next_gen = st.ticket_gen.get_untracked().wrapping_add(1);
+    batch(|| {
+        st.ticket_gen.set(next_gen);
+        st.sync_ticket.set(Some(ticket));
+        st.ticket_copied.set(false);
+        st.ticket_tick.update(|n| *n = n.wrapping_add(1));
+    });
+    if expires.is_some_and(|at| at > Utc::now()) {
+        store::spawn_app(async move {
+            loop {
+                timer(Duration::from_secs(1)).await;
+                let st = ui_state();
+                if st.ticket_gen.get_untracked() != next_gen {
+                    break;
+                }
+                st.ticket_tick.update(|n| *n = n.wrapping_add(1));
+                if !expires.is_some_and(|at| at > Utc::now()) {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn clear_sync_ticket() {
+    let st = ui_state();
+    let next_gen = st.ticket_gen.get_untracked().wrapping_add(1);
+    batch(|| {
+        st.ticket_gen.set(next_gen);
+        st.sync_ticket.set(None);
+        st.ticket_copied.set(false);
+    });
+}
+
+fn run_sync_action<F>(
+    busy: SyncBusy,
+    work: F,
+    refresh_all: bool,
+    after: impl FnOnce() + 'static,
+) where
+    F: Future<Output = Result<DeviceSyncStatus, mailstream::MailError>> + 'static,
+{
+    let st = ui_state();
+    if st.sync_busy.get_untracked().is_some() {
+        return;
+    }
+    batch(|| {
+        st.sync_busy.set(Some(busy));
+        st.sync_error.set(None);
+    });
+    store::spawn_app(async move {
+        let res = work.await;
+        let st = ui_state();
+        st.sync_busy.set(None);
+        match res {
+            Ok(status) => {
+                apply_device_sync_status(status);
+                after();
+                if refresh_all {
+                    store::refresh_after_sync_change();
+                }
+            }
+            Err(err) => {
+                st.sync_error.set(Some(err.to_string()));
+            }
+        }
+    });
+}
+
+fn toggle_device_sync(enable: bool) {
+    let st = ui_state();
+    if st.sync_busy.get_untracked().is_some() {
+        return;
+    }
+    batch(|| {
+        st.sync_confirm_reset.set(false);
+        st.sync_confirm_remove.set(None);
+    });
+    if !enable {
+        clear_sync_ticket();
+    }
+    run_sync_action(
+        SyncBusy::Toggle,
+        async move {
+            if enable {
+                engine::engine().sync_enable().await
+            } else {
+                engine::engine().sync_disable().await
+            }
+        },
+        true,
+        || {},
+    );
+}
+
+fn pair_device() {
+    let st = ui_state();
+    if st.sync_busy.get_untracked().is_some() {
+        return;
+    }
+    let needs_enable = store::store()
+        .device_sync
+        .with_untracked(|status| status.as_ref().is_none_or(|s| !s.enabled));
+    batch(|| {
+        st.sync_busy.set(Some(SyncBusy::Pair));
+        st.sync_confirm_reset.set(false);
+        st.sync_confirm_remove.set(None);
+        st.sync_error.set(None);
+        st.ticket_copied.set(false);
+    });
+    store::spawn_app(async move {
+        let res: Result<(DeviceSyncStatus, SyncTicket), mailstream::MailError> = async {
+            if needs_enable {
+                engine::engine().sync_enable().await?;
+            }
+            let ticket = engine::engine().sync_pair_ticket().await?;
+            let status = engine::engine().sync_status().await?;
+            Ok((status, ticket))
+        }
+        .await;
+        let st = ui_state();
+        st.sync_busy.set(None);
+        match res {
+            Ok((status, ticket)) => {
+                apply_device_sync_status(status);
+                start_ticket_countdown(PairCode::from_ticket(ticket));
+            }
+            Err(err) => {
+                st.sync_error.set(Some(err.to_string()));
+            }
+        }
+    });
+}
+
+fn copy_sync_ticket() {
+    let st = ui_state();
+    let Some(code) = st
+        .sync_ticket
+        .with_untracked(|ticket| ticket.as_ref().map(|t| t.code.clone()))
+    else {
+        return;
+    };
+    st.ticket_copied.set(true);
+    store::spawn_app(async move {
+        let _ = set_clipboard_text(code).await;
+        store::show_toast("Pairing code copied", None, false);
+    });
+}
+
+fn join_sync() {
+    let st = ui_state();
+    if st.sync_busy.get_untracked().is_some() {
+        return;
+    }
+    let ticket = st.join_draft.get_untracked().trim().to_owned();
+    if ticket.is_empty() {
+        st.sync_error.set(Some(
+            "Paste a pairing code from another device to join its sync group.".to_owned(),
+        ));
+        return;
+    }
+    batch(|| {
+        st.sync_confirm_reset.set(false);
+        st.sync_confirm_remove.set(None);
+    });
+    run_sync_action(
+        SyncBusy::Join,
+        async move { engine::engine().sync_join(ticket).await },
+        true,
+        || {
+            let st = ui_state();
+            clear_sync_ticket();
+            batch(|| {
+                st.join_draft.set(String::new());
+                st.cloud_error.set(None);
+            });
+            store::show_toast("Joined sync group", None, false);
+        },
+    );
+}
+
+fn sync_now() {
+    run_sync_action(
+        SyncBusy::Now,
+        async { engine::engine().sync_now().await },
+        true,
+        || {},
+    );
+}
+
+fn reset_sync_group() {
+    let st = ui_state();
+    if st.sync_busy.get_untracked().is_some() {
+        return;
+    }
+    st.sync_confirm_reset.set(false);
+    run_sync_action(
+        SyncBusy::Reset,
+        async { engine::engine().sync_reset(true).await },
+        true,
+        || {
+            clear_sync_ticket();
+            ui_state().cloud_error.set(None);
+            store::show_toast("Sync group reset", None, false);
+        },
+    );
+}
+
+fn remove_sync_device(id: String) {
+    run_sync_action(
+        SyncBusy::Remove,
+        async move { engine::engine().sync_remove(id).await },
+        true,
+        || {
+            ui_state().sync_confirm_remove.set(None);
+            store::show_toast("Device removed from sync group", None, false);
+        },
+    );
+}
+
+fn toggle_cloud_drop(enable: bool) {
+    let st = ui_state();
+    if st.sync_busy.get_untracked().is_some() {
+        return;
+    }
+    let url = st.cloud_url_draft.get_untracked().trim().to_owned();
+    if enable && url.is_empty() {
+        st.cloud_error
+            .set(Some("Enter your Cloudflare Worker's URL first.".to_owned()));
+        return;
+    }
+    batch(|| {
+        st.sync_busy.set(Some(SyncBusy::Cloud));
+        st.cloud_error.set(None);
+    });
+    store::spawn_app(async move {
+        let res = if enable {
+            engine::engine().sync_cloud_enable(url).await
+        } else {
+            engine::engine().sync_cloud_disable().await
+        };
+        let st = ui_state();
+        st.sync_busy.set(None);
+        match res {
+            Ok(status) => {
+                apply_device_sync_status(status);
+            }
+            Err(err) => {
+                st.cloud_error.set(Some(err.to_string()));
+            }
+        }
+    });
+}
+
+fn device_sync_status_line(status: &DeviceSyncStatus) -> String {
+    if !status.available {
+        status
+            .problem
+            .as_ref()
+            .map_or_else(|| "Unavailable.".to_owned(), |problem| format!("Unavailable · {problem}"))
+    } else if status.enabled {
+        match &status.last_sync {
+            Some(at) => format!("On · Last synced {}", mailstream::message_date(Some(at.clone()))),
+            None if status.devices.len() > 1 => "On · Paired".to_owned(),
+            None => "On · Waiting for another device to join".to_owned(),
+        }
+    } else if status.paused {
+        "Paused · Local changes wait until you turn sync back on.".to_owned()
+    } else {
+        "Off · Not connected to any relay or sync group.".to_owned()
+    }
+}
+
+fn cloud_drop_status_line(status: &DeviceSyncStatus, busy: bool) -> String {
+    let cloud = &status.cloud;
+    let date = |at: &String| mailstream::message_date(Some(at.clone()));
+    if busy {
+        "Contacting the Worker…".to_owned()
+    } else if !cloud.enabled {
+        "Off · Changes reach another device only while both are online.".to_owned()
+    } else if !status.enabled {
+        "On · Waits until device sync is on again.".to_owned()
+    } else {
+        match (&cloud.last_upload, &cloud.last_received) {
+            (Some(up), Some(down)) => {
+                format!("On · Uploaded {} · Received {}", date(up), date(down))
+            }
+            (Some(up), None) => format!("On · Uploaded {}", date(up)),
+            (None, Some(down)) => format!("On · Received {}", date(down)),
+            (None, None) => "On".to_owned(),
+        }
+    }
+}
+
+fn pair_countdown_label(left: Option<chrono::Duration>) -> String {
+    match left {
+        Some(left) => format!(
+            "Pairing code · expires in {}:{:02}",
+            left.num_minutes(),
+            left.num_seconds() % 60
+        ),
+        None => "Pairing code expired".to_owned(),
+    }
+}
+
+fn sync_mail_summary(mail: &SyncMail) -> Option<String> {
+    if mail.messages == 0 {
+        return None;
+    }
+    let noun = if mail.messages == 1 { "message" } else { "messages" };
+    if mail.gmail_units > 0 {
+        Some(format!(
+            "Synced {} {noun} directly from paired devices (~{} Gmail quota units saved)",
+            mail.messages, mail.gmail_units
+        ))
+    } else {
+        Some(format!(
+            "Synced {} {noun} directly from paired devices",
+            mail.messages
+        ))
+    }
+}
+
 // MARK: - Root Settings View
 
 pub fn settings_view() -> impl IntoElement {
@@ -765,6 +1180,8 @@ fn main_settings_page() -> View {
                     .child(appearance_card())
                     // 2. Connected Accounts & OAuth
                     .child(accounts_card())
+                    // 3. Device Sync (Sync Group)
+                    .child(device_sync_card())
                     // 3. Settings issues & all categorized Engine Settings (no truncation)
                     .child(dynamic(move || {
                         let Some(settings) = s.settings.get() else {
@@ -1503,6 +1920,783 @@ fn oauth_client_form(meta: ClientFormMeta) -> View {
         )
 }
 
+// MARK: - Device Sync (Sync Group) Card
+
+fn device_sync_card() -> View {
+    let s = store::store();
+    let st = ui_state();
+
+    effect(move || {
+        if let Some(status) = s.device_sync.get() {
+            sync_cloud_url_from(&status);
+        }
+    });
+
+    settings_card(
+        "Device sync",
+        "Syncs your accounts, trusted senders, auto-read, and AI tagging preferences directly between your devices with iroh; sign-ins travel encrypted for each device. Off until enabled or paired, so Mailstream does not connect to a relay on its own.",
+    )
+    .test_id("device-sync-card")
+    // 1. Loading / Status / Master switch / This device / Paired devices
+    .child(dynamic(move || {
+        let Some(status) = s.device_sync.get() else {
+            return vec![
+                view()
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(Colors::line())
+                    .child(
+                        text("Loading device sync…")
+                            .text_size(px(12.0))
+                            .text_color(Colors::muted()),
+                    )
+                    .into_element(),
+            ];
+        };
+
+        let busy = st.sync_busy.get();
+        let available = status.available;
+        let interactive = available && busy.is_none();
+        let grouped = status.namespace.is_some();
+        let enabled = status.enabled;
+        let confirming_remove = st.sync_confirm_remove.get();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        // Problem banner (when available; unavailable already explains in the status line)
+        if available
+            && let Some(problem) = status.problem.as_ref()
+        {
+            rows.push(error_banner(problem.clone()).into_element());
+        }
+
+        // Master switch row
+        let status_line = device_sync_status_line(&status);
+        let mut toggle_meta = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(2.0))
+            .child(
+                text("Cross-device settings sync")
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::text()),
+            )
+            .child(
+                text(status_line)
+                    .text_size(px(11.5))
+                    .text_color(Colors::muted())
+                    .test_id("device-sync-status"),
+            );
+        if let Some(mail_note) = sync_mail_summary(&status.mail) {
+            toggle_meta = toggle_meta.child(
+                text(mail_note)
+                    .text_size(px(11.0))
+                    .text_color(Colors::muted()),
+            );
+        }
+        rows.push(
+            view()
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(Colors::line())
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(toggle_meta)
+                .child(
+                    toggle_pill_disabled(
+                        move || enabled,
+                        !interactive,
+                        move || toggle_device_sync(!enabled),
+                    )
+                    .test_id("device-sync-toggle"),
+                )
+                .into_element(),
+        );
+
+        // This device + Sync Now row
+        let this_device = status
+            .endpoint_id
+            .as_ref()
+            .and_then(|id| status.devices.iter().find(|d| &d.id == id));
+        let this_title =
+            this_device.map_or_else(|| "This device".to_owned(), |d| d.name.clone());
+        let mut this_detail = match (this_device, &status.endpoint_id) {
+            (Some(device), Some(id)) => {
+                format!("{} · ID {}", platform_label(&device.platform), short_id(id))
+            }
+            (None, Some(id)) => {
+                format!(
+                    "{} · ID {}",
+                    platform_label(std::env::consts::OS),
+                    short_id(id)
+                )
+            }
+            (_, None) => "Endpoint ID appears once device sync opens.".to_owned(),
+        };
+        if let Some(ns) = status.namespace.as_deref() {
+            this_detail.push_str(&format!(" · Group {}", short_id(ns)));
+        }
+        let sync_now_label = if busy == Some(SyncBusy::Now) {
+            "Syncing…"
+        } else {
+            "Sync Now"
+        };
+        let sync_now_enabled = interactive && enabled;
+        rows.push(
+            view()
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(Colors::line())
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(this_title)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text())
+                                .number_of_lines(1),
+                        )
+                        .child(
+                            text(this_detail)
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted()),
+                        ),
+                )
+                .child(
+                    action_button_disabled(
+                        sync_now_label,
+                        ButtonTone::Secondary,
+                        !sync_now_enabled,
+                        sync_now,
+                    )
+                    .test_id("sync-now"),
+                )
+                .into_element(),
+        );
+
+        // Paired devices list (when grouped)
+        if grouped {
+            let peers: Vec<&SyncDevice> = status
+                .devices
+                .iter()
+                .filter(|d| Some(&d.id) != status.endpoint_id.as_ref())
+                .collect();
+            let mut devices_block = view()
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(Colors::line())
+                .gap(px(8.0))
+                .child(
+                    text("Paired devices")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Colors::muted()),
+                );
+            if peers.is_empty() {
+                devices_block = devices_block.child(
+                    text(if status.paused {
+                        "Paired devices show again once you turn sync back on."
+                    } else {
+                        "No other devices paired yet. Create a pairing code below or paste one from another device."
+                    })
+                    .text_size(px(12.0))
+                    .text_color(Colors::muted()),
+                );
+            } else {
+                for peer in peers {
+                    let seen = mailstream::message_date(Some(peer.last_seen.clone()));
+                    let mut meta = format!(
+                        "{} · ID {} · Last synced {seen}",
+                        platform_label(&peer.platform),
+                        short_id(&peer.id)
+                    );
+                    if peer.accounts {
+                        meta.push_str(" · Has your accounts");
+                    }
+                    let peer_id = peer.id.clone();
+                    let peer_id_btn = peer_id.clone();
+                    let is_confirming = confirming_remove.as_deref() == Some(peer.id.as_str());
+
+                    let mut peer_row = view().gap(px(8.0)).child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        text(peer.name.clone())
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Colors::text())
+                                            .number_of_lines(1),
+                                    )
+                                    .child(
+                                        text(meta)
+                                            .text_size(px(11.5))
+                                            .text_color(Colors::muted()),
+                                    ),
+                            )
+                            .child(
+                                action_button_disabled(
+                                    "Remove…",
+                                    ButtonTone::PlainDanger,
+                                    !interactive,
+                                    move || {
+                                        let st = ui_state();
+                                        batch(|| {
+                                            st.sync_confirm_remove.set(Some(peer_id_btn.clone()));
+                                            st.sync_confirm_reset.set(false);
+                                        });
+                                    },
+                                )
+                                .test_id(&format!("remove-sync-{peer_id}")),
+                            ),
+                    );
+
+                    if is_confirming {
+                        let confirm_id = peer.id.clone();
+                        let removing_label = if busy == Some(SyncBusy::Remove) {
+                            "Removing…"
+                        } else {
+                            "Remove Device"
+                        };
+                        peer_row = peer_row.child(
+                            view()
+                                .p(px(12.0))
+                                .rounded(px(9.0))
+                                .bg(Colors::danger_fill())
+                                .border_1()
+                                .border_color(Colors::danger())
+                                .gap(px(6.0))
+                                .child(
+                                    text(format!("Remove {}?", peer.name))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Colors::text()),
+                                )
+                                .child(
+                                    text("It stops syncing with your other devices, can't get mail from them and gets no new sign-ins; your other devices keep syncing. It keeps the sign-ins it already has: to cut it off, remove Mailstream's access in your Google or Microsoft account settings. You can pair it again later.")
+                                        .text_size(px(11.5))
+                                        .text_color(Colors::muted()),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap(px(6.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            action_button("Cancel", ButtonTone::Secondary, || {
+                                                ui_state().sync_confirm_remove.set(None);
+                                            })
+                                            .test_id("remove-sync-cancel"),
+                                        )
+                                        .child(
+                                            action_button_disabled(
+                                                removing_label,
+                                                ButtonTone::Danger,
+                                                !interactive,
+                                                move || remove_sync_device(confirm_id.clone()),
+                                            )
+                                            .test_id("remove-sync-confirm"),
+                                        ),
+                                ),
+                        );
+                    }
+
+                    devices_block = devices_block.child(peer_row);
+                }
+            }
+            rows.push(devices_block.into_element());
+        }
+
+        rows
+    }))
+    // 2. Cloudflare Worker fallback (mounted stably while grouped so typing never loses focus)
+    .child(dynamic(move || {
+        let grouped = s
+            .device_sync
+            .with(|status| status.as_ref().is_some_and(|st| st.namespace.is_some()));
+        if !grouped {
+            return None;
+        }
+        Some(cloud_drop_section().into_element())
+    }))
+    // 3. Pair another device & Join by pairing code (mounted stably once status loads)
+    .child(dynamic(move || {
+        let loaded = s.device_sync.with(|status| status.is_some());
+        if !loaded {
+            return None;
+        }
+        Some(pair_and_join_section().into_element())
+    }))
+    // 4. Reset sync group (when grouped)
+    .child(dynamic(move || {
+        let status = s.device_sync.get()?;
+        if status.namespace.is_none() {
+            return None;
+        }
+        let busy = st.sync_busy.get();
+        let interactive = status.available && busy.is_none();
+        let confirming = st.sync_confirm_reset.get();
+
+        if confirming {
+            let reset_label = if busy == Some(SyncBusy::Reset) {
+                "Resetting…"
+            } else {
+                "Reset Sync Group"
+            };
+            Some(
+                view()
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(Colors::line())
+                    .child(
+                        view()
+                            .p(px(12.0))
+                            .rounded(px(9.0))
+                            .bg(Colors::danger_fill())
+                            .border_1()
+                            .border_color(Colors::danger())
+                            .gap(px(6.0))
+                            .child(
+                                text("Reset sync group?")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Colors::text()),
+                            )
+                            .child(
+                                text("Starts a new sync group carrying over your synced settings and accounts; pair every other device again. To drop just one device, remove it under Paired devices instead.")
+                                    .text_size(px(11.5))
+                                    .text_color(Colors::muted()),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .pt(px(2.0))
+                                    .child(
+                                        action_button("Cancel", ButtonTone::Secondary, || {
+                                            ui_state().sync_confirm_reset.set(false);
+                                        })
+                                        .test_id("reset-sync-cancel"),
+                                    )
+                                    .child(
+                                        action_button_disabled(
+                                            reset_label,
+                                            ButtonTone::Danger,
+                                            !interactive,
+                                            reset_sync_group,
+                                        )
+                                        .test_id("reset-sync-confirm"),
+                                    ),
+                            ),
+                    )
+                    .into_element(),
+            )
+        } else {
+            Some(
+                view()
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(Colors::line())
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text("Reset sync group")
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Colors::text()),
+                            )
+                            .child(
+                                text("Start over with a new group that every device must pair with again.")
+                                    .text_size(px(11.5))
+                                    .text_color(Colors::muted()),
+                            ),
+                    )
+                    .child(
+                        action_button_disabled(
+                            "Reset Sync Group…",
+                            ButtonTone::PlainDanger,
+                            !interactive,
+                            || {
+                                let st = ui_state();
+                                batch(|| {
+                                    st.sync_confirm_reset.set(true);
+                                    st.sync_confirm_remove.set(None);
+                                });
+                            },
+                        )
+                        .test_id("reset-sync"),
+                    )
+                    .into_element(),
+            )
+        }
+    }))
+    // 5. Device sync error feedback
+    .child(dynamic(move || {
+        let err = st.sync_error.get().or_else(|| s.device_sync_error.get())?;
+        Some(
+            text(err)
+                .text_size(px(11.5))
+                .text_color(Colors::danger())
+                .pt(px(2.0))
+                .test_id("device-sync-error")
+                .into_element(),
+        )
+    }))
+}
+
+fn cloud_drop_section() -> View {
+    let s = store::store();
+    let st = ui_state();
+
+    view()
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(Colors::line())
+        .gap(px(8.0))
+        .child(dynamic(move || {
+            let Some(status) = s.device_sync.get() else {
+                return None;
+            };
+            let busy = st.sync_busy.get();
+            let interactive = status.available && busy.is_none();
+            let on = status.cloud.enabled;
+            let state_text = cloud_drop_status_line(&status, busy == Some(SyncBusy::Cloud));
+            Some(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text("Cloudflare fallback")
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Colors::text()),
+                            )
+                            .child(
+                                text(state_text)
+                                    .text_size(px(11.5))
+                                    .text_color(Colors::muted())
+                                    .test_id("cloud-drop-status"),
+                            ),
+                    )
+                    .child(
+                        toggle_pill_disabled(
+                            move || on,
+                            !interactive,
+                            move || toggle_cloud_drop(!on),
+                        )
+                        .test_id("cloud-drop-toggle"),
+                    )
+                    .into_element(),
+            )
+        }))
+        .child(
+            view()
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .bg(Colors::background())
+                .border_1()
+                .border_color(move || {
+                    if st.cloud_url_focused.get() {
+                        Colors::accent()
+                    } else {
+                        Colors::border()
+                    }
+                })
+                .justify_center()
+                .child(
+                    input()
+                        .h(px(26.0))
+                        .text_size(px(12.0))
+                        .text_color(Colors::text())
+                        .placeholder_color(Colors::placeholder_hsla)
+                        .placeholder(
+                            "Worker URL, like https://mailstream-sync-drop.<you>.workers.dev",
+                        )
+                        .value(move || st.cloud_url_draft.get())
+                        .on_focus(move || st.cloud_url_focused.set(true))
+                        .on_blur(move || st.cloud_url_focused.set(false))
+                        .on_change(move |v: &str| {
+                            st.cloud_url_draft.set(v.to_owned());
+                            st.cloud_error.set(None);
+                        })
+                        .on_submit(move |_: &str| toggle_cloud_drop(true))
+                        .test_id("cloud-drop-url"),
+                ),
+        )
+        .child(
+            text("Shared across this sync group: turning this on or off applies to every device in the group, and devices that join inherit it. Keeps an encrypted copy of the synced settings and accounts on a Cloudflare Worker (SyncDrop/ in the Mailstream repository), so devices that are never online at the same time still sync. The Worker sees only ciphertext under ids derived from this sync group; turning this off or resetting the group deletes stored copies. Off for new groups until turned on.")
+                .text_size(px(11.5))
+                .text_color(Colors::muted()),
+        )
+        .child(dynamic(move || {
+            let problem = st.cloud_error.get().or_else(|| {
+                s.device_sync
+                    .with(|status| status.as_ref().and_then(|st| st.cloud.problem.clone()))
+            })?;
+            Some(
+                text(problem)
+                    .text_size(px(11.5))
+                    .text_color(Colors::danger())
+                    .test_id("cloud-drop-error")
+                    .into_element(),
+            )
+        }))
+}
+
+fn pair_and_join_section() -> View {
+    let s = store::store();
+    let st = ui_state();
+
+    view()
+        .py(px(10.0))
+        .border_t_1()
+        .border_color(Colors::line())
+        .gap(px(12.0))
+        // Pair another device / active pairing code
+        .child(dynamic(move || {
+            let available = s
+                .device_sync
+                .with(|status| status.as_ref().is_some_and(|st| st.available));
+            let busy = st.sync_busy.get();
+            let interactive = available && busy.is_none();
+
+            match st.sync_ticket.get() {
+                Some(ticket) => {
+                    let _ = st.ticket_tick.get();
+                    let left = ticket.left_at(Utc::now());
+                    let live = left.is_some();
+                    let title = pair_countdown_label(left);
+                    let detail = if live {
+                        "Paste it on your other device and click Join, or run `mailstream sync join '<code>'` there. It works once, and this device must stay open until the other one joins. The device that joins also gets your signed-in accounts, without signing in again."
+                    } else {
+                        "Codes work once, for 10 minutes. Create a new one when the other device is ready."
+                    };
+                    let copied = st.ticket_copied.get();
+
+                    let primary_btn = if live {
+                        action_button(
+                            if copied { "Copied" } else { "Copy" },
+                            ButtonTone::Primary,
+                            copy_sync_ticket,
+                        )
+                        .test_id("copy-sync-ticket")
+                    } else {
+                        action_button_disabled(
+                            "New Code",
+                            ButtonTone::Primary,
+                            !interactive,
+                            pair_device,
+                        )
+                        .test_id("new-sync-ticket")
+                    };
+
+                    view()
+                        .p(px(12.0))
+                        .rounded(px(9.0))
+                        .bg(Colors::background())
+                        .border_1()
+                        .border_color(Colors::line())
+                        .gap(px(8.0))
+                        .test_id("sync-ticket-box")
+                        .child(
+                            text(title)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text()),
+                        )
+                        .child(
+                            text(detail)
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted()),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(Colors::fill())
+                                        .border_1()
+                                        .border_color(Colors::line())
+                                        .justify_center()
+                                        .child(
+                                            text(ticket.code)
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.0))
+                                                .text_color(if live {
+                                                    Colors::text()
+                                                } else {
+                                                    Colors::muted()
+                                                })
+                                                .number_of_lines(1)
+                                                .test_id("sync-ticket-code"),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(primary_btn)
+                                        .child(
+                                            action_button(
+                                                "Done",
+                                                ButtonTone::Secondary,
+                                                clear_sync_ticket,
+                                            )
+                                            .test_id("done-sync-ticket"),
+                                        ),
+                                ),
+                        )
+                        .into_element()
+                }
+                None => {
+                    let pair_label = if busy == Some(SyncBusy::Pair) {
+                        "Creating…"
+                    } else {
+                        "Pair Another Device"
+                    };
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text("Pair another device")
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Colors::text()),
+                                )
+                                .child(
+                                    text("Creates a one-time code for your other device, valid for 10 minutes. The device that joins with it also gets your signed-in accounts.")
+                                        .text_size(px(11.5))
+                                        .text_color(Colors::muted()),
+                                ),
+                        )
+                        .child(
+                            action_button_disabled(
+                                pair_label,
+                                ButtonTone::Secondary,
+                                !interactive,
+                                pair_device,
+                            )
+                            .test_id("pair-device"),
+                        )
+                        .into_element()
+                }
+            }
+        }))
+        // Join an existing sync group (stable input outside dynamic so typing never blurs)
+        .child(
+            view()
+                .gap(px(6.0))
+                .child(
+                    text("Or paste a pairing code from a device already in a sync group:")
+                        .text_size(px(11.5))
+                        .text_color(Colors::muted()),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(30.0))
+                                .px(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(Colors::background())
+                                .border_1()
+                                .border_color(Colors::border())
+                                .justify_center()
+                                .child(
+                                    input()
+                                        .h(px(26.0))
+                                        .text_size(px(12.0))
+                                        .text_color(Colors::text())
+                                        .placeholder_color(Colors::placeholder_hsla)
+                                        .placeholder("Paste a pairing code from another device")
+                                        .value(move || st.join_draft.get())
+                                        .on_change(move |v: &str| {
+                                            st.join_draft.set(v.to_owned());
+                                        })
+                                        .on_submit(move |_: &str| join_sync())
+                                        .test_id("join-sync-input"),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let available = s
+                                .device_sync
+                                .with(|status| status.as_ref().is_some_and(|st| st.available));
+                            let busy = st.sync_busy.get();
+                            let interactive = available && busy.is_none();
+                            let join_label = if busy == Some(SyncBusy::Join) {
+                                "Joining…"
+                            } else {
+                                "Join"
+                            };
+                            action_button_disabled(
+                                join_label,
+                                ButtonTone::Secondary,
+                                !interactive,
+                                join_sync,
+                            )
+                            .test_id("join-sync-btn")
+                            .into_element()
+                        })),
+                ),
+        )
+}
+
 // MARK: - Notification Permission Row
 
 fn notification_permission_row() -> View {
@@ -2160,7 +3354,7 @@ fn tagging_devices_row(entry: SettingEntry) -> View {
         .child(header);
 
     if mode == "selected" {
-        let st = ui_state();
+        let s = store::store();
         row = row.child(dynamic(move || {
             let selected: Vec<String> = store::setting_entry(TAGGING_DEVICES)
                 .and_then(|e| match e.value {
@@ -2168,7 +3362,7 @@ fn tagging_devices_row(entry: SettingEntry) -> View {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let status = st.device_sync.get();
+            let status = s.device_sync.get();
             let me = status.as_ref().and_then(|s| s.endpoint_id.as_deref());
             let mut rows: Vec<(String, String)> = Vec::new();
 
@@ -2255,6 +3449,21 @@ fn tagging_devices_row(entry: SettingEntry) -> View {
             if selected.is_empty() {
                 list = list.child(
                     text("No devices selected. Automatic AI tagging is paused on all devices; existing and server tags still display and sync.")
+                        .text_size(px(11.5))
+                        .text_color(Colors::muted()),
+                );
+            }
+            if let Some(hint) = status.as_ref().and_then(|st| {
+                if st.enabled {
+                    None
+                } else if st.paused {
+                    Some("Device sync is paused — turn it on above to see all paired devices.")
+                } else {
+                    Some("Enable Device sync above to see and pick your paired devices.")
+                }
+            }) {
+                list = list.child(
+                    text(hint)
                         .text_size(px(11.5))
                         .text_color(Colors::muted()),
                 );
@@ -2884,12 +4093,19 @@ fn appearance_pill(label: &'static str, choice: AppearanceChoice) -> View {
 }
 
 fn toggle_pill(is_on: impl Fn() -> bool + Copy + 'static, on_toggle: impl Fn() + 'static) -> View {
+    toggle_pill_disabled(is_on, false, on_toggle)
+}
+
+fn toggle_pill_disabled(
+    is_on: impl Fn() -> bool + Copy + 'static,
+    disabled: bool,
+    on_toggle: impl Fn() + 'static,
+) -> View {
     view()
         .w(px(40.0))
         .h(px(22.0))
         .p(px(2.0))
         .rounded_full()
-        .cursor(Cursor::Pointer)
         .flex_row()
         .items_center()
         .flex_shrink_0()
@@ -2900,7 +4116,8 @@ fn toggle_pill(is_on: impl Fn() -> bool + Copy + 'static, on_toggle: impl Fn() +
                 Colors::border()
             }
         })
-        .on_press(on_toggle)
+        .when(disabled, |v| v.opacity(0.45))
+        .when(!disabled, |v| v.cursor(Cursor::Pointer).on_press(on_toggle))
         .child(
             view()
                 .w(px(18.0))
@@ -3003,5 +4220,93 @@ mod tests {
             ]
         );
         assert!(parse_added_addresses(" ,  \n ").is_empty());
+    }
+
+    #[test]
+    fn device_sync_status_and_cloud_lines_cover_all_states() {
+        let mut status = DeviceSyncStatus {
+            available: false,
+            enabled: false,
+            paused: false,
+            endpoint_id: None,
+            namespace: None,
+            devices: vec![],
+            last_sync: None,
+            problem: Some("Another process holds sync".to_owned()),
+            cloud: crate::engine::SyncCloud::default(),
+            mail: SyncMail::default(),
+        };
+        assert_eq!(
+            device_sync_status_line(&status),
+            "Unavailable · Another process holds sync"
+        );
+
+        status.available = true;
+        status.problem = None;
+        assert_eq!(
+            device_sync_status_line(&status),
+            "Off · Not connected to any relay or sync group."
+        );
+
+        status.paused = true;
+        assert_eq!(
+            device_sync_status_line(&status),
+            "Paused · Local changes wait until you turn sync back on."
+        );
+
+        status.paused = false;
+        status.enabled = true;
+        assert_eq!(
+            device_sync_status_line(&status),
+            "On · Waiting for another device to join"
+        );
+
+        status.devices.push(SyncDevice {
+            id: "dev-a".to_owned(),
+            name: "Mac".to_owned(),
+            platform: "macos".to_owned(),
+            last_seen: "2026-12-09T10:00:00Z".to_owned(),
+            accounts: true,
+        });
+        status.devices.push(SyncDevice {
+            id: "dev-b".to_owned(),
+            name: "Pixel".to_owned(),
+            platform: "android".to_owned(),
+            last_seen: "2026-12-09T10:01:00Z".to_owned(),
+            accounts: true,
+        });
+        assert_eq!(device_sync_status_line(&status), "On · Paired");
+
+        // Cloud drop status lines
+        assert_eq!(
+            cloud_drop_status_line(&status, false),
+            "Off · Changes reach another device only while both are online."
+        );
+        assert_eq!(
+            cloud_drop_status_line(&status, true),
+            "Contacting the Worker…"
+        );
+        status.cloud.enabled = true;
+        assert_eq!(cloud_drop_status_line(&status, false), "On");
+        status.enabled = false;
+        assert_eq!(
+            cloud_drop_status_line(&status, false),
+            "On · Waits until device sync is on again."
+        );
+
+        // Pairing countdown + peer mail summary
+        assert_eq!(
+            pair_countdown_label(Some(chrono::Duration::seconds(545))),
+            "Pairing code · expires in 9:05"
+        );
+        assert_eq!(pair_countdown_label(None), "Pairing code expired");
+        assert_eq!(sync_mail_summary(&SyncMail::default()), None);
+        assert_eq!(
+            sync_mail_summary(&SyncMail {
+                messages: 3,
+                gmail_units: 180
+            }),
+            Some("Synced 3 messages directly from paired devices (~180 Gmail quota units saved)".to_owned())
+        );
     }
 }

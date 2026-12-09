@@ -12,8 +12,8 @@ use nsh_core::prelude::*;
 
 use crate::engine::{
     self, Account, CalendarAgenda, CalendarItem, Category, ChatSpaces, ChatThread, ChatUser,
-    Conversation, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole, Message, RemoteContent,
-    SettingEntry, SettingValue, Settings, Status, Thread,
+    Conversation, DeviceSyncStatus, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole,
+    Message, RemoteContent, SettingEntry, SettingValue, Settings, Status, Thread,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -361,6 +361,8 @@ pub struct AppStore {
 
     // Settings & chrome
     pub settings: Signal<Option<Settings>>,
+    pub device_sync: Signal<Option<DeviceSyncStatus>>,
+    pub device_sync_error: Signal<Option<String>>,
     pub appearance: Signal<AppearanceChoice>,
     pub fps_on: Signal<bool>,
 }
@@ -419,6 +421,8 @@ impl Default for AppStore {
             selected_event_id: signal(None),
 
             settings: signal(None),
+            device_sync: signal(None),
+            device_sync_error: signal(None),
             appearance: signal(AppearanceChoice::System),
             fps_on: signal(false),
         }
@@ -493,6 +497,10 @@ pub fn bootstrap() {
                     if let Some(id) = store().selected_id.get_untracked() {
                         check_remote(id);
                     }
+                }
+                Event::DeviceSync => {
+                    load_device_sync();
+                    load_status();
                 }
                 _ => {}
             }
@@ -801,7 +809,10 @@ pub fn select_section(section: Section) {
         Section::Mail => {}
         Section::Chat => load_chat_spaces(),
         Section::Calendar => load_calendar(),
-        Section::Settings => load_settings(),
+        Section::Settings => {
+            load_settings();
+            load_device_sync();
+        }
     }
 }
 
@@ -2398,6 +2409,35 @@ pub fn load_settings() {
             store().settings.set(Some(settings));
         }
     });
+}
+
+pub fn load_device_sync() {
+    spawn_app(async move {
+        match engine::engine().sync_status().await {
+            Ok(status) => {
+                let s = store();
+                batch(|| {
+                    s.device_sync.set(Some(status));
+                    s.device_sync_error.set(None);
+                });
+            }
+            Err(err) => {
+                store().device_sync_error.set(Some(err.to_string()));
+            }
+        }
+    });
+}
+
+/// Reloads settings, accounts, mailboxes, mail list, chat, calendar, and status after a sync
+/// group change that may have delivered synced accounts or preferences from peers.
+pub fn refresh_after_sync_change() {
+    load_settings();
+    load_accounts();
+    load_mailboxes();
+    load_status();
+    reload_mail_list(true);
+    load_chat_spaces();
+    load_calendar();
 }
 
 pub fn set_bool_setting(key: String, enabled: bool) {

@@ -1049,3 +1049,153 @@ fn settings_accounts_oauth_menu_bar_and_trusted_senders_flow() {
     app.wait_for_gone("id:rename-input-sam@example.com", Duration::from_secs(2))
         .expect("rename input closes");
 }
+
+#[test]
+fn device_sync_group_create_pair_join_cloud_remove_pause_reset_flow() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.press("id:tab-settings").expect("switch to Settings");
+    app.wait_for("id:device-sync-card").expect("Device sync card renders");
+    app.wait_for("Off · Not connected to any relay or sync group.")
+        .expect("initial off status renders");
+
+    // 1. Enable sync group via master switch.
+    app.press("id:device-sync-toggle").expect("enable device sync");
+    app.wait_for("On · Waiting for another device to join")
+        .expect("sync group enabled");
+    app.wait_for("Paired devices").expect("paired devices section appears");
+    app.wait_for("Cloudflare fallback").expect("Cloudflare fallback appears");
+    app.wait_for("Reset sync group").expect("reset row appears");
+
+    // 2. Generate a one-time pairing code, copy it, and dismiss it.
+    app.press("id:pair-device").expect("create pairing code");
+    app.wait_for("id:sync-ticket-box").expect("pairing code box renders");
+    app.wait_for("id:sync-ticket-code").expect("pairing code text renders");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("mailstream-pair-")),
+        "expected mailstream-pair- code on screen"
+    );
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("Pairing code · expires in ")),
+        "expected live countdown header on screen"
+    );
+    app.press("id:copy-sync-ticket").expect("copy pairing code");
+    app.wait_for("Copied").expect("copy button updates to Copied");
+    app.press("id:done-sync-ticket").expect("dismiss pairing code");
+    app.wait_for_gone("id:sync-ticket-box", Duration::from_secs(2))
+        .expect("pairing code box closes");
+
+    // 3. Join validation on empty input, then join a valid sync group (which clears the input).
+    app.press("id:join-sync-btn").expect("join with empty code");
+    app.wait_for("Paste a pairing code from another device to join its sync group.")
+        .expect("empty join validation error renders");
+    app.type_text(
+        "id:join-sync-input",
+        "mailstream-pair-eyJpc3N1ZXIiOnsiaWQiOiI3ZTRkOWExYzhiMmYwZTZhM2Q1YyJ9LCJuYW1lc3BhY2UiOiJzaG90In0",
+    )
+    .expect("type valid pairing code");
+    app.press("id:join-sync-btn").expect("join sync group");
+    app.wait_for("Sam's MacBook Pro").expect("paired peer appears after join");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("Has your accounts")),
+        "expected peer accounts indicator on screen"
+    );
+    app.press("id:sync-now").expect("trigger Sync Now");
+    app.wait(Duration::from_millis(150)).expect("sync now settles");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("On · Last synced ")),
+        "expected On · Last synced status after Sync Now"
+    );
+
+    // 5. Cloudflare fallback toggle on & off.
+    app.press("id:cloud-drop-toggle").expect("enable Cloudflare fallback");
+    app.wait_for_gone(
+        "Off · Changes reach another device only while both are online.",
+        Duration::from_secs(3),
+    )
+    .expect("Cloudflare fallback leaves Off state");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("On · Uploaded ")),
+        "expected Cloudflare fallback uploaded status"
+    );
+    app.press("id:cloud-drop-toggle").expect("disable Cloudflare fallback");
+    app.wait_for("Off · Changes reach another device only while both are online.")
+        .expect("Cloudflare fallback returns to off");
+
+    // 6. Remove a paired device (cancel once, then confirm).
+    app.press("id:remove-sync-shot9b8c7d6e5f4a3b2c1d0e")
+        .expect("open remove peer confirmation");
+    app.wait_for("Remove Sam's MacBook Pro?")
+        .expect("remove peer confirmation dialog renders");
+    app.press("id:remove-sync-cancel").expect("cancel peer removal");
+    app.wait_for_gone("id:remove-sync-confirm", Duration::from_secs(2))
+        .expect("remove confirmation closes on cancel");
+    app.press("id:remove-sync-shot9b8c7d6e5f4a3b2c1d0e")
+        .expect("reopen remove peer confirmation");
+    app.press("id:remove-sync-confirm").expect("confirm peer removal");
+    app.wait_for_gone("Sam's MacBook Pro", Duration::from_secs(3))
+        .expect("removed peer disappears from list");
+
+    // 7. Pause & resume sync group via toggle.
+    app.press("id:device-sync-toggle").expect("pause device sync");
+    app.wait_for("Paused · Local changes wait until you turn sync back on.")
+        .expect("paused status renders");
+    app.wait_for("Paired devices show again once you turn sync back on.")
+        .expect("paused paired devices notice renders");
+    app.press("id:device-sync-toggle").expect("resume device sync");
+    app.wait_for_gone(
+        "Paused · Local changes wait until you turn sync back on.",
+        Duration::from_secs(3),
+    )
+    .expect("resumed from paused state");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.starts_with("On · Last synced ")),
+        "expected On · Last synced status after resuming"
+    );
+
+    // 8. Reset sync group (cancel once, then confirm) and verify compact Android viewport layout.
+    app.press("id:reset-sync").expect("open reset confirmation");
+    app.wait_for("Reset sync group?").expect("reset confirmation renders");
+    app.press("id:reset-sync-cancel").expect("cancel reset");
+    app.wait_for_gone("id:reset-sync-confirm", Duration::from_secs(2))
+        .expect("reset confirmation closes");
+    app.press("id:reset-sync").expect("reopen reset confirmation");
+    app.press("id:reset-sync-confirm").expect("confirm reset sync group");
+    app.wait_for(
+        "No other devices paired yet. Create a pairing code below or paste one from another device.",
+    )
+    .expect("reset clears peers and starts fresh group");
+    // 9. Verify invalid pairing code is rejected by the engine (also proves prior join cleared input).
+    app.type_text("id:join-sync-input", "not-a-valid-ticket")
+        .expect("type invalid pairing code");
+    app.press("id:join-sync-btn").expect("submit invalid pairing code");
+    app.wait_for("Not a Mailstream pairing code.")
+        .expect("engine rejects invalid pairing code");
+    app.set_viewport(Size {
+        width: px(390.0),
+        height: px(844.0),
+    })
+    .expect("resize to Android compact viewport");
+    app.wait(Duration::from_millis(100)).expect("compact layout settles");
+    app.wait_for("id:device-sync-card")
+        .expect("Device sync card remains usable in compact viewport");
+}

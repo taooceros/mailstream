@@ -16,7 +16,8 @@ pub use mailstream::{
     DeviceSyncStatus, Draft, Event, EventListener, InlineParts, InvitationStatus, ListQuery,
     Listing, MailError, MailWebView, Mailbox, MailboxRole, Mailstream, MeetingInvitation, Message,
     NewChat, NewMail, OAuthClientInfo, Person, Provider, RemoteContent, ReplyOverrides,
-    SettingEntry, SettingValue, Settings, Status, SyncDevice, TaggingStatus, Thread,
+    SettingEntry, SettingValue, Settings, Status, SyncCloud, SyncDevice, SyncMail, SyncTicket,
+    TaggingStatus, Thread,
 };
 
 static ENGINE: LazyLock<Arc<Mailstream>> = LazyLock::new(Mailstream::new);
