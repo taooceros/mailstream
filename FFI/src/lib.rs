@@ -814,12 +814,10 @@ pub fn configure_engine(config: mailstream_engine::Config) -> Result<(), mailstr
 }
 
 /// Cache directory configured for this process, falling back to the engine's default cache folder.
-#[cfg(any(feature = "blitz", test))]
 pub(crate) fn configured_cache_directory() -> std::path::PathBuf {
     resolve_cache_directory(CUSTOM_CONFIG.get())
 }
 
-#[cfg(any(feature = "blitz", test))]
 fn resolve_cache_directory(custom: Option<&mailstream_engine::Config>) -> std::path::PathBuf {
     custom
         .map(|config| config.cache_directory.clone())

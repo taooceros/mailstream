@@ -207,7 +207,7 @@ impl Config {
                 .and_then(|executable| executable.parent().map(|directory| directory.join(omp::APPLE_TAGGER)))
                 .unwrap_or_else(|| PathBuf::from(omp::APPLE_TAGGER)),
             avatar_web: avatars::web::Internet::shared(),
-            control_socket: true,
+            control_socket: !cfg!(target_os = "android"),
             device_sync: Some(peer_sync::Network::Public),
             initial_foreground: true,
         };
@@ -230,16 +230,162 @@ impl Config {
     }
 }
 
+/// Reads a trimmed, non-empty path from environment variable `name`.
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Parses an Android application package name from `/proc/self/cmdline` bytes
+/// (e.g. `dev.mailstream.nsh\0` or `dev.mailstream.nsh:push\0`).
+#[cfg(any(target_os = "android", test))]
+fn parse_android_package_from_cmdline(bytes: &[u8]) -> Option<String> {
+    let raw = bytes.split(|&byte| byte == 0).next()?;
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let package = text.split(':').next()?.trim();
+    if package.is_empty()
+        || !package.contains('.')
+        || package.starts_with('.')
+        || package.ends_with('.')
+        || package.contains("..")
+        || !package.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'_')
+    {
+        return None;
+    }
+    Some(package.to_owned())
+}
+
+/// Candidate Android app-private directories for `subdir` (`files` or `cache`) under
+/// `/data/user/<user_id>/<package>/<subdir>` (and `/data/data/<package>/<subdir>` for user 0).
+#[cfg(any(target_os = "android", test))]
+fn android_package_subdir_candidates(user_id: u32, package: &str, subdir: &str) -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from(format!("/data/user/{user_id}/{package}/{subdir}"))];
+    if user_id == 0 {
+        candidates.push(PathBuf::from(format!("/data/data/{package}/{subdir}")));
+    }
+    candidates
+}
+
+#[cfg(target_os = "android")]
+fn probe_android_app_subdir(subdir: &str) -> Option<PathBuf> {
+    let cmdline = std::fs::read("/proc/self/cmdline").ok()?;
+    let package = parse_android_package_from_cmdline(&cmdline)?;
+    // Android assigns multi-user UIDs in blocks of 100_000 (`UserHandle.PER_USER_RANGE`).
+    let user_id = unsafe { libc::getuid() } / 100_000;
+    android_package_subdir_candidates(user_id, &package, subdir)
+        .into_iter()
+        .find(|path| path.is_dir())
+}
+
+#[cfg(not(target_os = "android"))]
+fn probe_android_app_subdir(_subdir: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Inputs used to resolve default support, cache and keychain directories without falling back
+/// to the read-only root directory `/` on Android or headless environments with unset `HOME`.
+#[derive(Clone, Debug, Default)]
+struct DirectoryInputs {
+    mailstream_data_dir: Option<PathBuf>,
+    mailstream_cache_dir: Option<PathBuf>,
+    platform_data_dir: Option<PathBuf>,
+    platform_data_local_dir: Option<PathBuf>,
+    platform_cache_dir: Option<PathBuf>,
+    android_files_dir: Option<PathBuf>,
+    android_cache_dir: Option<PathBuf>,
+    temp_dir: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
+}
+
+impl DirectoryInputs {
+    fn current() -> Self {
+        Self {
+            mailstream_data_dir: env_path("MAILSTREAM_DATA_DIR"),
+            mailstream_cache_dir: env_path("MAILSTREAM_CACHE_DIR"),
+            platform_data_dir: dirs::data_dir(),
+            platform_data_local_dir: dirs::data_local_dir(),
+            platform_cache_dir: dirs::cache_dir(),
+            android_files_dir: probe_android_app_subdir("files"),
+            android_cache_dir: probe_android_app_subdir("cache"),
+            temp_dir: Some(std::env::temp_dir()),
+            current_dir: std::env::current_dir().ok(),
+        }
+    }
+}
+
+fn is_usable_base_dir(path: &std::path::Path) -> bool {
+    !path.as_os_str().is_empty() && path != std::path::Path::new("/")
+}
+
+fn fallback_base_dir(inputs: &DirectoryInputs) -> PathBuf {
+    if let Some(temp) = inputs.temp_dir.as_ref().filter(|path| is_usable_base_dir(path)) {
+        return temp.clone();
+    }
+    if let Some(cwd) = inputs.current_dir.as_ref().filter(|path| is_usable_base_dir(path)) {
+        return cwd.clone();
+    }
+    PathBuf::from(".")
+}
+
+fn resolve_support_directory(inputs: &DirectoryInputs) -> PathBuf {
+    if let Some(dir) = &inputs.mailstream_data_dir {
+        return dir.clone();
+    }
+    if let Some(dir) = &inputs.platform_data_dir {
+        return dir.join("Mailstream");
+    }
+    if let Some(dir) = &inputs.android_files_dir {
+        return dir.join("Mailstream");
+    }
+    fallback_base_dir(inputs).join("Mailstream")
+}
+
+fn resolve_cache_directory(inputs: &DirectoryInputs) -> PathBuf {
+    if let Some(dir) = &inputs.mailstream_cache_dir {
+        return dir.clone();
+    }
+    if let Some(dir) = &inputs.mailstream_data_dir {
+        return dir.join("cache");
+    }
+    if let Some(dir) = &inputs.platform_cache_dir {
+        return dir.join("dev.mailstream.Mailstream");
+    }
+    if let Some(dir) = &inputs.android_cache_dir {
+        return dir.join("dev.mailstream.Mailstream");
+    }
+    fallback_base_dir(inputs).join("dev.mailstream.Mailstream")
+}
+
+fn resolve_keychain_directory(inputs: &DirectoryInputs) -> PathBuf {
+    if let Some(dir) = &inputs.mailstream_data_dir {
+        return dir.clone();
+    }
+    if let Some(dir) = &inputs.platform_data_local_dir {
+        return dir.join("Mailstream");
+    }
+    if let Some(dir) = &inputs.android_files_dir {
+        return dir.join("Mailstream");
+    }
+    fallback_base_dir(inputs).join("Mailstream")
+}
+
 /// Where the app's data lives: `~/Library/Application Support/Mailstream` (settings.json,
 /// accounts.json, mail.db, the control socket).
 pub fn support_directory() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("Mailstream")
+    resolve_support_directory(&DirectoryInputs::current())
 }
 
 /// The folder of files the engine can fetch again (attachments, avatars, the reader's web fonts):
 /// `~/Library/Caches/dev.mailstream.Mailstream`.
 pub fn cache_directory() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("dev.mailstream.Mailstream")
+    resolve_cache_directory(&DirectoryInputs::current())
+}
+
+pub(crate) fn default_keychain_directory() -> PathBuf {
+    resolve_keychain_directory(&DirectoryInputs::current())
 }
 
 /// A `config.*` command on the settings.json in `directory`, without an engine: what the
@@ -339,6 +485,7 @@ impl Engine {
         let runtime = builder.build().expect("the engine's runtime starts");
         let directory = &config.support_directory;
         let _ = std::fs::create_dir_all(directory);
+        let _ = std::fs::create_dir_all(&config.cache_directory);
         let accounts = Arc::new(Accounts::new(directory));
         let signed_in: HashMap<_, _> = accounts
             .list()
@@ -1304,5 +1451,101 @@ mod tests {
         assert!(keychain.load().unwrap().refresh_tokens.is_empty());
         drop(engine);
         cleanup(&config);
+    }
+
+    #[test]
+    fn directory_resolution_avoids_read_only_root_on_android() {
+        let android = DirectoryInputs {
+            android_files_dir: Some(PathBuf::from("/data/user/0/dev.mailstream.nsh/files")),
+            android_cache_dir: Some(PathBuf::from("/data/user/0/dev.mailstream.nsh/cache")),
+            temp_dir: Some(PathBuf::from("/data/local/tmp")),
+            current_dir: Some(PathBuf::from("/")),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_support_directory(&android),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/files/Mailstream")
+        );
+        assert_eq!(
+            resolve_cache_directory(&android),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/cache/dev.mailstream.Mailstream")
+        );
+        assert_eq!(
+            resolve_keychain_directory(&android),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/files/Mailstream")
+        );
+    }
+
+    #[test]
+    fn directory_resolution_honors_mailstream_env_overrides() {
+        let data_only = DirectoryInputs {
+            mailstream_data_dir: Some(PathBuf::from("/data/user/0/dev.mailstream.nsh/files/Mailstream")),
+            platform_data_dir: Some(PathBuf::from("/ignored/data")),
+            platform_data_local_dir: Some(PathBuf::from("/ignored/local")),
+            platform_cache_dir: Some(PathBuf::from("/ignored/cache")),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_support_directory(&data_only),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/files/Mailstream")
+        );
+        assert_eq!(
+            resolve_cache_directory(&data_only),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/files/Mailstream/cache")
+        );
+        assert_eq!(
+            resolve_keychain_directory(&data_only),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/files/Mailstream")
+        );
+
+        let data_and_cache = DirectoryInputs {
+            mailstream_cache_dir: Some(PathBuf::from("/data/user/0/dev.mailstream.nsh/cache/dev.mailstream.Mailstream")),
+            ..data_only
+        };
+        assert_eq!(
+            resolve_cache_directory(&data_and_cache),
+            PathBuf::from("/data/user/0/dev.mailstream.nsh/cache/dev.mailstream.Mailstream")
+        );
+    }
+
+    #[test]
+    fn directory_resolution_falls_back_to_temp_when_home_unset_and_cwd_is_root() {
+        let headless = DirectoryInputs {
+            temp_dir: Some(PathBuf::from("/tmp")),
+            current_dir: Some(PathBuf::from("/")),
+            ..Default::default()
+        };
+        assert_eq!(resolve_support_directory(&headless), PathBuf::from("/tmp/Mailstream"));
+        assert_eq!(
+            resolve_cache_directory(&headless),
+            PathBuf::from("/tmp/dev.mailstream.Mailstream")
+        );
+        assert_eq!(resolve_keychain_directory(&headless), PathBuf::from("/tmp/Mailstream"));
+    }
+
+    #[test]
+    fn android_cmdline_package_parsing_and_candidates() {
+        assert_eq!(
+            parse_android_package_from_cmdline(b"dev.mailstream.nsh\0\0"),
+            Some("dev.mailstream.nsh".to_owned())
+        );
+        assert_eq!(
+            parse_android_package_from_cmdline(b"dev.mailstream.nsh:push\0"),
+            Some("dev.mailstream.nsh".to_owned())
+        );
+        assert_eq!(parse_android_package_from_cmdline(b"/system/bin/app_process64\0"), None);
+        assert_eq!(parse_android_package_from_cmdline(b"../escape\0"), None);
+        assert_eq!(parse_android_package_from_cmdline(b""), None);
+        assert_eq!(
+            android_package_subdir_candidates(0, "dev.mailstream.nsh", "files"),
+            vec![
+                PathBuf::from("/data/user/0/dev.mailstream.nsh/files"),
+                PathBuf::from("/data/data/dev.mailstream.nsh/files"),
+            ]
+        );
+        assert_eq!(
+            android_package_subdir_candidates(10, "dev.mailstream.nsh", "cache"),
+            vec![PathBuf::from("/data/user/10/dev.mailstream.nsh/cache")]
+        );
     }
 }

@@ -10,5 +10,11 @@ name = "nsh"
 crate-type = ["cdylib"]
 
 [dependencies]
+log = "0.4"
+mailstream = { path = "../../FFI", default-features = false }
+mailstream-engine = { path = "../../Engine" }
 mailstream-nsh = { path = ".." }
 nsh-platform-android = { version = "0.9", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1.1"

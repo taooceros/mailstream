@@ -41,7 +41,7 @@ pub const SERVICE: &str = "dev.mailstream.Mailstream.oauth";
 /// Where platforms without a Keychain keep `<service>.signins`: `~/.local/share/Mailstream` on
 /// Linux, `%LOCALAPPDATA%\Mailstream` on Windows.
 pub fn default_directory() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("Mailstream")
+    crate::default_keychain_directory()
 }
 
 /// What the item keeps, by account id and provider.

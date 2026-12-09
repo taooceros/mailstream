@@ -6983,7 +6983,11 @@ dependencies = [
 name = "mailstream-nsh-android"
 version = "0.1.0"
 dependencies = [
+ "log",
+ "mailstream",
+ "mailstream-engine",
  "mailstream-nsh",
+ "ndk-context",
  "nsh-platform-android",
 ]
 

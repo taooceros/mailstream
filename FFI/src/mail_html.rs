@@ -570,7 +570,7 @@ pub fn inline_parts_folder() -> String {
 }
 
 fn parts_folder() -> PathBuf {
-    MailCache::parts_folder(&mailstream_engine::cache_directory())
+    MailCache::parts_folder(&crate::configured_cache_directory())
 }
 
 /// The inline cache's `file:` URL, as the engine writes it into bodies.
