@@ -6,18 +6,13 @@
 //! - Responsive compact mode (`window().width < 680pt`) hides the desktop sidebar and overlays
 //!   the reader over the list for mobile/narrow windows.
 
-pub mod avatars;
-pub mod calendar;
-pub mod chat;
-pub mod compose;
-pub mod invitation;
-pub mod list;
-pub mod menu;
-pub mod reader;
-pub mod settings;
-pub mod sidebar;
-pub mod tags;
-
+pub use mailstream_nsh_calendar as calendar;
+pub use mailstream_nsh_chat as chat;
+pub use mailstream_nsh_compose as compose;
+pub use mailstream_nsh_core::{avatars, invitation, layout::*, tags};
+pub use mailstream_nsh_mail::{list, menu, sidebar};
+pub use mailstream_nsh_reader as reader;
+pub use mailstream_nsh_settings as settings;
 use nsh_core::keymap::When;
 use nsh_core::{
     desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes},
@@ -27,42 +22,7 @@ use nsh_core::{
 
 use crate::design::{Colors, popover_shadow};
 use crate::store::{self, Section};
-use crate::swipe::{self, COMPACT_WIDTH};
-
-/// Whether the app runs on a mobile platform (Android / iOS) with edge-to-edge system bars.
-pub fn is_mobile() -> bool {
-    !os().is_desktop()
-}
-
-/// Whether the viewport is narrow enough for single-pane + slide-over drawer layout.
-/// On mobile, starts compact even before the first layout resize reports `window().width`.
-pub fn is_compact() -> bool {
-    let w = window().width.0;
-    if w <= 0.0 {
-        is_mobile()
-    } else {
-        w < COMPACT_WIDTH
-    }
-}
-
-/// Outer corner radius for top-level workspace islands (flush edge-to-edge on compact mobile).
-pub fn island_radius() -> Length {
-    if is_mobile() && is_compact() {
-        px(0.0).into()
-    } else {
-        px(14.0).into()
-    }
-}
-
-/// Outer border width for top-level workspace islands (borderless flush on compact mobile).
-pub fn island_border() -> AbsoluteLength {
-    if is_mobile() && is_compact() {
-        px(0.0).into()
-    } else {
-        px(1.0).into()
-    }
-}
-
+use crate::swipe;
 /// Unified hierarchical back/dismiss handler shared by Android hardware/gesture Back and Escape.
 /// Returns `true` when an overlay, subpage, detail pane, or non-root section was closed, and
 /// `false` only at the root Mail Inbox so Android can exit/minimize the app naturally.
@@ -130,8 +90,8 @@ pub fn handle_back_action() -> bool {
 }
 
 pub fn shell() -> impl IntoElement {
+    compose::register_hooks();
     let s = store::store();
-
     // Native hidden title bar with macOS traffic lights integrated into the sidebar band.
     if os().is_desktop() {
         let mut bar = TitleBarOptions::default();

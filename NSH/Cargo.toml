@@ -9,22 +9,27 @@ publish = false
 default = []
 # Synthetic mail, chat and calendar fixture mode (`--seed`), using the engine's stand-in provider
 # (`mailstream_engine::shots`) over an isolated temporary data directory.
-seed = ["mailstream-engine/shots"]
+seed = ["mailstream-engine/shots", "mailstream-nsh-core/seed"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 env_logger = "0.11"
-tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 log = "0.4"
 mailstream = { path = "../FFI", default-features = false }
 mailstream-engine = { path = "../Engine" }
-nsh-base = { version = "0.9", default-features = false }
+mailstream-nsh-calendar = { path = "crates/calendar" }
+mailstream-nsh-chat = { path = "crates/chat" }
+mailstream-nsh-compose = { path = "crates/compose" }
+mailstream-nsh-core = { path = "crates/core" }
+mailstream-nsh-mail = { path = "crates/mail" }
+mailstream-nsh-reader = { path = "crates/reader" }
+mailstream-nsh-settings = { path = "crates/settings" }
 nsh-core = { version = "0.9", default-features = false, features = ["svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6.2"
-dispatch2 = "0.3.1"
 libc = "0.2"
 nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFCGTypes"] }

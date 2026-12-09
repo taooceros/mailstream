@@ -6957,15 +6957,19 @@ dependencies = [
 name = "mailstream-nsh"
 version = "0.1.0"
 dependencies = [
- "block2 0.6.2",
  "chrono",
- "dispatch2",
  "env_logger",
  "libc",
  "log",
  "mailstream",
  "mailstream-engine",
- "nsh-base",
+ "mailstream-nsh-calendar",
+ "mailstream-nsh-chat",
+ "mailstream-nsh-compose",
+ "mailstream-nsh-core",
+ "mailstream-nsh-mail",
+ "mailstream-nsh-reader",
+ "mailstream-nsh-settings",
  "nsh-core",
  "nsh-engine",
  "nsh-platform-linux",
@@ -6990,6 +6994,94 @@ dependencies = [
  "mailstream-nsh",
  "ndk-context",
  "nsh-platform-android",
+]
+
+[[package]]
+name = "mailstream-nsh-calendar"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mailstream",
+ "mailstream-nsh-core",
+ "nsh-base",
+ "nsh-core",
+]
+
+[[package]]
+name = "mailstream-nsh-chat"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "mailstream",
+ "mailstream-nsh-core",
+ "nsh-base",
+ "nsh-core",
+]
+
+[[package]]
+name = "mailstream-nsh-compose"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "mailstream",
+ "mailstream-nsh-core",
+ "nsh-base",
+ "nsh-core",
+]
+
+[[package]]
+name = "mailstream-nsh-core"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "chrono",
+ "dispatch2",
+ "log",
+ "mailstream",
+ "mailstream-engine",
+ "nsh-base",
+ "nsh-core",
+ "nsh-platform-macos",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-quartz-core 0.3.2",
+ "tokio",
+]
+
+[[package]]
+name = "mailstream-nsh-mail"
+version = "0.1.0"
+dependencies = [
+ "mailstream",
+ "mailstream-nsh-core",
+ "nsh-base",
+ "nsh-core",
+]
+
+[[package]]
+name = "mailstream-nsh-reader"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "mailstream",
+ "mailstream-nsh-core",
+ "nsh-base",
+ "nsh-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mailstream-nsh-settings"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "mailstream",
+ "mailstream-nsh-core",
+ "nsh-base",
+ "nsh-core",
 ]
 
 [[package]]

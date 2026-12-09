@@ -1,0 +1,15 @@
+[package]
+name = "mailstream-nsh-reader"
+version = "0.1.0"
+edition = "2024"
+description = "Mail thread reader and WebView HTML pane for Mailstream NSH"
+publish = false
+
+[dependencies]
+log = "0.4"
+mailstream = { path = "../../../FFI", default-features = false }
+mailstream-nsh-core = { path = "../core" }
+nsh-base = { version = "0.9", default-features = false }
+nsh-core = { version = "0.9", default-features = false, features = ["svg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

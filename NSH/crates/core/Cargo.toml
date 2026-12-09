@@ -1,0 +1,30 @@
+[package]
+name = "mailstream-nsh-core"
+version = "0.1.0"
+edition = "2024"
+description = "Shared state, design tokens, layout helpers, gestures, and common widgets for Mailstream NSH"
+publish = false
+
+[features]
+default = []
+seed = ["mailstream-engine/shots"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+mailstream = { path = "../../../FFI", default-features = false }
+mailstream-engine = { path = "../../../Engine" }
+nsh-base = { version = "0.9", default-features = false }
+nsh-core = { version = "0.9", default-features = false, features = ["svg"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CALayer"] }
+
+[dev-dependencies]
+mailstream-engine = { path = "../../../Engine", features = ["shots"] }

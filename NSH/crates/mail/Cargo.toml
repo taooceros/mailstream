@@ -1,0 +1,12 @@
+[package]
+name = "mailstream-nsh-mail"
+version = "0.1.0"
+edition = "2024"
+description = "Mail list, sidebar, and conversation context menu views for Mailstream NSH"
+publish = false
+
+[dependencies]
+mailstream = { path = "../../../FFI", default-features = false }
+mailstream-nsh-core = { path = "../core" }
+nsh-base = { version = "0.9", default-features = false }
+nsh-core = { version = "0.9", default-features = false, features = ["svg"] }

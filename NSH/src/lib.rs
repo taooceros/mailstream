@@ -1,18 +1,14 @@
 //! Mailstream front end built with Native Shell (`longbridge/nsh`), sharing the Rust engine
 //! (`Engine/` + `FFI/`) with Mailstream's other front ends.
 
-pub mod design;
+pub use mailstream_nsh_core::{design, engine, notifications, store, swipe};
+
 pub mod desktop_menu;
-pub mod engine;
-pub mod notifications;
 #[cfg(any(feature = "seed", test))]
 pub mod seed;
 #[cfg(all(target_os = "macos", feature = "seed"))]
 pub mod shots;
-pub mod store;
-pub mod swipe;
 pub mod ui;
-
 use nsh_core::{
     element::desktop::{current_window, window as app_window},
     prelude::*,
@@ -29,6 +25,7 @@ fn native(registry: &mut Registry) {
 #[component]
 pub fn App() -> impl IntoElement {
     store::bootstrap();
+    ui::compose::register_hooks();
     swipe::prefetch_preferences();
     desktop_menu::install();
     app_window()

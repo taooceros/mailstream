@@ -1,0 +1,14 @@
+[package]
+name = "mailstream-nsh-chat"
+version = "0.1.0"
+edition = "2024"
+description = "Google Chat spaces, timeline, composer, and media views for Mailstream NSH"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+mailstream = { path = "../../../FFI", default-features = false }
+mailstream-nsh-core = { path = "../core" }
+nsh-base = { version = "0.9", default-features = false }
+nsh-core = { version = "0.9", default-features = false, features = ["svg"] }

@@ -1,0 +1,1502 @@
+//! Full Compose Column UI aligned with `GPUI/src/compose.rs`, `GPUI/src/compose/column.rs`,
+//! and `GPUI/src/compose/attachments.rs`:
+//! - Docked column (resizable & swappable), floating card, and minimized bottom-right capsule
+//! - Multi-draft tabs with dynamic titles and discard protection
+//! - From account / send-as selector
+//! - To / Cc / Bcc recipient chips with `contacts.search` autocomplete (arrow keys, Enter, Backspace)
+//! - Native file chooser (`nsh_core::file_dialog`), drag-and-drop (`on_file_drop`), paste, and pills
+//! - Markdown formatting toolbar & shortcuts (`⌘Enter`, `⇧⌘A`, `⌘B`, `⌘I`, `⌘K`, `⌘⇧X`, `⌘E`, `⌘W`)
+
+pub mod attachments;
+pub mod column;
+pub mod format;
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use nsh_core::keymap::When;
+use nsh_core::prelude::*;
+use nsh_base::input;
+
+use mailstream_nsh_core::design::{Colors, account_color, avatar_circle, icon, icon_button, icons, island_shadow, popover_shadow};
+use mailstream_nsh_core::store;
+
+pub use column::{
+    DraftTab, FocusField, RecipientField, compose_store, handle_escape, is_docked, is_floating,
+    is_minimized, is_open, open_forward, open_moved_reply, open_new, open_new_tab, open_reply,
+    pick_files_for_active, request_close_active, send_active,
+};
+
+fn always_key() -> KeyOptions {
+    let mut opts = KeyOptions::default();
+    opts.when = When::Always;
+    opts
+}
+
+
+/// Registers compose action callbacks with `mailstream_nsh_core::store`.
+pub fn register_hooks() {
+    store::register_compose_hooks(store::ComposeHooks {
+        open_new,
+        open_reply,
+        open_forward,
+        open_moved_reply,
+        send_active,
+    });
+}
+
+/// Registers global shortcut `⇧⌘O` to move the reader's inline quick reply to the Compose Column.
+pub fn bind_global_keys() {
+    on_key_with("cmd+shift+o", always_key(), |_| {
+        if store::store().active_thread.get_untracked().is_some() {
+            store::move_quick_reply_to_compose();
+        }
+    });
+}
+
+/// Docked compose column rendered on the leading side of the mail workspace when `swapped == true`.
+pub fn compose_docked_leading() -> AnyElement {
+    let cs = compose_store();
+    dynamic(move || {
+        let compact = mailstream_nsh_core::layout::is_compact();
+        if compact || !is_docked() || !cs.swapped.get() {
+            return None;
+        }
+        Some(
+            view()
+                .flex_row()
+                .h(relative(1.0))
+                .child(docked_column_shell())
+                .child(column_resize_gap(true)),
+        )
+    })
+    .into_element()
+}
+
+/// Docked compose column rendered on the trailing edge of the mail workspace when `swapped == false`.
+pub fn compose_docked_trailing() -> AnyElement {
+    let cs = compose_store();
+    dynamic(move || {
+        let compact = mailstream_nsh_core::layout::is_compact();
+        if compact || !is_docked() || cs.swapped.get() {
+            return None;
+        }
+        Some(
+            view()
+                .flex_row()
+                .h(relative(1.0))
+                .child(column_resize_gap(false))
+                .child(docked_column_shell()),
+        )
+    })
+    .into_element()
+}
+
+/// Floating compose card (desktop float or compact fullscreen) and minimized bottom-right capsule.
+pub fn compose_overlay() -> AnyElement {
+    let cs = compose_store();
+    dynamic(move || {
+        if !is_open() {
+            return None;
+        }
+        if cs.stashed.get() {
+            return Some(minimized_capsule().into_element());
+        }
+        let compact = mailstream_nsh_core::layout::is_compact();
+        if compact {
+            return Some(compact_fullscreen_compose().into_element());
+        }
+        if cs.floating.get() {
+            return Some(floating_compose_card().into_element());
+        }
+        None
+    })
+    .into_element()
+}
+
+fn with_file_drop(v: View) -> View {
+    let cs = compose_store();
+    v.on_file_drag_enter(move |_: &FileDragEvent| cs.dragging_files.set(true))
+        .on_file_drag_leave(move || cs.dragging_files.set(false))
+        .on_file_drop(move |ev: &FileDropEvent| column::handle_file_drop(ev))
+}
+
+fn docked_column_shell() -> View {
+    let cs = compose_store();
+    with_file_drop(
+        view()
+            .w(move || {
+                let w = cs.width.get();
+                let vw = window().width.0;
+                let reader_open = store::store().selected_id.get().is_some();
+                let max_fit = if vw > 0.0 && reader_open && vw < 1360.0 {
+                    (vw - 814.0).clamp(column::MIN_COLUMN_WIDTH, column::MAX_COLUMN_WIDTH)
+                } else {
+                    column::MAX_COLUMN_WIDTH
+                };
+                px(w.min(max_fit))
+            })
+            .h(relative(1.0))
+            .rounded(px(14.0))
+            .bg(Colors::background())
+            .border_1()
+            .border_color(Colors::card_border())
+            .shadow(island_shadow())
+            .overflow_hidden()
+            .test_id("compose-column")
+            .child(compose_panel(false, false)),
+    )
+}
+
+/// 10pt draggable resize gap beside the docked compose column.
+fn column_resize_gap(leading: bool) -> View {
+    let cs = compose_store();
+    let dragging = Rc::new(Cell::new(false));
+    let start_x = Rc::new(Cell::new(0.0f32));
+    let start_w = Rc::new(Cell::new(column::DEFAULT_COLUMN_WIDTH));
+
+    let d_down = dragging.clone();
+    let sx_down = start_x.clone();
+    let sw_down = start_w.clone();
+
+    let d_move = dragging.clone();
+    let sx_move = start_x.clone();
+    let sw_move = start_w.clone();
+
+    let d_up = dragging.clone();
+
+    view()
+        .w(px(10.0))
+        .h(relative(1.0))
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::ColResize)
+        .test_id("compose-resize-handle")
+        .on_press_down(move |ev: &PressEvent| {
+            d_down.set(true);
+            sx_down.set(ev.page_position.x.0);
+            sw_down.set(cs.width.get_untracked());
+        })
+        .on_mouse_move(move |ev: &MouseEvent| {
+            if !d_move.get() {
+                return;
+            }
+            let dx = ev.page_position.x.0 - sx_move.get();
+            let next = if leading {
+                sw_move.get() + dx
+            } else {
+                sw_move.get() - dx
+            };
+            column::set_column_width(next);
+        })
+        .on_mouse_up(move |_: &MouseEvent| {
+            d_up.set(false);
+        })
+        .hover(|s| s.bg(Colors::hover()))
+        .child(
+            view()
+                .w(px(3.0))
+                .h(px(36.0))
+                .rounded_full()
+                .bg(Colors::border())
+                .opacity(0.32),
+        )
+}
+
+fn compact_fullscreen_compose() -> View {
+    with_file_drop(
+        view()
+            .absolute()
+            .inset_0()
+            .pt(move || safe_area().top)
+            .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
+            .pl(move || safe_area().left)
+            .pr(move || safe_area().right)
+            .bg(Colors::background())
+            .test_id("compose-column")
+            .child(compose_panel(false, true)),
+    )
+}
+
+fn floating_compose_card() -> View {
+    let cs = compose_store();
+    let win = window();
+    let vw = win.width.0.max(640.0);
+    let vh = win.height.0.max(480.0);
+    let (raw_w, raw_h) = cs.float_size.get();
+    let w = raw_w.clamp(
+        column::MIN_FLOAT,
+        (vw - 2.0 * column::FLOAT_MARGIN).clamp(column::MIN_FLOAT, column::MAX_FLOAT),
+    );
+    let h = raw_h.clamp(
+        column::MIN_FLOAT,
+        (vh - 2.0 * column::FLOAT_MARGIN).clamp(column::MIN_FLOAT, column::MAX_FLOAT),
+    );
+    let (ox, oy) = cs.float_origin.get().unwrap_or((
+        vw - column::FLOAT_MARGIN - w,
+        vh - column::FLOAT_MARGIN - h,
+    ));
+    let left = ox.clamp(10.0, (vw - w - 10.0).max(10.0));
+    let top = oy.clamp(10.0, (vh - h - 10.0).max(10.0));
+
+    // Top-left resize handle state
+    let resizing = Rc::new(Cell::new(false));
+    let r_start = Rc::new(Cell::new((0.0f32, 0.0f32)));
+    let r_corner = Rc::new(Cell::new((left + w, top + h)));
+
+    let r_down = resizing.clone();
+    let rs_down = r_start.clone();
+    let rc_down = r_corner.clone();
+
+    let r_move = resizing.clone();
+    let rc_move = r_corner.clone();
+
+    let r_up = resizing.clone();
+
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(with_file_drop(
+            view()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(14.0))
+                .bg(Colors::background())
+                .border_1()
+                .border_color(Colors::border())
+                .shadow(popover_shadow())
+                .overflow_hidden()
+                .relative()
+                .test_id("compose-floating")
+                .child(compose_panel(true, false))
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .cursor(Cursor::NwseResize)
+                        .test_id("compose-float-resize")
+                        .on_press_down(move |ev: &PressEvent| {
+                            r_down.set(true);
+                            rs_down.set((ev.page_position.x.0, ev.page_position.y.0));
+                            rc_down.set((left + w, top + h));
+                        })
+                        .on_mouse_move(move |ev: &MouseEvent| {
+                            if !r_move.get() {
+                                return;
+                            }
+                            let (cx, cy) = rc_move.get();
+                            let nw = (cx - ev.page_position.x.0).clamp(column::MIN_FLOAT, column::MAX_FLOAT);
+                            let nh = (cy - ev.page_position.y.0).clamp(column::MIN_FLOAT, column::MAX_FLOAT);
+                            cs.float_size.set((nw, nh));
+                            cs.float_origin.set(Some((cx - nw, cy - nh)));
+                        })
+                        .on_mouse_up(move |_: &MouseEvent| {
+                            r_up.set(false);
+                        }),
+                ),
+        ))
+}
+
+fn minimized_capsule() -> View {
+    let cs = compose_store();
+    let tab = column::active_tab();
+    let count = cs.tabs.with(|t| t.len());
+
+    view()
+        .absolute()
+        .right(px(column::FLOAT_MARGIN))
+        .bottom(px(column::FLOAT_MARGIN))
+        .rounded_full()
+        .bg(Colors::capsule())
+        .border_1()
+        .border_color(Colors::border())
+        .shadow(popover_shadow())
+        .px(px(6.0))
+        .py(px(5.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .test_id("compose-minimized")
+        .child(
+            view()
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .cursor(Cursor::Pointer)
+                .role(AccessibilityRole::Button)
+                .hover(|s| s.bg(Colors::hover()))
+                .on_press(column::restore)
+                .test_id("compose-restore")
+                .child(icon(icons::COMPOSE, 15.0, Colors::accent()))
+                .child(
+                    text(move || {
+                        tab.as_ref()
+                            .map(DraftTab::tab_title)
+                            .unwrap_or_else(|| "Draft".to_owned())
+                    })
+                    .max_w(px(180.0))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Colors::text())
+                    .number_of_lines(1),
+                )
+                .when(count > 1, |v| {
+                    v.child(
+                        view()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(Colors::chip())
+                            .child(
+                                text(format!("{count} drafts"))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Colors::muted()),
+                            ),
+                    )
+                })
+                .child(icon(icons::DOCK, 14.0, Colors::muted())),
+        )
+        .child(
+            icon_button(icons::ADD, 16.0, Colors::glyph(), "New Message", column::open_new_tab)
+                .test_id("compose-capsule-new"),
+        )
+}
+
+/// Core compose panel mounted inside docked column, floating card, or compact sheet.
+/// Registers all compose-scoped keyboard shortcuts while mounted (automatically unregisters on unmount).
+fn compose_panel(floating: bool, compact: bool) -> View {
+    let cs = compose_store();
+
+    // Compose shortcuts active while this panel is open (unregistered automatically when closed/minimized).
+    on_key_with("cmd+enter", always_key(), |_| column::send_active());
+    on_key_with("cmd+shift+a", always_key(), |_| column::pick_files_for_active());
+    on_key_with("cmd+w", always_key(), |_| column::request_close_active());
+    on_key_with("cmd+b", always_key(), |_| column::apply_format_wrap("**"));
+    on_key_with("cmd+i", always_key(), |_| column::apply_format_wrap("*"));
+    on_key_with("cmd+k", always_key(), |_| column::apply_format_link());
+    on_key_with("cmd+shift+x", always_key(), |_| column::apply_format_wrap("~~"));
+    on_key_with("cmd+e", always_key(), |_| column::apply_format_wrap("`"));
+    on_key_with("escape", always_key(), |_| {
+        let _ = column::handle_escape();
+    });
+
+    view()
+        .flex_1()
+        .h(relative(1.0))
+        .relative()
+        // Multi-draft tab strip (visible when 2+ drafts are open)
+        .child(dynamic(move || {
+            let tabs = cs.tabs.get();
+            if tabs.len() <= 1 {
+                return None;
+            }
+            let active_idx = cs.active.get();
+            Some(render_tab_bar(tabs, active_idx))
+        }))
+        // Title bar (changes when switching active tab or placement flags)
+        .child(dynamic(move || {
+            let tab = column::active_tab()?;
+            let tab_count = cs.tabs.with(|t| t.len());
+            let swapped = cs.swapped.get();
+            Some(render_title_bar(tab, tab_count, floating, compact, swapped))
+        }))
+        // Active draft editor (only rebuilds when switching to a different DraftTab.id!)
+        .child(dynamic(move || {
+            let tab = column::active_tab()?;
+            Some(render_draft_body(tab))
+        }))
+        // File drag-and-drop overlay
+        .child(dynamic(move || {
+            if cs.dragging_files.get() {
+                Some(attachments::drop_target_overlay())
+            } else {
+                None
+            }
+        }))
+}
+
+fn render_tab_bar(tabs: Vec<DraftTab>, active_idx: usize) -> View {
+    let items = tabs.into_iter().enumerate().map(|(idx, tab)| {
+        let selected = idx == active_idx;
+        let glyph = tab.kind.glyph();
+        let tab_for_title = tab.clone();
+        let fg = if selected { Colors::text() } else { Colors::muted() };
+
+        view()
+            .h(px(28.0))
+            .pl(px(8.0))
+            .pr(px(4.0))
+            .rounded(px(7.0))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .cursor(Cursor::Pointer)
+            .when(selected, |v| v.bg(Colors::selection()))
+            .when(!selected, |v| v.hover(|s| s.bg(Colors::hover())))
+            .on_press(move || column::select_tab(idx))
+            .test_id(&format!("compose-tab-{idx}"))
+            .child(icon(glyph, 13.0, fg))
+            .child(
+                text(move || tab_for_title.tab_title())
+                    .max_w(px(110.0))
+                    .text_size(px(12.0))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(fg)
+                    .number_of_lines(1),
+            )
+            .child(
+                view()
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .cursor(Cursor::Pointer)
+                    .hover(|s| s.bg(Colors::hover()))
+                    .on_press(move || column::request_close_tab(idx))
+                    .test_id(&format!("compose-tab-close-{idx}"))
+                    .child(icon(icons::CLOSE, 11.0, Colors::muted())),
+            )
+    });
+
+    view()
+        .h(px(36.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .border_b_1()
+        .border_color(Colors::line())
+        .test_id("compose-tabs")
+        .child(
+            scroll()
+                .horizontal()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(view().flex_row().items_center().gap(px(4.0)).child(items)),
+        )
+        .child(
+            icon_button(
+                icons::ADD,
+                15.0,
+                Colors::glyph(),
+                "New Draft",
+                column::open_new_tab,
+            )
+            .test_id("compose-tabs-new"),
+        )
+}
+
+fn render_title_bar(
+    tab: DraftTab,
+    tab_count: usize,
+    floating: bool,
+    compact: bool,
+    swapped: bool,
+) -> View {
+    let cs = compose_store();
+    let title = tab.title.clone();
+    let sending_sig = tab.sending;
+    let tab_send = tab.clone();
+
+    // Floating drag state on the title bar
+    let dragging = Rc::new(Cell::new(false));
+    let drag_offset = Rc::new(Cell::new((0.0f32, 0.0f32)));
+    let d_down = dragging.clone();
+    let do_down = drag_offset.clone();
+    let d_move = dragging.clone();
+    let do_move = drag_offset.clone();
+    let d_up = dragging.clone();
+
+    let mut bar = view()
+        .h(px(46.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .border_b_1()
+        .border_color(Colors::line())
+        .test_id("compose-title-bar");
+
+    if floating {
+        bar = bar
+            .cursor(Cursor::Grab)
+            .on_press_down(move |ev: &PressEvent| {
+                d_down.set(true);
+                let win = window();
+                let (w, h) = cs.float_size.get_untracked();
+                let (ox, oy) = cs.float_origin.get_untracked().unwrap_or((
+                    win.width.0.max(640.0) - column::FLOAT_MARGIN - w,
+                    win.height.0.max(480.0) - column::FLOAT_MARGIN - h,
+                ));
+                do_down.set((ev.page_position.x.0 - ox, ev.page_position.y.0 - oy));
+            })
+            .on_mouse_move(move |ev: &MouseEvent| {
+                if !d_move.get() {
+                    return;
+                }
+                let (dx, dy) = do_move.get();
+                cs.float_origin
+                    .set(Some((ev.page_position.x.0 - dx, ev.page_position.y.0 - dy)));
+            })
+            .on_mouse_up(move |_: &MouseEvent| {
+                d_up.set(false);
+            });
+    }
+
+    // Left capsule: Close + Minimize
+    let left_capsule = view()
+        .flex_row()
+        .items_center()
+        .rounded(px(9.0))
+        .bg(Colors::capsule())
+        .border_1()
+        .border_color(Colors::card_border())
+        .p(px(2.0))
+        .gap(px(2.0))
+        .child(
+            icon_button(
+                icons::CLOSE,
+                15.0,
+                Colors::glyph(),
+                "Close Draft (⌘W)",
+                column::request_close_active,
+            )
+            .test_id("compose-close"),
+        )
+        .when(!compact, |v| {
+            v.child(
+                icon_button(
+                    icons::MINIMIZE,
+                    15.0,
+                    Colors::glyph(),
+                    "Minimize",
+                    column::minimize,
+                )
+                .test_id("compose-minimize"),
+            )
+        });
+
+    // Right tools capsule: New draft (if single tab), Swap (if docked), Float/Dock, Attach
+    let right_capsule = view()
+        .flex_row()
+        .items_center()
+        .rounded(px(9.0))
+        .bg(Colors::capsule())
+        .border_1()
+        .border_color(Colors::card_border())
+        .p(px(2.0))
+        .gap(px(2.0))
+        .when(tab_count == 1 && !compact, |v| {
+            v.child(
+                icon_button(
+                    icons::ADD,
+                    15.0,
+                    Colors::glyph(),
+                    "New Draft",
+                    column::open_new_tab,
+                )
+                .test_id("compose-new"),
+            )
+        })
+        .when(!floating && !compact, |v| {
+            v.child(
+                icon_button(
+                    icons::SWAP,
+                    15.0,
+                    Colors::glyph(),
+                    if swapped {
+                        "Move to the Right Edge"
+                    } else {
+                        "Move to the Other Side"
+                    },
+                    column::toggle_swapped,
+                )
+                .test_id("compose-swap"),
+            )
+        })
+        .when(!compact, |v| {
+            v.child(
+                icon_button(
+                    if floating { icons::DOCK } else { icons::FLOAT },
+                    15.0,
+                    Colors::glyph(),
+                    if floating {
+                        "Dock as a Column"
+                    } else {
+                        "Float over the Window"
+                    },
+                    column::toggle_floating,
+                )
+                .test_id("compose-float"),
+            )
+        })
+        .child(
+            icon_button(
+                icons::ATTACH,
+                15.0,
+                Colors::glyph(),
+                "Attach Files (⇧⌘A)",
+                column::pick_files_for_active,
+            )
+            .test_id("compose-attach"),
+        );
+
+    // Send accent button with ⌘↩ shortcut hint
+    let send_btn = view()
+        .h(px(30.0))
+        .px(px(11.0))
+        .rounded(px(9.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .bg(Colors::accent())
+        .cursor(Cursor::Pointer)
+        .role(AccessibilityRole::Button)
+        .opacity(move || if sending_sig.get() { 0.65_f32 } else { 1.0_f32 })
+        .hover(|s| s.opacity(0.92))
+        .active(|s| s.opacity(0.84))
+        .on_press(move || column::send_tab(tab_send.clone()))
+        .test_id("compose-send")
+        .child(icon(icons::SEND, 14.0, Colors::on_accent()))
+        .child(
+            text(move || {
+                if sending_sig.get() {
+                    "Sending…".to_owned()
+                } else {
+                    "Send".to_owned()
+                }
+            })
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(Colors::on_accent()),
+        )
+        .when(!compact, |v| {
+            v.child(
+                text("⌘↩")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(Colors::on_accent())
+                    .opacity(0.75),
+            )
+        });
+
+    bar.child(left_capsule)
+        .child(
+            text(title)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Colors::text())
+                .number_of_lines(1),
+        )
+        .child(right_capsule)
+        .child(send_btn)
+}
+
+fn render_draft_body(tab: DraftTab) -> View {
+    let tab_from = tab.clone();
+    let tab_to = tab.clone();
+    let tab_cc = tab.clone();
+    let tab_bcc = tab.clone();
+    let tab_subj = tab.clone();
+    let tab_att = tab.clone();
+    let tab_body = tab.clone();
+    let tab_err = tab.clone();
+    let tab_confirm = tab.clone();
+
+    let sending_sig = tab.sending;
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .relative()
+        // Header rows: From, To, Cc, (optional Bcc), Subject, Attachments.
+        // Elevated z_index keeps From & contact suggestion popovers above toolbar and body.
+        .child(
+            view()
+                .z_index(40)
+                .opacity(move || if sending_sig.get() { 0.6_f32 } else { 1.0_f32 })
+                .child(render_from_row(tab_from))
+                .child(render_recipient_row(tab_to, RecipientField::To, false))
+                .child(render_recipient_row(tab_cc, RecipientField::Cc, true))
+                .child(dynamic(move || {
+                    if tab_bcc.show_bcc.get() {
+                        Some(render_recipient_row(tab_bcc.clone(), RecipientField::Bcc, false))
+                    } else {
+                        None
+                    }
+                }))
+                .child(render_subject_row(tab_subj))
+                .child(dynamic(move || {
+                    let files = tab_att.attachments.with(|a| a.files().to_vec());
+                    let removable = !tab_att.sending.get();
+                    let tab_rem = tab_att.clone();
+                    let pills = attachments::render_attachment_pills(&files, removable, move |idx| {
+                        tab_rem.attachments.update(|a| a.remove(idx));
+                    })?;
+                    Some(
+                        view()
+                            .ml(px(16.0))
+                            .pr(px(16.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(Colors::line())
+                            .child(pills),
+                    )
+                })),
+        )
+        // Markdown formatting toolbar
+        .child(render_format_toolbar().z_index(5))
+        // Multiline Markdown body editor
+        .child(render_body_editor(tab_body).z_index(1))
+        // Status / Error line
+        .child(dynamic(move || {
+            let sending = tab_err.sending.get();
+            let error = tab_err.error.get();
+            let (msg, is_err) = if let Some(e) = error {
+                (e, true)
+            } else if sending {
+                ("Sending…".to_owned(), false)
+            } else {
+                return None;
+            };
+            Some(
+                view()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(Colors::line())
+                    .bg(if is_err {
+                        Colors::danger_fill()
+                    } else {
+                        Colors::fill()
+                    })
+                    .test_id("compose-error")
+                    .child(
+                        text(msg)
+                            .text_size(px(12.5))
+                            .text_color(if is_err {
+                                Colors::danger()
+                            } else {
+                                Colors::muted()
+                            }),
+                    ),
+            )
+        }))
+        // Discard confirmation bar
+        .child(dynamic(move || {
+            if !tab_confirm.confirming_discard.get() {
+                return None;
+            }
+            let t_keep = tab_confirm.clone();
+            let draft_id = tab_confirm.id;
+            Some(
+                view()
+                    .px(px(16.0))
+                    .py(px(9.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_t_1()
+                    .border_color(Colors::line())
+                    .bg(Colors::fill())
+                    .test_id("compose-discard-confirm")
+                    .child(
+                        text("Discard this message?")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Colors::text()),
+                    )
+                    .child(
+                        view()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Colors::capsule())
+                            .border_1()
+                            .border_color(Colors::border())
+                            .items_center()
+                            .justify_center()
+                            .cursor(Cursor::Pointer)
+                            .hover(|s| s.bg(Colors::hover()))
+                            .on_press(move || {
+                                t_keep.confirming_discard.set(false);
+                                t_keep.body_ref.focus();
+                            })
+                            .test_id("compose-keep")
+                            .child(
+                                text("Keep Editing")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Colors::text()),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(Colors::danger())
+                            .items_center()
+                            .justify_center()
+                            .cursor(Cursor::Pointer)
+                            .hover(|s| s.opacity(0.9))
+                            .on_press(move || column::force_remove_tab(draft_id))
+                            .test_id("compose-confirm-discard")
+                            .child(
+                                text("Discard")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Colors::on_accent()),
+                            ),
+                    ),
+            )
+        }))
+}
+
+fn render_from_row(tab: DraftTab) -> View {
+    let cs = compose_store();
+    let from_locked = tab.from_locked;
+    let tab_trigger = tab.clone();
+    let tab_menu = tab.clone();
+
+    view()
+        .relative()
+        .z_index(30)
+        .child(
+            view()
+                .min_h(px(36.0))
+                .ml(px(16.0))
+                .pr(px(16.0))
+                .py(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(Colors::line())
+                .child(
+                    text("From:")
+                        .w(px(48.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Colors::muted()),
+                )
+                .child(dynamic(move || {
+                    let accounts = store::store().accounts.get();
+                    let options = column::from_options(&accounts);
+                    let current = tab_trigger.from.get();
+                    let selected = column::selected_from_option(&options, current.as_deref());
+                    let (title, subtitle) = match (selected, current.as_deref()) {
+                        (Some(opt), _) => {
+                            let label = opt.name.as_deref().unwrap_or(&opt.account_title);
+                            if !label.is_empty() && !label.eq_ignore_ascii_case(&opt.email) {
+                                (label.to_owned(), Some(opt.email.clone()))
+                            } else {
+                                (opt.email.clone(), None)
+                            }
+                        }
+                        (None, Some(addr)) if !addr.is_empty() => (addr.to_owned(), None),
+                        _ => ("No account".to_owned(), None),
+                    };
+                    let pickable = !from_locked && options.len() > 1;
+                    let dot_idx = selected.map(|o| o.account_index);
+
+                    let mut trigger = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .py(px(3.0))
+                        .pr(px(6.0))
+                        .rounded(px(6.0))
+                        .test_id("compose-from")
+                        .when_some(dot_idx, |v, idx| {
+                            v.child(
+                                view()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(account_color(idx))
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .child(
+                            text(title)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text())
+                                .number_of_lines(1),
+                        )
+                        .when_some(subtitle, |v, addr| {
+                            v.child(
+                                text(addr)
+                                    .text_size(px(12.5))
+                                    .text_color(Colors::muted())
+                                    .number_of_lines(1),
+                            )
+                        });
+
+                    if pickable {
+                        trigger = trigger
+                            .cursor(Cursor::Pointer)
+                            .hover(|s| s.bg(Colors::hover()))
+                            .on_press(move || {
+                                cs.suggestions.set(None);
+                                cs.picking_from.update(|v| *v = !*v);
+                            })
+                            .child(
+                                text("▾")
+                                    .text_size(px(12.0))
+                                    .text_color(Colors::muted()),
+                            );
+                    }
+                    trigger
+                })),
+        )
+        // Floating From dropdown menu
+        .child(dynamic(move || {
+            if !cs.picking_from.get() {
+                return None;
+            }
+            let accounts = store::store().accounts.get();
+            let options = column::from_options(&accounts);
+            let current = tab_menu.from.get();
+            let rows = options.into_iter().enumerate().map(|(idx, opt)| {
+                let is_sel = current
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&opt.email));
+                let email = opt.email.clone();
+                let title = match opt.name.as_deref() {
+                    Some(n) if !n.eq_ignore_ascii_case(&email) => n.to_owned(),
+                    _ if !opt.account_title.eq_ignore_ascii_case(&email) => opt.account_title.clone(),
+                    _ => email.clone(),
+                };
+                let show_sub = !title.eq_ignore_ascii_case(&email);
+                let tab_pick = tab_menu.clone();
+
+                view()
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor(Cursor::Pointer)
+                    .when(is_sel, |v| v.bg(Colors::selection()))
+                    .hover(|s| s.bg(Colors::hover()))
+                    .test_id(&format!("compose-from-option-{idx}"))
+                    .on_press(move || {
+                        tab_pick.from.set(Some(email.clone()));
+                        tab_pick.from_chosen.set(true);
+                        cs.picking_from.set(false);
+                        tab_pick.focus_first();
+                    })
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(account_color(opt.account_index))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        text(title)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Colors::text())
+                            .number_of_lines(1),
+                    )
+                    .when(show_sub, |v| {
+                        v.child(
+                            text(opt.email)
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted())
+                                .number_of_lines(1),
+                        )
+                    })
+            });
+
+            Some(
+                view()
+                    .absolute()
+                    .top(px(38.0))
+                    .left(px(64.0))
+                    .w(px(300.0))
+                    .p(px(4.0))
+                    .rounded(px(10.0))
+                    .bg(Colors::background())
+                    .border_1()
+                    .border_color(Colors::border())
+                    .shadow(popover_shadow())
+                    .z_index(50)
+                    .test_id("compose-from-menu")
+                    .child(rows),
+            )
+        }))
+}
+
+fn render_recipient_row(tab: DraftTab, field: RecipientField, offer_bcc_toggle: bool) -> View {
+    let cs = compose_store();
+    let chips_sig = tab.chips_signal(field);
+    let input_sig = tab.input_signal(field);
+    let invalid_sig = tab.invalid_fields;
+    let field_ref = tab.field_ref(field);
+    let show_bcc_sig = tab.show_bcc;
+
+    let tab_chips = tab.clone();
+    let tab_change = tab.clone();
+    let tab_submit = tab.clone();
+    let tab_key = tab.clone();
+    let tab_sugg = tab.clone();
+    let tab_bcc_btn = tab.clone();
+
+    let focus_field = match field {
+        RecipientField::To => FocusField::To,
+        RecipientField::Cc => FocusField::Cc,
+        RecipientField::Bcc => FocusField::Bcc,
+    };
+
+    let z = match field {
+        RecipientField::To => 25,
+        RecipientField::Cc => 20,
+        RecipientField::Bcc => 15,
+    };
+
+    view()
+        .relative()
+        .z_index(z)
+        .child(
+            view()
+                .min_h(px(36.0))
+                .ml(px(16.0))
+                .pr(px(16.0))
+                .py(px(4.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .border_b_1()
+                .border_color(Colors::line())
+                .on_press(move || {
+                    cs.picking_from.set(false);
+                    field_ref.focus();
+                })
+                .child(
+                    text(format!("{}:", field.label()))
+                        .w(px(48.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if invalid_sig.with(|v| v.contains(&field)) {
+                                Colors::danger()
+                            } else {
+                                Colors::muted()
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        // Recipient chips
+                        .child(dynamic(move || {
+                            let chips = chips_sig.get();
+                            if chips.is_empty() {
+                                return None;
+                            }
+                            let key = field.key();
+                            let pills = chips.into_iter().enumerate().map(|(idx, chip)| {
+                                let t_rem = tab_chips.clone();
+                                let label = chip.display().to_owned();
+                                view()
+                                    .h(px(24.0))
+                                    .pl(px(8.0))
+                                    .pr(px(4.0))
+                                    .rounded_full()
+                                    .bg(Colors::chip())
+                                    .border_1()
+                                    .border_color(Colors::line())
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .test_id(&format!("recipient-chip-{key}-{idx}"))
+                                    .child(
+                                        text(label)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Colors::text())
+                                            .number_of_lines(1),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor(Cursor::Pointer)
+                                            .hover(|s| s.bg(Colors::hover()))
+                                            .on_press(move || {
+                                                column::remove_recipient_chip(&t_rem, field, idx);
+                                            })
+                                            .test_id(&format!("recipient-chip-remove-{key}-{idx}"))
+                                            .child(icon(icons::CLOSE, 10.0, Colors::muted())),
+                                    )
+                            });
+                            Some(view().flex_row().flex_wrap().items_center().gap(px(5.0)).child(pills))
+                        }))
+                        // Inline recipient text input (never unmounted while typing!)
+                        .child(
+                            input()
+                                .element_ref(&field_ref)
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .h(px(28.0))
+                                .text_size(px(13.0))
+                                .text_color(Colors::text())
+                                .placeholder_color(Colors::placeholder_hsla)
+                                .placeholder(match field {
+                                    RecipientField::To => "recipient@example.com",
+                                    RecipientField::Cc | RecipientField::Bcc => "",
+                                })
+                                .value(move || input_sig.get())
+                                .on_change(move |v: &str| {
+                                    cs.focused_field.set(focus_field);
+                                    column::on_recipient_text_change(&tab_change, field, v);
+                                })
+                                .on_submit(move |_: &str| {
+                                    if column::accept_highlighted_suggestion() {
+                                        return;
+                                    }
+                                    if !column::commit_recipient_input(&tab_submit, field) {
+                                        tab_submit.focus_next_after(focus_field);
+                                    }
+                                })
+                                .on_key_press(move |key: &str| match key {
+                                    "Backspace" => column::pop_last_recipient_chip(&tab_key, field),
+                                    "ArrowDown" => {
+                                        let _ = column::move_suggestion_highlight(1);
+                                    }
+                                    "ArrowUp" => {
+                                        let _ = column::move_suggestion_highlight(-1);
+                                    }
+                                    "Escape" => {
+                                        let _ = column::handle_escape();
+                                    }
+                                    _ => {}
+                                })
+                                .test_id(&format!("compose-{}", field.key())),
+                        ),
+                )
+                .when(offer_bcc_toggle, |row| {
+                    row.child(dynamic(move || {
+                        if show_bcc_sig.get() {
+                            return None;
+                        }
+                        let t_bcc = tab_bcc_btn.clone();
+                        Some(
+                            view()
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .cursor(Cursor::Pointer)
+                                .hover(|s| s.bg(Colors::hover()))
+                                .on_press(move || {
+                                    t_bcc.show_bcc.set(true);
+                                    t_bcc.bcc_ref.focus();
+                                })
+                                .test_id("compose-show-bcc")
+                                .child(
+                                    text("Bcc")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Colors::accent()),
+                                ),
+                        )
+                    }))
+                }),
+        )
+        // Floating contact autocomplete dropdown
+        .child(dynamic(move || {
+            let sugg = cs.suggestions.get()?;
+            if sugg.draft_id != tab_sugg.id || sugg.field != field {
+                return None;
+            }
+            Some(render_suggestions_popover(tab_sugg.clone(), field, sugg))
+        }))
+}
+
+fn render_suggestions_popover(
+    tab: DraftTab,
+    field: RecipientField,
+    sugg: column::ContactSuggestions,
+) -> View {
+    // Active only while suggestions popover is mounted: Up/Down/Tab/Enter select a contact cleanly.
+    on_key_with("down", always_key(), |_| {
+        let _ = column::move_suggestion_highlight(1);
+    });
+    on_key_with("up", always_key(), |_| {
+        let _ = column::move_suggestion_highlight(-1);
+    });
+    on_key_with("tab", always_key(), |_| {
+        let _ = column::accept_highlighted_suggestion();
+    });
+    on_key_with("enter", always_key(), |_| {
+        let _ = column::accept_highlighted_suggestion();
+    });
+
+    let rows = sugg.people.into_iter().enumerate().map(|(idx, person)| {
+        let highlighted = idx == sugg.highlighted;
+        let t_pick = tab.clone();
+        let picked = person.clone();
+        let display = person
+            .name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| person.email.clone());
+        let show_email = person
+            .name
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&person.email));
+        let initial = if person.avatar.initial.is_empty() {
+            display
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string()
+        } else {
+            person.avatar.initial.clone()
+        };
+
+        view()
+            .h(px(40.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .cursor(Cursor::Pointer)
+            .when(highlighted, |v| v.bg(Colors::selection()))
+            .hover(|s| s.bg(Colors::hover()))
+            .on_press(move || column::pick_suggestion(&t_pick, field, &picked))
+            .test_id(&format!("compose-suggestion-{idx}"))
+            .child(avatar_circle(initial, person.avatar.slot, 26.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        text(display)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Colors::text())
+                            .number_of_lines(1),
+                    )
+                    .when(show_email, |v| {
+                        v.child(
+                            text(person.email)
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted())
+                                .number_of_lines(1),
+                        )
+                    }),
+            )
+    });
+
+    view()
+        .absolute()
+        .top(px(38.0))
+        .left(px(64.0))
+        .w(px(310.0))
+        .p(px(4.0))
+        .rounded(px(10.0))
+        .bg(Colors::background())
+        .border_1()
+        .border_color(Colors::border())
+        .shadow(popover_shadow())
+        .z_index(60)
+        .test_id("compose-suggestions")
+        .child(rows)
+}
+
+fn render_subject_row(tab: DraftTab) -> View {
+    let cs = compose_store();
+    let subj_sig = tab.subject;
+    let err_sig = tab.error;
+    let subj_ref = tab.subject_ref;
+    let tab_enter = tab.clone();
+
+    view()
+        .h(px(42.0))
+        .ml(px(16.0))
+        .pr(px(16.0))
+        .flex_row()
+        .items_center()
+        .border_b_1()
+        .border_color(Colors::line())
+        .on_press(move || {
+            cs.picking_from.set(false);
+            cs.suggestions.set(None);
+            subj_ref.focus();
+        })
+        .child(
+            input()
+                .element_ref(&subj_ref)
+                .flex_1()
+                .h(px(32.0))
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(Colors::text())
+                .placeholder_color(Colors::placeholder_hsla)
+                .placeholder("Subject")
+                .value(move || subj_sig.get())
+                .on_change(move |v: &str| {
+                    cs.focused_field.set(FocusField::Subject);
+                    subj_sig.set(v.to_owned());
+                    err_sig.set(None);
+                })
+                .on_submit(move |_: &str| {
+                    tab_enter.focus_next_after(FocusField::Subject);
+                })
+                .test_id("compose-subject"),
+        )
+}
+
+fn render_format_toolbar() -> View {
+    let fmt_btn = |label: &'static str,
+                   tip: &'static str,
+                   id: &'static str,
+                   bold: bool,
+                   italic: bool,
+                   action: fn()| {
+        view()
+            .h(px(24.0))
+            .min_w(px(26.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .cursor(Cursor::Pointer)
+            .role(AccessibilityRole::Button)
+            .label(tip)
+            .hover(|s| s.bg(Colors::hover()))
+            .active(|s| s.bg(Colors::pressed()))
+            .on_press(action)
+            .test_id(id)
+            .child(
+                text(label)
+                    .text_size(px(12.0))
+                    .font_weight(if bold {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .when(italic, |t| t.italic())
+                    .text_color(Colors::glyph()),
+            )
+    };
+
+    view()
+        .h(px(34.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(Colors::line())
+        .bg(Colors::tray())
+        .test_id("compose-format-bar")
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .child(fmt_btn("B", "Bold (⌘B)", "fmt-bold", true, false, || {
+                    column::apply_format_wrap("**")
+                }))
+                .child(fmt_btn("I", "Italic (⌘I)", "fmt-italic", false, true, || {
+                    column::apply_format_wrap("*")
+                }))
+                .child(fmt_btn("S", "Strikethrough (⌘⇧X)", "fmt-strike", false, false, || {
+                    column::apply_format_wrap("~~")
+                }))
+                .child(fmt_btn("</>", "Inline Code (⌘E)", "fmt-code", false, false, || {
+                    column::apply_format_wrap("`")
+                }))
+                .child(fmt_btn("Link", "Insert Link (⌘K)", "fmt-link", false, false, || {
+                    column::apply_format_link()
+                })),
+        )
+        .child(
+            text("Markdown")
+                .text_size(px(11.0))
+                .text_color(Colors::faint()),
+        )
+}
+
+fn render_body_editor(tab: DraftTab) -> View {
+    let cs = compose_store();
+    let body_sig = tab.body;
+    let sel_sig = tab.body_selection;
+    let err_sig = tab.error;
+    let body_ref = tab.body_ref;
+    let tab_paste = tab.clone();
+
+    view()
+        .flex_1()
+        .min_h(px(140.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .child(
+            input()
+                .element_ref(&body_ref)
+                .multiline(true)
+                .flex_1()
+                .h(relative(1.0))
+                .text_size(px(14.0))
+                .text_color(Colors::text())
+                .placeholder_color(Colors::placeholder_hsla)
+                .placeholder("Write in Markdown…")
+                .value(move || body_sig.get())
+                .on_change(move |v: &str| {
+                    cs.focused_field.set(FocusField::Body);
+                    body_sig.set(v.to_owned());
+                    err_sig.set(None);
+                })
+                .on_selection_change(move |sel: &Selection| {
+                    sel_sig.set((sel.start, sel.end));
+                })
+                .on_paste(move |ev: &PasteEvent| {
+                    column::handle_paste(&tab_paste, ev);
+                })
+                .test_id("compose-body"),
+        )
+}

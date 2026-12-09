@@ -1,0 +1,13 @@
+[package]
+name = "mailstream-nsh-compose"
+version = "0.1.0"
+edition = "2024"
+description = "Mail compose column, floating card, attachments, and markdown formatting for Mailstream NSH"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+mailstream = { path = "../../../FFI", default-features = false }
+mailstream-nsh-core = { path = "../core" }
+nsh-base = { version = "0.9", default-features = false }
+nsh-core = { version = "0.9", default-features = false, features = ["svg"] }
