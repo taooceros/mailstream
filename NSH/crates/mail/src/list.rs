@@ -630,7 +630,20 @@ fn bundle_accent(category: Category) -> AdaptiveColor {
 pub fn mail_list_island() -> View {
     let s = store::store();
     let rows = computed(store::build_mail_rows);
-
+    let is_empty = computed(move || rows.with(|r| r.is_empty()));
+    let list_ref = element_ref();
+    let list_scroll_ref = list_ref.clone();
+    let last_scroll_scope = signal((
+        s.mailbox.get_untracked(),
+        s.search_active.get_untracked(),
+    ));
+    effect(move || {
+        let scope = (s.mailbox.get(), s.search_active.get());
+        if last_scroll_scope.get_untracked() != scope {
+            last_scroll_scope.set(scope);
+            list_scroll_ref.scroll_to_offset(px(0.0), false);
+        }
+    });
     view()
         .flex_1()
         .min_w(move || {
@@ -671,52 +684,67 @@ pub fn mail_list_island() -> View {
                     .child(search_bar())
                     .child(account_notice_banner())
                     .child(
-                    view().flex_1().child(dynamic(move || {
-                        let loading = s.loading_list.get();
-                        let err = s.list_error.get();
-                        let empty = rows.with(|r| r.is_empty());
-
-                        if let Some(msg) = err
-                            && empty
-                        {
-                            return empty_state("Could not load mail", msg).into_element();
-                        }
-                        if loading && empty {
-                            return empty_state("Loading…", "Reading from local Turso cache")
-                                .into_element();
-                        }
-                        if empty {
-                            let title = if s.search_active.get() {
-                                "No matches"
-                            } else {
-                                "No conversations"
-                            };
-                            let detail = if s.search_active.get() {
-                                "Try a different keyword or sender."
-                            } else {
-                                "All caught up in this mailbox."
-                            };
-                            return empty_state(title, detail).into_element();
-                        }
-
-                        let touch = mailstream_nsh_core::layout::is_touch_compact();
-                        list(
-                            move || rows.with(|r| r.len()),
-                            move |at| mail_row_cell(rows, at),
+                    view().flex_1().child(
+                        when(
+                            move || is_empty.get(),
+                            move || {
+                                view().flex_1().child(dynamic(move || {
+                                    let loading = s.loading_list.get();
+                                    let err = s.list_error.get();
+                                    if let Some(msg) = err {
+                                        return empty_state("Could not load mail", msg);
+                                    }
+                                    if loading {
+                                        return empty_state(
+                                            "Loading…",
+                                            "Reading from local Turso cache",
+                                        );
+                                    }
+                                    let title = if s.search_active.get() {
+                                        "No matches"
+                                    } else {
+                                        "No conversations"
+                                    };
+                                    let detail = if s.search_active.get() {
+                                        "Try a different keyword or sender."
+                                    } else {
+                                        "All caught up in this mailbox."
+                                    };
+                                    empty_state(title, detail)
+                                }))
+                            },
                         )
-                        .key_at(move |i| {
-                            rows.with(|r| r.get(i).map(MailListRow::key).unwrap_or_default())
-                        })
-                        .estimated_item_size(if touch { px(92.0) } else { px(62.0) })
-                        .content_padding_x(if touch { px(0.0) } else { px(6.0) })
-                        .content_padding_y(px(4.0))
-                        .load_more_threshold(1.5)
-                        .on_load_more(|| store::load_more_mail(store::PagedView::List, false))
-                        .footer(load_more_footer(store::PagedView::List))
-                        .flex_1()
-                        .test_id("mail-list")
-                        .into_element()
-                    })),
+                        .otherwise(move || {
+                            list(
+                                move || rows.with(|r| r.len()),
+                                move |at| mail_row_cell(rows, at),
+                            )
+                            .element_ref(&list_ref)
+                            .key_at(move |i| {
+                                rows.with(|r| r.get(i).map(MailListRow::key).unwrap_or_default())
+                            })
+                            .estimated_item_size(|| {
+                                if mailstream_nsh_core::layout::is_touch_compact() {
+                                    px(92.0)
+                                } else {
+                                    px(62.0)
+                                }
+                            })
+                            .content_padding_x(|| {
+                                if mailstream_nsh_core::layout::is_touch_compact() {
+                                    px(0.0)
+                                } else {
+                                    px(6.0)
+                                }
+                            })
+                            .content_padding_y(px(4.0))
+                            .load_more_threshold(1.5)
+                            .on_load_more(|| store::load_more_mail(store::PagedView::List, false))
+                            .footer(load_more_footer(store::PagedView::List))
+                            .flex_1()
+                            .test_id("mail-list")
+                        }),
+                    ),
                     ),
             ),
         )
@@ -1232,16 +1260,19 @@ fn search_bar() -> View {
 }
 
 fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement {
-    view().child(dynamic(move || {
+    let row_data = computed(move || {
         let idx = at.index();
-        let (row, has_rule) = rows.with(|list| {
+        rows.with(|list| {
             let cur = list.get(idx).cloned();
             let next_is_conv = matches!(
                 list.get(idx + 1),
                 Some(MailListRow::Conversation(_) | MailListRow::Bundle { .. })
             );
             (cur, next_is_conv)
-        });
+        })
+    });
+    view().child(dynamic(move || {
+        let (row, has_rule) = row_data.get();
         match row {
             Some(MailListRow::SectionHeader {
                 title,
@@ -2176,7 +2207,6 @@ fn bundle_layer(category: Category) -> View {
     let items = computed(move || store::bundle_conversations(category));
     let label = engine::category_label(category);
     let accent = bundle_accent(category);
-    let touch = mailstream_nsh_core::layout::is_touch_compact();
 
     swipe::swipe_back_page(
         "bundle-swipe",
@@ -2191,6 +2221,7 @@ fn bundle_layer(category: Category) -> View {
                 if active_selection_count_tracked() > 0 {
                     selection_bar().into_element()
                 } else {
+                    let touch = mailstream_nsh_core::layout::is_touch_compact();
                     view()
                         .h(if touch { px(56.0) } else { px(50.0) })
                         .px(if touch { px(16.0) } else { px(12.0) })
@@ -2253,10 +2284,14 @@ fn bundle_layer(category: Category) -> View {
                 list(
                     move || items.with(|list| list.len()),
                     move |at| {
+                        let row_data = computed(move || {
+                            let idx = at.index();
+                            items.with(|list| {
+                                (list.get(idx).cloned(), idx + 1 < list.len())
+                            })
+                        });
                         view().child(dynamic(move || {
-                            let (item, has_rule) = items.with(|list| {
-                                (list.get(at.index()).cloned(), at.index() + 1 < list.len())
-                            });
+                            let (item, has_rule) = row_data.get();
                             item.map(|c| conversation_row(c, has_rule))
                         }))
                     },
@@ -2264,8 +2299,20 @@ fn bundle_layer(category: Category) -> View {
                 .key_at(move |i| {
                     items.with(|list| list.get(i).map(|c| c.id.clone()).unwrap_or_default())
                 })
-                .estimated_item_size(if touch { px(92.0) } else { px(62.0) })
-                .content_padding_x(if touch { px(0.0) } else { px(6.0) })
+                .estimated_item_size(|| {
+                    if mailstream_nsh_core::layout::is_touch_compact() {
+                        px(92.0)
+                    } else {
+                        px(62.0)
+                    }
+                })
+                .content_padding_x(|| {
+                    if mailstream_nsh_core::layout::is_touch_compact() {
+                        px(0.0)
+                    } else {
+                        px(6.0)
+                    }
+                })
                 .content_padding_y(px(6.0))
                 .load_more_threshold(1.5)
                 .on_load_more(|| store::load_more_mail(store::PagedView::Bundle, false))

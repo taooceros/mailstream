@@ -44,7 +44,7 @@ const NAMES_REMOTE_JS: &str = r#"(() => {
 /// Reading pane island shown beside the conversation list when a thread is selected.
 pub fn reader_island() -> View {
     let s = store::store();
-
+    let pinned_thread_id: Signal<Option<String>> = signal(None);
     view()
         .flex_1()
         .min_w(move || {
@@ -66,7 +66,7 @@ pub fn reader_island() -> View {
             let thread = s.active_thread.get();
             let err = s.thread_error.get();
             match thread {
-                Some(thread) => thread_view(thread).into_element(),
+                Some(thread) => thread_view(thread, pinned_thread_id).into_element(),
                 None if err.is_some() => {
                     let message = err.unwrap_or_default();
                     view()
@@ -98,12 +98,17 @@ pub fn reader_island() -> View {
                             .text_color(Colors::muted()),
                     )
                     .into_element(),
-                None => view().flex_1().into_element(),
+                None => {
+                    if pinned_thread_id.with_untracked(|p| p.is_some()) {
+                        pinned_thread_id.set(None);
+                    }
+                    view().flex_1().into_element()
+                }
             }
         }))
 }
 
-fn thread_view(thread: Thread) -> View {
+fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View {
     let s = store::store();
     let id = thread.conversation.id.clone();
     let id_star = id.clone();
@@ -147,7 +152,11 @@ fn thread_view(thread: Thread) -> View {
     // Target message to scroll into view for multi-message threads (first unread, else last),
     // skipping scroll when that target is the very first message (so the title stays visible).
     let scroll_ref = element_ref();
-    let pinned_scroll_done = signal(false);
+    let already_pinned = pinned_thread_id.with_untracked(|p| p.as_deref() == Some(id.as_str()));
+    let pinned_scroll_done = signal(already_pinned);
+    if !already_pinned {
+        pinned_thread_id.set(Some(id.clone()));
+    }
     let open_target_idx = if count > 1 {
         let target = thread
             .messages

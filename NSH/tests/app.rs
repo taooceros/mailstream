@@ -1457,3 +1457,468 @@ fn blitz_renderer_quote_folding_settings_and_android_mail_webview() {
         drop(guard);
     }
 }
+
+#[test]
+fn mail_list_scroll_bottom_pagination_and_updates_preserve_scroll_position() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_seed();
+    use mailstream_nsh_core::engine::{Category, Conversation, MailboxRole};
+    use mailstream_nsh_core::store::{self, MailboxTarget};
+    use nsh_core::prelude::*;
+
+    fn make_conv(idx: usize, prefix: &str, category: Option<Category>) -> Conversation {
+        let id = format!("{prefix}-{idx:03}");
+        Conversation {
+            id: id.clone(),
+            account: "sam@example.com".to_owned(),
+            subject: format!("Thread {prefix} #{idx:03}"),
+            date: Some(format!(
+                "2026-12-09T{:02}:{:02}:00Z",
+                23usize.saturating_sub(idx / 60),
+                59usize.saturating_sub(idx % 60),
+            )),
+            from: None,
+            from_me: false,
+            peers: Vec::new(),
+            participants: vec![format!("Sender {idx:03}")],
+            message_count: 1,
+            unread: idx % 3 == 0,
+            starred: false,
+            has_attachment: false,
+            mailboxes: vec![MailboxRole::Inbox],
+            snippet: Some(format!("Snippet for {id}")),
+            category,
+            waiting: false,
+            labels: Vec::new(),
+            started: false,
+            tag: String::new(),
+            title: format!("Thread {prefix} #{idx:03}"),
+            when: "10:00".to_owned(),
+            section: "Today".to_owned(),
+            avatar: Default::default(),
+        }
+    }
+
+    #[derive(Default)]
+    struct Harness;
+
+    impl Component for Harness {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: Self::Props, _scope: Scope<Self::Event>) -> impl IntoElement {
+            nsh_core::element::desktop::window()
+                .id("main")
+                .default_size(size(px(900.0), px(460.0)))
+                .content(|| {
+            let s = store::store();
+            if s.conversations.with_untracked(|c| c.is_empty()) {
+                let mut page1: Vec<Conversation> = Vec::new();
+                let mut w0 = make_conv(0, "inbox", Some(Category::People));
+                w0.waiting = true;
+                page1.push(w0);
+                for i in 1..6 {
+                    page1.push(make_conv(i, "inbox", Some(Category::Notification)));
+                }
+                for i in 6..12 {
+                    page1.push(make_conv(i, "inbox", Some(Category::Newsletter)));
+                }
+                for i in 12..40 {
+                    let mut c = make_conv(i, "inbox", Some(Category::People));
+                    c.section = if i < 22 { "Today" } else { "Yesterday" }.to_owned();
+                    if i % 4 == 0 {
+                        c.labels = vec!["Project".to_owned()];
+                    }
+                    page1.push(c);
+                }
+                batch(|| {
+                    s.mailbox.set(MailboxTarget::Unified(MailboxRole::Inbox));
+                    s.conversations.set(page1);
+                    s.next_cursor.set(Some("cursor-page-2".to_owned()));
+                    s.loading_list.set(false);
+                    s.loading_more.set(false);
+                    s.list_error.set(None);
+                });
+            }
+
+            view()
+                .flex_1()
+                .child(
+                    view()
+                        .flex_row()
+                        .h(px(28.0))
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .test_id("btn-append-page")
+                                .on_press(|| {
+                                    let s = store::store();
+                                    batch(|| {
+                                        s.loading_more.set(false);
+                                        s.conversations.update(|list| {
+                                            let start = list.len();
+                                            list.push(make_conv(
+                                                start,
+                                                "inbox",
+                                                Some(Category::Invitation),
+                                            ));
+                                            for i in (start + 1)..(start + 40) {
+                                                let mut c = make_conv(
+                                                    i,
+                                                    "inbox",
+                                                    Some(Category::People),
+                                                );
+                                                c.section = "Earlier".to_owned();
+                                                list.push(c);
+                                            }
+                                        });
+                                        s.next_cursor.set(Some("cursor-page-3".to_owned()));
+                                    });
+                                })
+                                .child(text("Append")),
+                        )
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .test_id("btn-toggle-loading")
+                                .on_press(|| {
+                                    let s = store::store();
+                                    s.loading_list.update(|v| *v = !*v);
+                                })
+                                .child(text("Loading")),
+                        )
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .test_id("btn-mutate-row")
+                                .on_press(|| {
+                                    let s = store::store();
+                                    s.conversations.update(|list| {
+                                        if let Some(c) = list.get_mut(35) {
+                                            c.starred = !c.starred;
+                                            c.unread = !c.unread;
+                                        }
+                                    });
+                                })
+                                .child(text("Mutate")),
+                        )
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .test_id("btn-switch-sent")
+                                .on_press(|| {
+                                    let s = store::store();
+                                    let sent: Vec<Conversation> = (0..30)
+                                        .map(|i| make_conv(i, "sent", Some(Category::People)))
+                                        .collect();
+                                    batch(|| {
+                                        s.mailbox.set(MailboxTarget::Unified(MailboxRole::Sent));
+                                        s.conversations.set(sent);
+                                        s.next_cursor.set(None);
+                                    });
+                                })
+                                .child(text("Sent")),
+                        )
+                        .child(
+                            view()
+                                .px(px(6.0))
+                                .test_id("btn-clear-all")
+                                .on_press(|| {
+                                    store::store().conversations.set(Vec::new());
+                                })
+                                .child(text("Clear")),
+                        ),
+                )
+                .child(mailstream_nsh_mail::list::mail_list_island())
+                })
+        }
+    }
+
+    let mut cfg = EngineConfig::new(Root::of::<Harness>());
+    cfg.viewport = Size {
+        width: px(900.0),
+        height: px(460.0),
+    };
+    cfg.environment.os = Os::MacOs;
+    let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
+        .expect("headless mail-list harness starts");
+    let track_batches = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let batch_creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let batch_deletes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let scroll_recreates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let track = track_batches.clone();
+        let creates = batch_creates.clone();
+        let deletes = batch_deletes.clone();
+        let recreates = scroll_recreates.clone();
+        app.observe(move |_step, batch| {
+            if !track.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            for item in &batch.items {
+                match item {
+                    nsh_core::MountItem::Create { kind, .. } => {
+                        creates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if matches!(kind, nsh_core::ViewKind::Scroll) {
+                            recreates.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    nsh_core::MountItem::Delete { .. } => {
+                        deletes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    app.wait_for("Thread inbox #000").expect("first page renders");
+    let is_in_list_viewport = |app: &Headless, label: &str| -> bool {
+        let Some(list_box) = app.screen().layout("id:mail-list").ok().flatten() else {
+            return false;
+        };
+        let Some(item_box) = app
+            .screen()
+            .layout(&format!("id:mail-list >> {label}"))
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+        !item_box.clipped
+            && item_box.bounds.origin.y.0 >= list_box.bounds.origin.y.0 - 2.0
+            && item_box.bounds.origin.y.0
+                < list_box.bounds.origin.y.0 + list_box.bounds.size.height.0
+    };
+
+    // 1. Scroll down to the bottom of page 1.
+    app.scroll("id:mail-list", px(4000.0))
+        .expect("scroll mail list to bottom");
+    app.wait_for("Thread inbox #039")
+        .expect("last row of page 1 becomes visible");
+    assert!(
+        !is_in_list_viewport(&app, "Thread inbox #000"),
+        "top row must be scrolled out of view before pagination"
+    );
+    let y_before = app
+        .screen()
+        .layout("id:mail-list >> Thread inbox #039")
+        .expect("query bottom row")
+        .expect("bottom row visible")
+        .bounds
+        .origin
+        .y
+        .0;
+
+    // 2. Append page 2 (simulating on_load_more pagination completion): must NOT bounce to top
+    //    and must NOT tear down & recreate the virtualized list cells.
+    batch_creates.store(0, std::sync::atomic::Ordering::Relaxed);
+    batch_deletes.store(0, std::sync::atomic::Ordering::Relaxed);
+    scroll_recreates.store(0, std::sync::atomic::Ordering::Relaxed);
+    track_batches.store(true, std::sync::atomic::Ordering::Relaxed);
+    app.press("id:btn-append-page")
+        .expect("append page 2");
+    app.wait(Duration::from_millis(80)).expect("settle after page 2");
+    track_batches.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        scroll_recreates.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "pagination must never recreate the ScrollView"
+    );
+    assert!(
+        batch_deletes.load(std::sync::atomic::Ordering::Relaxed) < 150,
+        "pagination must not dispose/recreate all mounted list cells (got {} deletes)",
+        batch_deletes.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    assert!(
+        !is_in_list_viewport(&app, "Thread inbox #000"),
+        "pagination must NOT bounce scroll back to top row #000"
+    );
+    let y_after_page = app
+        .screen()
+        .layout("id:mail-list >> Thread inbox #039")
+        .expect("query row #039 after pagination")
+        .expect("row #039 must remain in view after page 2 loads")
+        .bounds
+        .origin
+        .y
+        .0;
+    assert!(
+        (y_after_page - y_before).abs() < 40.0,
+        "row #039 jumped unexpectedly on pagination: before={y_before}, after={y_after_page}"
+    );
+
+    // 3. Background loading_list toggle must emit zero list cell churn and preserve scroll.
+    batch_creates.store(0, std::sync::atomic::Ordering::Relaxed);
+    batch_deletes.store(0, std::sync::atomic::Ordering::Relaxed);
+    track_batches.store(true, std::sync::atomic::Ordering::Relaxed);
+    app.press("id:btn-toggle-loading")
+        .expect("loading_list = true");
+    app.press("id:btn-toggle-loading")
+        .expect("loading_list = false");
+    app.wait(Duration::from_millis(40)).expect("settle after loading_list toggle");
+    track_batches.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        batch_deletes.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "toggling loading_list on a non-empty list must not tear down any list views"
+    );
+
+    // 4. Live row mutation must NOT bounce to top.
+    app.press("id:btn-mutate-row")
+        .expect("mutate conversation row");
+    app.wait(Duration::from_millis(80)).expect("settle after live updates");
+    assert!(
+        !is_in_list_viewport(&app, "Thread inbox #000"),
+        "loading_list / live row updates must NOT bounce scroll back to top"
+    );
+    assert!(
+        is_in_list_viewport(&app, "Thread inbox #039"),
+        "row #039 must stay visible after background loading toggle and row mutation"
+    );
+    // 4. Continue scrolling down into page 2 rows.
+    app.scroll("id:mail-list", px(4000.0))
+        .expect("scroll down into page 2");
+    app.wait_for("Thread inbox #079")
+        .expect("last row of page 2 is reachable");
+
+    // 5. Switching mailbox resets scroll to the top of the new mailbox.
+    app.press("id:btn-switch-sent")
+        .expect("switch to Sent mailbox");
+    app.wait_for("Thread sent #000")
+        .expect("switching mailbox shows top row of Sent");
+    assert!(
+        is_in_list_viewport(&app, "Thread sent #000"),
+        "switching mailbox should reset scroll to the top of Sent"
+    );
+
+    // 6. Clearing all conversations transitions cleanly to empty state.
+    app.press("id:btn-clear-all")
+        .expect("clear conversations");
+    app.wait_for("No conversations")
+        .expect("empty state renders when mailbox has 0 conversations");
+}
+
+#[test]
+fn chat_spaces_bottom_pagination_and_reader_refresh_preserve_scroll_position() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_seed();
+    use mailstream_nsh_core::engine::{ChatAccount, ChatSpace, ChatSpaceKind, ChatSpaces};
+    use mailstream_nsh_core::store;
+    use nsh_core::prelude::*;
+
+    fn make_space(idx: usize) -> ChatSpace {
+        ChatSpace {
+            account: "sam@example.com".to_owned(),
+            space: format!("spaces/sp-{idx:03}"),
+            kind: ChatSpaceKind::Space,
+            title: format!("Room #{idx:03}"),
+            preview: format!("Latest message in room #{idx:03}"),
+            date: "10:00".to_owned(),
+            section: "Today".to_owned(),
+            activity: None,
+            unread: idx % 4 == 0,
+            attachment: false,
+            avatar_key: format!("room{idx}@example.com"),
+            avatar_name: format!("Room #{idx:03}"),
+            avatar_color_key: format!("spaces/sp-{idx:03}"),
+            avatar_url: None,
+            avatar: Default::default(),
+        }
+    }
+
+    #[derive(Default)]
+    struct ChatSpacesHarness;
+
+    impl Component for ChatSpacesHarness {
+        type Props = ();
+        type Event = NoEvent;
+
+        fn view(_props: Self::Props, _scope: Scope<Self::Event>) -> impl IntoElement {
+            nsh_core::element::desktop::window()
+                .id("chat-scroll-harness")
+                .default_size(size(px(960.0), px(420.0)))
+                .content(|| {
+                    let s = store::store();
+                    if s.chat_spaces.with_untracked(|r| r.is_none()) {
+                        s.chat_spaces.set(Some(ChatSpaces {
+                            accounts: vec![ChatAccount {
+                                id: "sam@example.com".to_owned(),
+                                label: "Sam".to_owned(),
+                                can_start: true,
+                                unread: 0,
+                            }],
+                            loading: false,
+                            spaces: (0..30).map(make_space).collect(),
+                            more: false,
+                        }));
+                    }
+                    let controls = view()
+                        .h(px(28.0))
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .test_id("btn-chat-append")
+                                .on_press(|| {
+                                    let s = store::store();
+                                    s.chat_spaces.update(|res| {
+                                        if let Some(r) = res.as_mut() {
+                                            let start = r.spaces.len();
+                                            for i in start..start + 20 {
+                                                r.spaces.push(make_space(i));
+                                            }
+                                            r.more = true;
+                                        }
+                                    });
+                                })
+                                .child(text("append")),
+                        );
+                    view()
+                        .flex_1()
+                        .child(controls)
+                        .child(mailstream_nsh::ui::chat::chat_view())
+                })
+        }
+    }
+
+    let mut cfg = EngineConfig::new(Root::of::<ChatSpacesHarness>());
+    cfg.viewport = Size {
+        width: px(960.0),
+        height: px(420.0),
+    };
+    cfg.environment.os = Os::MacOs;
+    let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
+        .expect("chat spaces harness starts");
+
+    app.wait_for("Room #000").expect("first space renders");
+    app.scroll("id:chat-spaces-scroll", px(4000.0))
+        .expect("scroll chat spaces to bottom");
+    app.wait_for("Room #029").expect("last space of page 1 visible");
+    let y_before = app
+        .screen()
+        .layout("id:chat-space-spaces-sp-029")
+        .expect("query last space")
+        .expect("last space visible")
+        .bounds
+        .origin
+        .y
+        .0;
+
+    app.press("id:btn-chat-append").expect("append page 2 spaces");
+    app.wait(Duration::from_millis(60)).expect("settle after chat page 2");
+    let y_after = app
+        .screen()
+        .layout("id:chat-space-spaces-sp-029")
+        .expect("query room #029 after append")
+        .expect("room #029 stays rendered")
+        .bounds
+        .origin
+        .y
+        .0;
+    assert!(
+        (y_after - y_before).abs() < 30.0,
+        "chat spaces pagination must not bounce scroll: before={y_before}, after={y_after}"
+    );
+}

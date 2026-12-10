@@ -214,6 +214,7 @@ pub fn spaces_island() -> View {
         .child(
             scroll()
                 .flex_1()
+                .test_id("chat-spaces-scroll")
                 .on_scroll(move |ev: &ScrollEvent| {
                     let near_bottom = ev.content_size.height.0 > 0.0
                         && ev.offset.y.0 + ev.size.height.0 + 120.0 >= ev.content_size.height.0;
@@ -221,12 +222,16 @@ pub fn spaces_island() -> View {
                         load_more_spaces();
                     }
                 })
-                .child(view().px(px(6.0)).pb(px(6.0)).gap(px(2.0)).child(dynamic(move || {
-                    let query = cs.space_query.get();
-                    let q = query.trim().to_lowercase();
-                    let loading_more = cs.loading_more_spaces.get();
-                    let Some(spaces_res) = s.chat_spaces.get() else {
-                        return vec![
+                .child(
+                    view()
+                        .px(px(6.0))
+                        .pb(px(6.0))
+                        .gap(px(2.0))
+                        .child(dynamic(move || {
+                            let query = cs.space_query.get();
+                            let q = query.trim().to_lowercase();
+                            let Some(spaces_res) = s.chat_spaces.get() else {
+                                return vec![
                             view()
                                 .p(px(24.0))
                                 .items_center()
@@ -292,7 +297,7 @@ pub fn spaces_island() -> View {
                         ];
                     }
 
-                    let mut items: Vec<AnyElement> = filtered
+                    let items: Vec<AnyElement> = filtered
                         .into_iter()
                         .map(|sp| {
                             let dot = multi_account.then(|| {
@@ -305,39 +310,45 @@ pub fn spaces_island() -> View {
                             space_row(sp, dot).into_element()
                         })
                         .collect();
-
-                    if spaces_res.more && q.is_empty() {
-                        items.push(
-                            view()
-                                .py(px(8.0))
-                                .items_center()
-                                .child(
-                                    view()
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded(px(8.0))
-                                        .bg(Colors::fill())
-                                        .cursor(Cursor::Pointer)
-                                        .hover(|st| st.bg(Colors::hover()))
-                                        .test_id("chat-load-more-spaces")
-                                        .on_press(load_more_spaces)
-                                        .child(
-                                            text(if loading_more {
-                                                "Loading more conversations…"
-                                            } else {
-                                                "Load more conversations"
-                                            })
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Colors::muted()),
-                                        ),
-                                )
-                                .into_element(),
-                        );
-                    }
-
                     items
-                }))),
+                        }))
+                        .child(dynamic(move || {
+                            let query = cs.space_query.get();
+                            let has_more = query.trim().is_empty()
+                                && s.chat_spaces.with(|r| r.as_ref().is_some_and(|res| res.more));
+                            if !has_more {
+                                return None;
+                            }
+                            let loading_more = cs.loading_more_spaces.get();
+                            Some(
+                                view()
+                                    .py(px(8.0))
+                                    .items_center()
+                                    .child(
+                                        view()
+                                            .px(px(12.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(Colors::fill())
+                                            .cursor(Cursor::Pointer)
+                                            .hover(|st| st.bg(Colors::hover()))
+                                            .test_id("chat-load-more-spaces")
+                                            .on_press(load_more_spaces)
+                                            .child(
+                                                text(if loading_more {
+                                                    "Loading more conversations…"
+                                                } else {
+                                                    "Load more conversations"
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Colors::muted()),
+                                            ),
+                                    )
+                                    .into_element(),
+                            )
+                        })),
+                ),
         )
 }
 
@@ -445,6 +456,7 @@ fn space_row(sp: ChatSpace, account_dot: Option<AdaptiveColor>) -> View {
     };
 
     view()
+        .key(format!("{}|{}", sp.account, sp.space))
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(10.0))

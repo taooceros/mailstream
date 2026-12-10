@@ -104,9 +104,8 @@ pub fn time_grid(mode: CalendarViewMode, today: NaiveDate, now: DateTime<Local>)
     } else {
         INSET + 8.0 * HOUR_HEIGHT
     };
-    let last_applied = signal(0u64);
-    if last_applied.get_untracked() != scroll_seq {
-        last_applied.set(scroll_seq);
+    if st.last_applied_scroll_seq.get_untracked() != scroll_seq {
+        st.last_applied_scroll_seq.set(scroll_seq);
         let sref = scroll_ref;
         store::spawn_app(async move {
             timer(std::time::Duration::from_millis(16)).await;

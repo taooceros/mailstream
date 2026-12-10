@@ -605,13 +605,26 @@ fn sync_active_list_signals(target: &MailboxTarget) {
     let snapshot = s
         .list_cache
         .with_untracked(|map| map.get(target).cloned().unwrap_or_default());
+    let is_loading = snapshot.loading || snapshot.fetching;
     batch(|| {
-        s.conversations.set(snapshot.conversations);
-        s.next_cursor.set(snapshot.next);
-        s.loading_list.set(snapshot.loading || snapshot.fetching);
-        s.loading_more.set(snapshot.loading_more);
-        s.more_error.set(snapshot.more_error);
-        s.list_error.set(snapshot.error);
+        if s.conversations.with_untracked(|cur| *cur != snapshot.conversations) {
+            s.conversations.set(snapshot.conversations);
+        }
+        if s.next_cursor.with_untracked(|cur| *cur != snapshot.next) {
+            s.next_cursor.set(snapshot.next);
+        }
+        if s.loading_list.get_untracked() != is_loading {
+            s.loading_list.set(is_loading);
+        }
+        if s.loading_more.get_untracked() != snapshot.loading_more {
+            s.loading_more.set(snapshot.loading_more);
+        }
+        if s.more_error.with_untracked(|cur| *cur != snapshot.more_error) {
+            s.more_error.set(snapshot.more_error);
+        }
+        if s.list_error.with_untracked(|cur| *cur != snapshot.error) {
+            s.list_error.set(snapshot.error);
+        }
     });
 }
 
@@ -1118,9 +1131,16 @@ fn load_thread(id: String, max_chars: u32, silent: bool) {
                 if store().selected_id.get_untracked().as_deref() == Some(id.as_str()) {
                     let msgs = thread.messages.clone();
                     batch(|| {
-                        store().active_thread.set(Some(thread));
-                        store().loading_thread.set(false);
-                        store().thread_error.set(None);
+                        let st = store();
+                        if st.active_thread.with_untracked(|cur| cur.as_ref() != Some(&thread)) {
+                            st.active_thread.set(Some(thread));
+                        }
+                        if st.loading_thread.get_untracked() {
+                            st.loading_thread.set(false);
+                        }
+                        if st.thread_error.with_untracked(|cur| cur.is_some()) {
+                            st.thread_error.set(None);
+                        }
                     });
                     read_invitations(&id, &msgs);
                 }
