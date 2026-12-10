@@ -6958,6 +6958,7 @@ name = "mailstream-nsh"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "embed-resource",
  "env_logger",
  "libc",
  "log",

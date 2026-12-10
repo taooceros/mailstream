@@ -1,0 +1,4 @@
+// The Windows executable's icon: resource 1 is the one Explorer, shortcuts and nsh-platform-windows
+// (title bar, taskbar, Alt+Tab) use. AppIcon.ico is Resources/AppIcon.png (the unbadged Mailstream
+// icon) cropped to its rounded body, since Windows icons fill their square, at 16-256 px.
+1 ICON "AppIcon.ico"
