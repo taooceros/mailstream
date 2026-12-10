@@ -1217,7 +1217,7 @@ fn main_settings_page() -> View {
                         .child(
                             text("Settings")
                                 .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(Colors::text())
                                 .number_of_lines(1),
                         ),

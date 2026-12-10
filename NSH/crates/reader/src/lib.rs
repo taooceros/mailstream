@@ -258,7 +258,7 @@ fn thread_view(thread: Thread) -> View {
                         .child(icon_button(
                             icons::DELETE,
                             16.0,
-                            Colors::danger(),
+                            Colors::glyph(),
                             "Trash",
                             move || store::trash(id_trash.clone()),
                         )),
@@ -1252,11 +1252,14 @@ fn html_message_view(
             .w_full()
             .rounded(move || if is_dark && paper.get() { px(10.0) } else { px(0.0) })
             .p(move || if is_dark && paper.get() { px(12.0) } else { px(0.0) })
+            // Only dark-mode paper mail gets its own white sheet; otherwise the (transparent)
+            // WebView shows whatever the message row sits on, so the hover wash and card fills
+            // run unbroken behind the body instead of framing it in a lighter rectangle.
             .bg(move || {
                 if is_dark && paper.get() {
                     adaptive(0xFFFFFFFF, 0xFFFFFFFF)
                 } else {
-                    Colors::background()
+                    AdaptiveColor::TRANSPARENT
                 }
             })
             .child(web_node);
@@ -1721,6 +1724,7 @@ fn render_attachments(msg_id: &str, tiles: Vec<AttachmentTile>) -> View {
 
 fn quick_reply_bar() -> View {
     let s = store::store();
+    let has_text = computed(move || s.quick_reply.with(|q| !q.trim().is_empty()));
 
     view()
         .px(px(14.0))
@@ -1739,7 +1743,7 @@ fn quick_reply_bar() -> View {
                 .rounded(px(9.0))
                 .bg(Colors::fill())
                 .border_1()
-                .border_color(Colors::border())
+                .border_color(Colors::card_border())
                 .text_size(px(13.0))
                 .text_color(Colors::text())
                 .placeholder_color(Colors::placeholder_hsla)
@@ -1760,12 +1764,10 @@ fn quick_reply_bar() -> View {
             )
             .test_id("quick-reply-move"),
         )
-        .child(pill_button(
-            Some(icons::SEND),
-            "Send",
-            true,
-            store::send_quick_reply,
-        ))
+        // Filled only once there is something to send, like the chat composer's send arrow.
+        .child(dynamic(move || {
+            pill_button(Some(icons::SEND), "Send", has_text.get(), store::send_quick_reply)
+        }))
 }
 
 // MARK: - Formatting helpers (ported from GPUI/src/format.rs & GPUI/src/model.rs)

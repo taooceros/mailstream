@@ -249,7 +249,14 @@ pub fn avatar_color(slot: u32) -> AdaptiveColor {
     adaptive(l, d)
 }
 
-/// Stable accent dot color per connected account index (matching `GPUI/src/design.rs`).
+/// Material tonal container for an accent hue (icon badges, soft chips): a light wash of the hue
+/// in light mode and a slightly stronger one on the dark surfaces.
+pub fn tonal(color: AdaptiveColor) -> AdaptiveColor {
+    AdaptiveColor::new(color.light.opacity(0.13), color.dark.opacity(0.22))
+}
+
+/// Stable accent dot color per connected account index (matching `GPUI/src/design.rs`): the one
+/// account palette the sidebar, list, chat, compose and settings all share.
 pub fn account_color(index: usize) -> AdaptiveColor {
     const ACCOUNT_DOTS: [(u32, u32); 6] = [
         (0xFF007AFF, 0xFF0A84FF), // blue
@@ -457,15 +464,5 @@ pub fn format_bytes(bytes: i64) -> String {
         format!("{} KB", (bytes + 512) / 1024)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
-/// Account indicator dot color cycled across configured accounts (shared by sidebar, list, chat).
-pub fn account_dot_color(index: usize) -> AdaptiveColor {
-    match index % 4 {
-        0 => Colors::accent(),
-        1 => Colors::waiting(),
-        2 => Colors::success(),
-        _ => Colors::star(),
     }
 }

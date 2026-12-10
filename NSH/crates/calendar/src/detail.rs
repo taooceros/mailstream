@@ -366,7 +366,7 @@ fn detail_toolbar(
                         icon_button(
                             icons::DELETE,
                             15.5,
-                            Colors::danger(),
+                            Colors::glyph(),
                             "Delete event",
                             move || super::ask_delete_event(del_item.clone()),
                         )

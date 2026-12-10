@@ -13,11 +13,10 @@ use nsh_core::keymap::Modifiers;
 use nsh_core::prelude::*;
 
 use mailstream_nsh_core::design::{
-    Colors, card_shadow, icon, icon_button, icons, island_shadow, tag_chip,
+    Colors, account_color, card_shadow, icon, icon_button, icons, island_shadow, tag_chip, tonal,
 };
 use mailstream_nsh_core::engine::{self, Category, Conversation, SettingEntry, SettingValue};
 use mailstream_nsh_core::store::{self, MailListRow, MailboxTarget};
-use mailstream_nsh_core::design::account_dot_color;
 use mailstream_nsh_core::swipe;
 use mailstream_nsh_core::{avatars, tags};
 use crate::menu;
@@ -901,7 +900,7 @@ fn selection_bar() -> View {
                 .child(bar_icon(
                     "selection-trash",
                     icons::DELETE,
-                    Colors::danger(),
+                    Colors::glyph(),
                     "Move to Trash",
                     move || {
                         clear_selection();
@@ -1367,10 +1366,13 @@ fn bundle_row(
         })
         .child(
             view()
+                // Desktop rows lead with a 6pt unread-dot gutter (+5pt gap) before the avatar;
+                // indent the bundle badge by the same 11pt so badges and avatars share a column.
+                .ml(if touch { px(0.0) } else { px(11.0) })
                 .w(px(badge_sz))
                 .h(px(badge_sz))
                 .rounded_full()
-                .bg(Colors::chip())
+                .bg(tonal(accent))
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
@@ -1439,7 +1441,7 @@ fn bundle_row(
             v.child(
                 view()
                     .absolute()
-                    .left(if touch { px(72.0) } else { px(54.0) })
+                    .left(if touch { px(72.0) } else { px(60.0) })
                     .right(if touch { px(16.0) } else { px(10.0) })
                     .bottom(px(0.0))
                     .h(px(1.0))
@@ -1627,7 +1629,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                                 .w(px(7.0))
                                                 .h(px(7.0))
                                                 .rounded_full()
-                                                .bg(account_dot_color(idx)),
+                                                .bg(account_color(idx)),
                                         )
                                     })
                                     .child(
@@ -1948,7 +1950,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                             .w(px(6.0))
                                             .h(px(6.0))
                                             .rounded_full()
-                                            .bg(account_dot_color(idx)),
+                                            .bg(account_color(idx)),
                                     )
                                 })
                                 .child(
@@ -2110,7 +2112,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                         ))
                         .child(mini_action(
                             icons::DELETE,
-                            Colors::danger(),
+                            Colors::glyph(),
                             "Trash",
                             move || store::trash(id_trash.clone()),
                         ))
@@ -2196,9 +2198,7 @@ fn bundle_layer(category: Category) -> View {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .border_b_1()
-                        .border_color(Colors::line())
-                        .bg(Colors::background())
+                        .bg(Colors::tray())
                         .window_drag(true)
                         .child(
                             view()

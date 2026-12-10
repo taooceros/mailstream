@@ -1,11 +1,15 @@
 //! Google Chat space list island: header with unread count + Refresh + always-visible New Chat,
 //! top search filter, real contact avatars, auto-loading pagination at bottom, and connect CTA.
+//! Header, search field and rows follow the mail list island (`mail::list`) so the two lists
+//! read as one design: title on the tray, a floating capsule for actions, flat rows that lift
+//! on hover and take the selected card + rim when open.
 
 use nsh_base::input;
 use nsh_core::prelude::*;
 
 use mailstream_nsh_core::design::{
-    Colors, card_shadow, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
+    Colors, account_color, card_shadow, icon, icon_button, icons, island_shadow, pill_button,
+    tag_chip,
 };
 use mailstream_nsh_core::engine::{self, ChatSpace, ChatSpaceKind};
 use mailstream_nsh_core::store;
@@ -13,7 +17,6 @@ use mailstream_nsh_core::swipe;
 use crate::avatar::chat_avatar;
 use crate::new_chat::open_new_chat_form;
 use crate::state::{chat_state, load_more_spaces, open_space};
-use mailstream_nsh_core::design::account_dot_color;
 
 pub fn spaces_island() -> View {
     let s = store::store();
@@ -35,23 +38,20 @@ pub fn spaces_island() -> View {
         .when(!mailstream_nsh_core::layout::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .test_id("chat-spaces-island")
-        // Header row
+        // Header row (title on the tray + floating action capsule, like the mail list header)
         .child(
             view()
-                .h(px(48.0))
-                .px(px(12.0))
+                .h(px(50.0))
+                .px(px(14.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .border_b_1()
-                .border_color(Colors::line())
-                .bg(Colors::background())
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .flex_1()
                         .min_w(px(0.0))
                         .child(dynamic(move || {
@@ -71,10 +71,11 @@ pub fn spaces_island() -> View {
                             view()
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .gap(px(1.0))
                                 .child(
                                     text("Google Chat")
                                         .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::BOLD)
                                         .text_color(Colors::text())
                                         .number_of_lines(1),
                                 )
@@ -113,13 +114,20 @@ pub fn spaces_island() -> View {
                 )
                 .child(
                     view()
+                        .h(px(34.0))
+                        .px(px(4.0))
+                        .rounded_full()
+                        .bg(Colors::capsule())
+                        .border_1()
+                        .border_color(Colors::card_border())
+                        .shadow(card_shadow())
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(2.0))
                         .child(
                             icon_button(
                                 icons::REFRESH,
-                                15.0,
+                                16.0,
                                 Colors::glyph(),
                                 "Refresh chat",
                                 store::refresh_chat,
@@ -127,31 +135,49 @@ pub fn spaces_island() -> View {
                             .test_id("chat-refresh-btn"),
                         )
                         .child(
-                            pill_button(Some(icons::ADD), "New Chat", true, open_new_chat_form)
-                                .test_id("chat-new-btn"),
+                            view()
+                                .h(px(28.0))
+                                .pl(px(7.0))
+                                .pr(px(10.0))
+                                .rounded_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor(Cursor::Pointer)
+                                .label("New Chat")
+                                .role(AccessibilityRole::Button)
+                                .test_id("chat-new-btn")
+                                .hover(|st| st.bg(Colors::hover()))
+                                .active(|st| st.bg(Colors::pressed()))
+                                .on_press(open_new_chat_form)
+                                .child(icon(icons::ADD, 16.0, Colors::accent()))
+                                .child(
+                                    text("New Chat")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Colors::accent())
+                                        .number_of_lines(1),
+                                ),
                         ),
                 ),
         )
-        // Top search filter bar
+        // Search field (same metrics as the mail list's)
         .child(
             view()
-                .px(px(10.0))
-                .py(px(8.0))
-                .border_b_1()
-                .border_color(Colors::line())
-                .bg(Colors::tray())
+                .px(px(12.0))
+                .pb(px(8.0))
                 .child(
                     view()
                         .h(px(32.0))
-                        .px(px(9.0))
+                        .px(px(10.0))
                         .rounded(px(9.0))
                         .bg(Colors::background())
                         .border_1()
                         .border_color(Colors::card_border())
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(icon(icons::SEARCH, 14.0, Colors::muted()))
+                        .gap(px(7.0))
+                        .child(icon(icons::SEARCH, 15.0, Colors::muted()))
                         .child(
                             input()
                                 .flex_1()
@@ -195,7 +221,7 @@ pub fn spaces_island() -> View {
                         load_more_spaces();
                     }
                 })
-                .child(view().p(px(8.0)).gap(px(4.0)).child(dynamic(move || {
+                .child(view().px(px(6.0)).pb(px(6.0)).gap(px(2.0)).child(dynamic(move || {
                     let query = cs.space_query.get();
                     let q = query.trim().to_lowercase();
                     let loading_more = cs.loading_more_spaces.get();
@@ -274,7 +300,7 @@ pub fn spaces_island() -> View {
                                     .iter()
                                     .position(|a| a == &sp.account)
                                     .unwrap_or(0);
-                                account_dot_color(idx)
+                                account_color(idx)
                             });
                             space_row(sp, dot).into_element()
                         })
@@ -420,10 +446,9 @@ fn space_row(sp: ChatSpace, account_dot: Option<AdaptiveColor>) -> View {
 
     view()
         .px(px(10.0))
-        .py(px(9.0))
+        .py(px(8.0))
         .rounded(px(10.0))
         .border_1()
-        .shadow(card_shadow())
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -433,42 +458,36 @@ fn space_row(sp: ChatSpace, account_dot: Option<AdaptiveColor>) -> View {
             if s.active_chat.get().as_ref() == Some(&key_check) {
                 Colors::selected_card()
             } else {
-                Colors::card()
+                AdaptiveColor::TRANSPARENT
             }
         })
         .border_color(move || {
             if s.active_chat.get().as_ref() == Some(&key_border) {
                 Colors::selected_rim()
             } else {
-                Colors::card_border()
+                AdaptiveColor::TRANSPARENT
             }
         })
         .hover(|st| st.bg(Colors::half_lifted()))
         .on_press(move || open_space(acc.clone(), space_id.clone()))
+        // Unread dot gutter + avatar, the same leading column as mail rows
         .child(
             view()
-                .relative()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(if sp.unread {
+                    Colors::accent()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }))
                 .child(chat_avatar(
                     avatar_email,
                     sp.avatar_url.as_deref(),
                     &sp.avatar,
                     &sp.title,
                     34.0,
-                ))
-                .when(sp.unread, |v| {
-                    v.child(
-                        view()
-                            .absolute()
-                            .top(px(-1.0))
-                            .left(px(-3.0))
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(Colors::accent())
-                            .border(px(1.5))
-                            .border_color(Colors::card()),
-                    )
-                }),
+                )),
         )
         .child(
             view()

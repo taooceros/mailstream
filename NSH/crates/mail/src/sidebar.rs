@@ -9,7 +9,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use nsh_core::{element::desktop::title_bar, prelude::*};
 
-use mailstream_nsh_core::design::{Colors, icon, icon_button, icons};
+use mailstream_nsh_core::design::{Colors, account_color, icon, icon_button, icons};
 use mailstream_nsh_core::engine::{self, MailboxRole, Provider};
 use mailstream_nsh_core::store::{self, MailboxTarget, Section};
 
@@ -239,7 +239,7 @@ pub fn sidebar() -> View {
                             let acc_key = format!("account:{}", acc.id);
                             let acc_key_press = acc_key.clone();
                             let expanded = is_expanded(&acc_key);
-                            let dot_color = account_dot_color(idx);
+                            let dot_color = account_color(idx);
                             let problem = account_problem(&acc.id);
                             let custom_boxes: Vec<_> = boxes_map
                                 .get(&acc.id)
@@ -611,8 +611,6 @@ fn rail_item(
         }))
 }
 
-pub use mailstream_nsh_core::design::account_dot_color;
-
 fn group_title(label: &'static str) -> View {
     view().px(px(10.0)).pt(px(6.0)).pb(px(3.0)).child(
         text(label)
@@ -663,7 +661,7 @@ fn unified_section(role: MailboxRole) -> View {
                         account_inbox_row(
                             target,
                             title,
-                            account_dot_color(idx),
+                            account_color(idx),
                             unread,
                             account_problem(&acc.id),
                         )
@@ -720,14 +718,7 @@ fn account_inbox_row(
                     .child(icon(icons::REPORT, 13.0, Colors::danger())),
             )
         })
-        .when(unread > 0, |v| {
-            v.child(
-                text(unread.to_string())
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(Colors::muted()),
-            )
-        })
+        .when(unread > 0, |v| v.child(count_label(unread)))
 }
 
 fn unified_row(role: MailboxRole) -> View {
@@ -768,7 +759,7 @@ fn unified_row(role: MailboxRole) -> View {
         )
         .child(dynamic(move || {
             let count = store::unified_badge(role);
-            (count > 0).then(|| badge_pill(count))
+            (count > 0).then(|| count_label(count))
         }))
         .when(role == MailboxRole::Inbox, |v| {
             v.child(dynamic(move || {
@@ -833,7 +824,7 @@ fn section_row(
         )
         .child(dynamic(move || {
             let count = badge();
-            (count > 0).then(|| badge_pill(count))
+            (count > 0).then(|| count_label(count))
         }))
 }
 
@@ -870,30 +861,19 @@ fn folder_row(target: MailboxTarget, name: String, glyph: &'static str, unread: 
                 .text_color(Colors::text())
                 .number_of_lines(1),
         )
-        .when(unread > 0, |v| {
-            v.child(
-                text(unread.to_string())
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(Colors::muted()),
-            )
-        })
+        .when(unread > 0, |v| v.child(count_label(unread)))
 }
 
-fn badge_pill(count: u32) -> View {
-    view()
-        .px(px(6.5))
-        .py(px(1.0))
-        .rounded_full()
-        .bg(Colors::capsule())
-        .border_1()
-        .border_color(Colors::card_border())
-        .child(
-            text(count.to_string())
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(Colors::muted()),
-        )
+/// Trailing unread count, set as quiet tabular text like Material's navigation-drawer badge
+/// label, so every sidebar row (unified, section, account and folder) reads the same way.
+fn count_label(count: u32) -> View {
+    view().min_w(px(18.0)).items_end().child(
+        text(count.to_string())
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(Colors::muted())
+            .number_of_lines(1),
+    )
 }
 
 #[cfg(test)]

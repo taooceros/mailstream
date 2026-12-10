@@ -132,7 +132,7 @@ fn header_bar() -> View {
                                         .gap(px(8.0))
                                         .child(
                                             text("Calendar")
-                                                .text_size(px(16.0))
+                                                .text_size(px(15.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(Colors::text()),
                                         )
@@ -175,7 +175,12 @@ fn header_bar() -> View {
                         .items_center()
                         .gap(px(6.0))
                         .flex_shrink_0()
-                        .child(calendars_header_button())
+                        // Desktop shows the Calendars list as its own panel on the left; the
+                        // header button (and its popover) stands in for it only on compact widths.
+                        .child(dynamic(move || {
+                            mailstream_nsh_core::layout::is_compact()
+                                .then(|| calendars_header_button().into_element())
+                        }))
                         .child(
                             pill_button(
                                 Some(icons::ADD),
@@ -479,8 +484,8 @@ pub fn calendars_sidebar() -> View {
                 .bg(Colors::background())
                 .child(
                     text("Calendars")
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(Colors::text()),
                 )
                 .child(dynamic(move || {
