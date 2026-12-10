@@ -610,6 +610,10 @@ const STORED_LIMIT: usize = 10_000;
 
 type Fetch = Shared<BoxFuture<'static, Result<Arc<HashMap<String, Entry>>, ApiError>>>;
 type Pull = Shared<BoxFuture<'static, Result<(), ApiError>>>;
+/// Hard upper bound for one shared history pull or envelope-metadata fetch so a stalled
+/// network/IMAP call can never wedge `state.running` or `state.loading` for all subsequent
+/// refreshes of the account.
+const CACHE_OP_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 struct CacheState {
@@ -799,17 +803,29 @@ impl EnvelopeCache {
                 return Ok(());
             }
             let cache = self.clone();
-            let pull: Pull = async move { cache.pull(priority).await }.boxed().shared();
+            let task = tokio::spawn(async move {
+                let inner = cache.clone();
+                let work = tokio::spawn(async move {
+                    tokio::time::timeout(CACHE_OP_TIMEOUT, inner.pull_pages(priority))
+                        .await
+                        .unwrap_or_else(|_| Err(ApiError::new(0, "Gmail history sync timed out.")))
+                });
+                let result = work
+                    .await
+                    .unwrap_or_else(|error| Err(ApiError::new(0, format!("Gmail history sync failed: {error}"))));
+                cache.state.lock().await.running = None;
+                result
+            });
+            let pull: Pull = async move {
+                task.await
+                    .unwrap_or_else(|error| Err(ApiError::new(0, format!("Gmail history sync failed: {error}"))))
+            }
+            .boxed()
+            .shared();
             state.running = Some((state.tickets, pull.clone()));
             pull
         };
         pull.await
-    }
-
-    async fn pull(self: Arc<Self>, priority: Priority) -> Result<(), ApiError> {
-        let result = self.pull_pages(priority).await;
-        self.state.lock().await.running = None;
-        result
     }
 
     async fn pull_pages(self: &Arc<Self>, priority: Priority) -> Result<(), ApiError> {
@@ -1065,7 +1081,29 @@ impl EnvelopeCache {
             if !missing.is_empty() {
                 let cache = self.clone();
                 let ids = missing.clone();
-                let fetch: Fetch = async move { cache.fetch(ids, priority, attachments).await.map(Arc::new) }.boxed().shared();
+                let task = tokio::spawn(async move {
+                    let inner = cache.clone();
+                    let work_ids = ids.clone();
+                    let work = tokio::spawn(async move {
+                        tokio::time::timeout(CACHE_OP_TIMEOUT, inner.fetch_chunks(&work_ids, priority, attachments))
+                            .await
+                            .unwrap_or_else(|_| Err(ApiError::new(0, "Gmail envelope fetch timed out.")))
+                    });
+                    let result = work
+                        .await
+                        .unwrap_or_else(|error| Err(ApiError::new(0, format!("Gmail envelope fetch failed: {error}"))));
+                    let mut state = cache.state.lock().await;
+                    for id in &ids {
+                        state.loading.remove(id);
+                    }
+                    result.map(Arc::new)
+                });
+                let fetch: Fetch = async move {
+                    task.await
+                        .unwrap_or_else(|error| Err(ApiError::new(0, format!("Gmail envelope fetch failed: {error}"))))
+                }
+                .boxed()
+                .shared();
                 for id in missing {
                     state.loading.insert(id, fetch.clone());
                 }
@@ -1110,14 +1148,6 @@ impl EnvelopeCache {
         Ok(entries)
     }
 
-    async fn fetch(self: Arc<Self>, ids: Vec<String>, priority: Priority, attachments: bool) -> Result<HashMap<String, Entry>, ApiError> {
-        let result = self.fetch_chunks(&ids, priority, attachments).await;
-        let mut state = self.state.lock().await;
-        for id in &ids {
-            state.loading.remove(id);
-        }
-        result
-    }
 
     async fn fetch_chunks(
         self: &Arc<Self>,
@@ -1686,5 +1716,59 @@ mod tests {
         assert!(50 * 20 <= crate::api::QuotaBudget::GMAIL_BATCH_UNITS);
         assert!(25 * 40 <= crate::api::QuotaBudget::GMAIL_BATCH_UNITS);
         assert!(16 * 60 <= crate::api::QuotaBudget::GMAIL_BATCH_UNITS);
+    }
+
+    /// Dropping a caller awaiting `EnvelopeCache::synchronize` must not leave `state.running`
+    /// stuck, because the history pull runs on its own spawned task and clears `running` on
+    /// completion.
+    #[tokio::test]
+    async fn synchronize_clears_running_after_caller_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use serde_json::json;
+        use crate::testkit::{FakeServer, Reply, cleanup, mail_account, server_config, sign_in_all, token_reply};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let token_calls = AtomicUsize::new(0);
+        let server = FakeServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/token") => token_reply(&token_calls),
+            ("GET", "/gmail/v1/users/me/history") => {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Reply::json(json!({ "historyId": (101 + n).to_string() }))
+            }
+            _ => Reply::status(404, json!({})),
+        });
+        let config = server_config(&server);
+        sign_in_all(&config, &[mail_account("me@gmail.com", "google")]);
+        let gmail = gmail_for(&config, None, "cancel");
+        {
+            let mut state = gmail.cache.state.lock().await;
+            state.loaded = true;
+            state.history_id = Some(100);
+        }
+
+        // Cancel the first caller while the history pull is still in flight.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(15),
+            gmail.cache.clone().synchronize(Priority::Interactive),
+        )
+        .await;
+        assert!(cancelled.is_err(), "first caller should time out before the 80ms server reply");
+
+        // Wait for the detached pull task to finish and clear `state.running`.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            gmail.cache.state.lock().await.running.is_none(),
+            "state.running must be cleared even when the initiating caller was dropped"
+        );
+
+        // A subsequent synchronize runs cleanly and observes the next historyId.
+        gmail.cache.clone().synchronize(Priority::Interactive).await.unwrap();
+        assert_eq!(gmail.cache.state.lock().await.history_id, Some(102));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        cleanup(&config);
     }
 }

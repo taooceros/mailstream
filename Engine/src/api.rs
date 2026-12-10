@@ -184,7 +184,14 @@ pub struct Response {
 /// A client that times out every request after `timeout`, sending `user_agent` when given. Every
 /// HTTP client of the engine is made here.
 pub(crate) fn client(timeout: Duration, user_agent: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(timeout).pool_max_idle_per_host(8);
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(15)))
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(15))
+        .http2_keep_alive_while_idle(true)
+        .pool_max_idle_per_host(8);
     if let Some(user_agent) = user_agent {
         builder = builder.user_agent(user_agent);
     }

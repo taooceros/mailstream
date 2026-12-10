@@ -74,6 +74,30 @@ const PUSH_GATHER: std::time::Duration = std::time::Duration::from_millis(500);
 /// gone, the sent copy added), so its sent copy often lists only after the pass for the draft's
 /// notification, and no notification of its own follows (MS-282).
 const PUSH_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Hard upper bound for one mailbox's first-page fetch so a single stalled backend call can
+/// never wedge `refresh_keys` (`is_loading()` / `Polling`) or `mailstream mail list`.
+const FIRST_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// RAII guard that ensures `state.passes` is always decremented when a refresh pass exits,
+/// even on panic or cancellation, so `is_loading()` never permanently disables `Polling`.
+struct PassGuard {
+    mail: Arc<Mail>,
+    completed: bool,
+}
+
+impl Drop for PassGuard {
+    fn drop(&mut self) {
+        let mut state = self.mail.state();
+        state.passes = state.passes.saturating_sub(1);
+        if state.passes == 0 {
+            if self.completed {
+                state.last_refresh = Some(now());
+            }
+            drop(state);
+            self.mail.events.emit_soon("sync");
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 struct Listing {
@@ -964,15 +988,10 @@ impl Mail {
             }
         }
         tokio::spawn(async move {
+            let mut guard = PassGuard { mail: self.clone(), completed: false };
             self.load_cached_listings(&keys).await;
             self.fetch_first_pages(&keys).await;
-            let mut state = self.state();
-            state.passes -= 1;
-            if state.passes == 0 {
-                state.last_refresh = Some(now());
-                drop(state);
-                self.events.emit_soon("sync");
-            }
+            guard.completed = true;
         });
     }
 
@@ -1053,7 +1072,12 @@ impl Mail {
         let mut jobs: FuturesUnordered<_> = asked
             .into_iter()
             .map(|(key, backend)| async move {
-                let result = backend.envelopes(&key.mailbox, None, PAGE_SIZE, Priority::Interactive).await;
+                let result = tokio::time::timeout(
+                    FIRST_PAGE_TIMEOUT,
+                    backend.envelopes(&key.mailbox, None, PAGE_SIZE, Priority::Interactive),
+                )
+                .await
+                .unwrap_or_else(|_| Err(ApiError::new(0, "Refreshing this mailbox timed out.")));
                 (key, backend, result)
             })
             .collect();
@@ -2410,5 +2434,31 @@ mod tests {
         // Incoming latest message: peers stays empty.
         let incoming = Conversation::thread(vec![msg("m1", MailboxRole::Inbox, vec![alice], vec![me])]);
         assert!(conversation_peers(&incoming, &own).is_empty());
+    }
+
+    #[test]
+    fn pass_guard_clears_loading_when_task_panics() {
+        use crate::testkit::{FakeServer, Reply, cleanup, server_config};
+        let server = FakeServer::start(|_| Reply::status(404, json!({})));
+        let config = server_config(&server);
+        let engine = crate::Engine::start(config.clone());
+        let mail = engine.core.mail.clone();
+        mail.state().passes = 1;
+        assert!(mail.is_loading());
+
+        let mail_for_task = mail.clone();
+        let join = engine.runtime.block_on(async move {
+            tokio::spawn(async move {
+                let _guard = PassGuard { mail: mail_for_task, completed: false };
+                panic!("simulated refresh pass panic");
+            })
+            .await
+        });
+        assert!(join.is_err());
+        assert!(!mail.is_loading(), "is_loading() must return to false after a panicked pass");
+        assert!(mail.state().last_refresh.is_none(), "aborted pass must not advance last_refresh");
+        drop(mail);
+        drop(engine);
+        cleanup(&config);
     }
 }
