@@ -28,13 +28,21 @@ pub fn App() -> impl IntoElement {
     ui::compose::register_hooks();
     swipe::prefetch_preferences();
     desktop_menu::install();
-    app_window()
+    let mut win = app_window()
         .id("main")
         .title("Mailstream")
-        .default_size(size(px(1240.0), px(800.0)))
-        .content(|| {
-            notifications::attach_window(current_window());
-            notifications::start();
-            ui::shell()
-        })
+        .default_size(size(px(1240.0), px(800.0)));
+    if let Some((x, y)) = std::env::var("MAILSTREAM_BENCH_POS")
+        .ok()
+        .and_then(|s| s.split_once(',').and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))))
+    {
+        win = win
+            .default_position(nsh_core::desktop::WindowPosition::At(point(px(x), px(y))))
+            .restore_bounds(false);
+    }
+    win.content(|| {
+        notifications::attach_window(current_window());
+        notifications::start();
+        ui::shell()
+    })
 }

@@ -354,12 +354,24 @@ pub mod icons {
 /// Encodes an inline Material SVG as a `data:image/svg+xml` URI with `fill="currentColor"` so
 /// NSH decodes it synchronously on frame 1 and tints it reactively via `.text_color(..)`.
 pub fn icon_uri(raw: &str) -> String {
-    let body = if raw.contains("fill=") {
-        raw.to_owned()
-    } else {
-        raw.replacen("<svg ", "<svg fill=\"currentColor\" ", 1)
-    };
-    format!("data:image/svg+xml,{}", body.replace('#', "%23"))
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<Box<str>, String>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(raw) {
+            return hit.clone();
+        }
+        let body = if raw.contains("fill=") {
+            raw.to_owned()
+        } else {
+            raw.replacen("<svg ", "<svg fill=\"currentColor\" ", 1)
+        };
+        let uri = format!("data:image/svg+xml,{}", body.replace('#', "%23"));
+        cache.borrow_mut().insert(raw.into(), uri.clone());
+        uri
+    })
 }
 
 fn tintable_svg(raw: &str) -> String {

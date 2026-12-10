@@ -66,6 +66,69 @@ pub fn avatar(email: &str, initial: &str, slot: u32, size_pt: f32) -> impl IntoE
     avatar_with_url(email, None, initial, slot, size_pt)
 }
 
+/// Recycled reactive circular avatar for virtualized list cells: updates monogram color, initial,
+/// and optional cached photo in place without destroying or recreating native views on recycle.
+pub fn avatar_reactive(
+    email: Memo<String>,
+    initials: Memo<String>,
+    slot: Memo<u32>,
+    size_pt: f32,
+) -> View {
+    let font_size = (size_pt * 0.42).clamp(10.0, 18.0);
+    let failed_url: Signal<Option<String>> = signal(None);
+    let photo_uri = computed(move || {
+        let addr = email.get();
+        let uri = lookup_or_queue(&addr).and_then(|sig| sig.get())?;
+        if uri.is_empty() || failed_url.with(|f| f.as_deref() == Some(uri.as_str())) {
+            None
+        } else {
+            Some(uri)
+        }
+    });
+
+    view()
+        .w(px(size_pt))
+        .h(px(size_pt))
+        .rounded_full()
+        .overflow_hidden()
+        .flex_shrink_0()
+        .relative()
+        .child(
+            view()
+                .w(px(size_pt))
+                .h(px(size_pt))
+                .rounded_full()
+                .bg(move || crate::design::avatar_color(slot.get()))
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    text(move || {
+                        let s = initials.get();
+                        if s.is_empty() { "?".to_owned() } else { s }
+                    })
+                    .text_size(px(font_size))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(crate::design::Colors::on_accent())
+                    .number_of_lines(1),
+                ),
+        )
+        .child(dynamic(move || {
+            let src = photo_uri.get()?;
+            let fail_src = src.clone();
+            Some(
+                image(src)
+                    .absolute()
+                    .inset_0()
+                    .w(px(size_pt))
+                    .h(px(size_pt))
+                    .rounded_full()
+                    .object_fit(ResizeMode::Cover)
+                    .on_error(move |_: &str| failed_url.set(Some(fail_src.clone()))),
+            )
+        }))
+}
+
 /// Renders a circular contact avatar, preferring an explicit `direct_url` (e.g. Google Chat photo)
 /// or falling back to the engine's cached avatar for `email`, then the initials circle.
 pub fn avatar_with_url(

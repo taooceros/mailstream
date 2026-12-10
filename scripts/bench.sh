@@ -32,13 +32,14 @@ SCENARIO=${BENCH_SCENARIO:-scroll}
 case $FRONTEND in
   flutter) BINARY="Flutter/build/macos/Build/Products/Release/Mailstream Flutter.app/Contents/MacOS/Mailstream Flutter" ;;
   gpui) BINARY=target/release/mailstream-gpui ;;
+  nsh) BINARY=target/release/mailstream-nsh ;;
   *)
-    echo "usage: scripts/bench.sh flutter|gpui [RUNS]" >&2
+    echo "usage: scripts/bench.sh flutter|gpui|nsh [RUNS]" >&2
     exit 2
     ;;
 esac
 case $FRONTEND/$SCENARIO in
-  */scroll | gpui/pages | flutter/reader-swipe | flutter/calendar-week | flutter/calendar-page) ;;
+  */scroll | gpui/pages | nsh/scroll-hover | flutter/reader-swipe | flutter/calendar-week | flutter/calendar-page) ;;
   *)
     echo "error: no $SCENARIO scenario in $FRONTEND" >&2
     exit 2
@@ -50,7 +51,7 @@ if [ ! -x "$BINARY" ]; then
 fi
 # The engine reads the saved sign-ins only in a build signed as the app (Engine/src/keychain.rs,
 # MS-296); cargo leaves GPUI's signed ad hoc.
-if [ "$FRONTEND" = gpui ]; then
+if [ "$FRONTEND" = gpui ] || [ "$FRONTEND" = nsh ]; then
   ./scripts/sign.sh "$BINARY"
 fi
 
@@ -91,29 +92,38 @@ for run in $(seq "$RUNS"); do
   rm -f "$LOG"
   START_LOAD=$(load)
   echo "run $run/$RUNS (load $START_LOAD)…" >&2
+  EXTRA_ARGS=
+  if [ "$FRONTEND" = nsh ] && [ -z "${BENCH_HOME:-}" ]; then
+    EXTRA_ARGS="--seed"
+  fi
   if [ -n "${BENCH_HOME:-}" ]; then
     HOME="$BENCH_HOME" CFFIXED_USER_HOME="$BENCH_HOME" MAILSTREAM_KEYCHAIN_SERVICE=dev.mailstream.bench.frames \
-      MAILSTREAM_BENCH="$SCENARIO" MAILSTREAM_BENCH_OUT="$LOG" "$BINARY" > "$DIR/$FRONTEND-$run.out" 2>&1 &
+      MAILSTREAM_BENCH="$SCENARIO" MAILSTREAM_BENCH_OUT="$LOG" MAILSTREAM_BENCH_POS="$((X + 20)),$((Y + 40))" \
+      "$BINARY" $EXTRA_ARGS > "$DIR/$FRONTEND-$run.out" 2>&1 &
   else
-    MAILSTREAM_BENCH="$SCENARIO" MAILSTREAM_BENCH_OUT="$LOG" "$BINARY" > "$DIR/$FRONTEND-$run.out" 2>&1 &
+    MAILSTREAM_BENCH="$SCENARIO" MAILSTREAM_BENCH_OUT="$LOG" MAILSTREAM_BENCH_POS="$((X + 20)),$((Y + 40))" \
+      "$BINARY" $EXTRA_ARGS > "$DIR/$FRONTEND-$run.out" 2>&1 &
   fi
   APP_PID=$!
-  # The same window size on the virtual display for every front end.
-  parked=
-  for _ in $(seq 100); do
-    if parked=$(osascript -e "tell application \"System Events\" to tell (first process whose unix id is $APP_PID)
-      if (count windows) = 0 then return \"\"
-      set position of window 1 to {$((X + 20)), $((Y + 40))}
-      set size of window 1 to {1240, 800}
-      return \"parked\"
-    end tell" 2> /dev/null) && [ "$parked" = parked ]; then
-      break
+  # The same window size on the virtual display for every front end (NSH opens directly at
+  # MAILSTREAM_BENCH_POS so it does not depend on System Events Accessibility access).
+  if [ "$FRONTEND" != nsh ]; then
+    parked=
+    for _ in $(seq 100); do
+      if parked=$(osascript -e "tell application \"System Events\" to tell (first process whose unix id is $APP_PID)
+        if (count windows) = 0 then return \"\"
+        set position of window 1 to {$((X + 20)), $((Y + 40))}
+        set size of window 1 to {1240, 800}
+        return \"parked\"
+      end tell" 2> /dev/null) && [ "$parked" = parked ]; then
+        break
+      fi
+      sleep 0.2
+    done
+    if [ "$parked" != parked ]; then
+      echo "error: could not move the window onto the virtual display (System Events needs Accessibility access)" >&2
+      exit 1
     fi
-    sleep 0.2
-  done
-  if [ "$parked" != parked ]; then
-    echo "error: could not move the window onto the virtual display (System Events needs Accessibility access)" >&2
-    exit 1
   fi
   # The app settles, plays the scenario for under a minute, writes the log and quits.
   for _ in $(seq 240); do

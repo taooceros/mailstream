@@ -37,7 +37,7 @@ default-members = [
 # Not members: the patched copies of crates.io crates ([patch.crates-io] below) in GPUI/vendor and
 # Engine/vendor, AndroidPoc's vendored gpui-mobile, and Flutter's Linux runner, which only Flutter's
 # CMake build compiles, with a target folder of its own in Flutter/build (Flutter/linux/runner/CMakeLists.txt).
-exclude = ["GPUI/vendor", "Engine/vendor", "Flutter/linux/runner", "AndroidPoc/vendor"]
+exclude = ["GPUI/vendor", "Engine/vendor", "Flutter/linux/runner", "AndroidPoc/vendor", "NSH/vendor"]
 resolver = "3"
 
 # Stylo (Blitz's CSS engine) 0.22's derives leave an error type to inference that GPUI's build
@@ -135,6 +135,14 @@ resolver = "3"
 # patches: MS-407 HTML clipboard (`HTML Format` / `ClipboardString.html` in `src/clipboard.rs`),
 # and MS-471 DXGI WARP fallback (`src/directx_devices.rs`) + offscreen `DirectXHeadlessRenderer`
 # (`src/directx_renderer.rs`, `src/direct_write.rs`) for headless `--shots` screenshots on Windows.
+# `NSH/vendor/nsh-platform-macos` is nsh-platform-macos 0.9.0 with two Mailstream patches (MS-493,
+# in `src/surface.rs`, marked "Mailstream patch"): (1) runs `CADisplayLink` on a dedicated
+# `QOS_CLASS_USER_INTERACTIVE` background `CFRunLoop` thread that coalesces ticks onto
+# `CFRunLoopGetMain()` in `kCFRunLoopCommonModes`, and requests `minimum == maximum == preferred`
+# in `frame_rate_range` so macOS 27 does not lock 120 Hz windows to 60 Hz when a 60 Hz display is
+# attached or drop below 120 Hz under ProMotion VRR; (2) records main-thread vsync timestamps and
+# frame work when `scripts/bench.sh nsh` runs (`bench_start` / `bench_finish`). Drop the copy once
+# an upstream `nsh-platform-macos` release carries the display-link fix.
 
 [patch.crates-io]
 stylo_derive = { path = "GPUI/vendor/stylo_derive" }
@@ -148,6 +156,7 @@ async-imap = { path = "Engine/vendor/async-imap" }
 iroh-blobs = { path = "Engine/vendor/iroh-blobs" }
 iroh-util = { path = "Engine/vendor/iroh-util" }
 taffy = { path = "GPUI/vendor/taffy" }
+nsh-platform-macos = { path = "NSH/vendor/nsh-platform-macos" }
 
 # Debug builds with optimized dependencies, as GPUI had them on its own; one profile for every
 # member, so a debug build of GPUI and the engine's tests share their dependencies.

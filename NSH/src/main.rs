@@ -20,9 +20,10 @@ fn main() -> impl std::process::Termination {
     env_logger::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let bench_mode = mailstream_nsh_core::bench::requested();
     let want_seed = args.iter().any(|a| a == "--seed");
-    let want_fps = args.iter().any(|a| a == "--fps");
-    let want_background = args.iter().any(|a| a == "--background");
+    let want_fps = args.iter().any(|a| a == "--fps") || bench_mode;
+    let want_background = args.iter().any(|a| a == "--background") || bench_mode;
 
     let appearance = if args.iter().any(|a| a == "--dark")
         || args

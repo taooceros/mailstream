@@ -667,6 +667,92 @@ fn write_mail(db: &MailCache, cache_dir: &Path) {
         }
     }
 
+    // In `MAILSTREAM_BENCH` runs, seed 180 extra inbox conversations so the virtual list spans
+    // >11,000 px and exercises real cell recycling across the full 4,000 px benchmark travel.
+    if std::env::var_os("MAILSTREAM_BENCH").is_some() {
+        let senders = [
+            ("Jordan Park", "jordan.park@northwind.example"),
+            ("Dana White", "dana.white@contoso.example"),
+            ("Priya Shah", "priya.shah@northwind.example"),
+            ("Alex Rivera", "alex.rivera@example.com"),
+            ("王小明", "xiaoming@example.cn"),
+            ("Elena Rostova", "elena@acme.example"),
+            ("Marcus Chen", "marcus.chen@northwind.example"),
+            ("Sofia Lind", "sofia.lind@contoso.example"),
+        ];
+        let topics = ["perf", "design", "roadmap", "infra", "release", "review"];
+        for i in 0..180usize {
+            let (name, email) = senders[i % senders.len()];
+            let account = if i % 3 == 0 { OUTLOOK } else { GMAIL };
+            let id = format!("bench-msg-{i:03}");
+            let thread = format!("bench-thr-{i:03}");
+            let message_id = format!("{id}@nsh.example");
+            let unread = i % 4 == 0;
+            let starred = i % 7 == 0;
+            let has_att = i % 5 == 0;
+            let mut flags = Vec::new();
+            if !unread {
+                flags.push("seen");
+            }
+            if starred {
+                flags.push("flagged");
+            }
+            let subject = format!(
+                "Thread #{:03}: 120Hz scroll benchmark — {} & native layout pass",
+                i + 1,
+                topics[i % topics.len()]
+            );
+            let body = format!(
+                "Hi Sam, synthetic benchmark message #{i} exercising avatar circles, unread dots, \
+                 topic chips, snippets, and virtual list cell recycling on macOS."
+            );
+            let mins_ago = 300.0 + (i as f64) * 95.0;
+            let env: Arc<Envelope> = Arc::new(parse(json!({
+                "id": id,
+                "thread": thread,
+                "messageID": message_id,
+                "inReplyTo": [],
+                "flags": flags,
+                "subject": subject,
+                "from": [person(name, email)],
+                "to": [person(ME, account)],
+                "date": t - mins_ago * 60.0,
+                "size": 2048 + body.len(),
+                "hasAttachment": has_att,
+            })));
+            listings
+                .entry((account, "INBOX"))
+                .or_default()
+                .push(env);
+            let content: MessageContent = parse(json!({
+                "text": body,
+                "html": Value::Null,
+                "cc": [],
+                "replyTo": [],
+                "references": [],
+                "attachments": [],
+                "snippet": body,
+            }));
+            db.save_content(
+                &content,
+                &MessageRef {
+                    account: account.into(),
+                    mailbox: "INBOX".into(),
+                    id: id.into(),
+                },
+            );
+            let label = topics[i % topics.len()];
+            let tag_val = json!({
+                "category": "people",
+                "toRespond": false,
+                "until": Value::Null,
+                "labels": if i % 2 == 0 { vec![label] } else { vec![] },
+                "synced": false,
+            });
+            tags.insert(message_id, parse(tag_val));
+        }
+    }
+
     for ((account, mailbox), mut envelopes) in listings {
         envelopes.sort_by(|a, b| b.date.partial_cmp(&a.date).unwrap_or(std::cmp::Ordering::Equal));
         db.save_listing(

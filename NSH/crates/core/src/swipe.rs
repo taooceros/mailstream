@@ -1059,7 +1059,25 @@ fn register_trackpad_target(
 }
 
 #[cfg(target_os = "macos")]
+fn is_swipe_target_id(id: &str) -> bool {
+    id.starts_with("swipe-row-")
+        || matches!(
+            id,
+            "search-swipe"
+                | "reader-swipe"
+                | "bundle-swipe"
+                | "chat-swipe"
+                | "calendar-detail-swipe"
+                | "compact-drawer"
+                | "compact-drawer-edge"
+        )
+}
+
+#[cfg(target_os = "macos")]
 fn lookup_enabled_target(view_id: &str) -> Option<TargetHandle> {
+    if !is_swipe_target_id(view_id) {
+        return None;
+    }
     let reg = SWIPE_REGISTRY.lock().ok()?;
     reg.targets
         .values()
@@ -1650,6 +1668,17 @@ pub fn compact_drawer_overlay(sidebar_content: impl Fn() -> View + 'static) -> i
 ///
 /// Uses `PanActivation::horizontal` so vertical scrolling in `virtual_list` and the resting
 /// floating hover capsule remain completely unaffected.
+/// Per-row metadata read by a recycled [`swipeable_row_recycled`] cell when a swipe gesture runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwipeRowMeta {
+    pub id: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub can_archive: bool,
+}
+
+static NEXT_SWIPE_SLOT: AtomicU64 = AtomicU64::new(1);
+
 pub fn swipeable_row(
     conv_id: String,
     unread: bool,
@@ -1658,44 +1687,107 @@ pub fn swipeable_row(
     enabled: impl Fn() -> bool + Copy + 'static,
     row_content: View,
 ) -> View {
+    let row_test_id = format!("swipe-row-{conv_id}");
+    let meta = computed(move || {
+        Some(SwipeRowMeta {
+            id: conv_id.clone(),
+            unread,
+            starred,
+            can_archive,
+        })
+    });
+    swipeable_row_inner(row_test_id, meta, enabled, row_content)
+}
+
+/// Recycled inbox row swipe wrapper for virtualized list cells: mounts once per reusable cell
+/// slot with lazy reveal strips (zero hidden strip views, SVGs, or interpolations at rest or
+/// during vertical scrolling) and reads the slot's current [`SwipeRowMeta`] only when swiped.
+pub fn swipeable_row_recycled(
+    meta: Memo<Option<SwipeRowMeta>>,
+    enabled: impl Fn() -> bool + Copy + 'static,
+    row_content: View,
+) -> View {
+    let slot = NEXT_SWIPE_SLOT.fetch_add(1, Ordering::Relaxed);
+    let row_test_id = format!("swipe-row-slot-{slot}");
+    swipeable_row_inner(row_test_id, meta, enabled, row_content)
+}
+
+fn swipeable_row_inner(
+    row_test_id: String,
+    meta: Memo<Option<SwipeRowMeta>>,
+    enabled: impl Fn() -> bool + Copy + 'static,
+    row_content: View,
+) -> View {
     let s = store::store();
     let drag_x = animated_value(0.0);
     let clamped_x = drag_x.interpolate(&[-ROW_MAX_DRAG, ROW_MAX_DRAG], &[-ROW_MAX_DRAG, ROW_MAX_DRAG]);
-
-    // Opaque backing under the sliding row content: transparent at rest so the tray hairline and
-    // flat row aesthetic stay 100% untouched, opaque as soon as the row begins sliding.
-    let card_cover = drag_x.interpolate(&[-6.0, -1.0, 0.0, 1.0, 6.0], &[1.0, 1.0, 0.0, 1.0, 1.0]);
-
-    // Reveal opacities for leading (right swipe) and trailing (left swipe) action strips.
-    let read_opacity = drag_x.interpolate(&[0.0, 14.0, 68.0, 145.0, 165.0], &[0.0, 0.5, 1.0, 1.0, 0.0]);
-    let star_opacity = drag_x.interpolate(&[140.0, 165.0, ROW_MAX_DRAG], &[0.0, 1.0, 1.0]);
-    let archive_opacity = if can_archive {
-        drag_x.interpolate(&[-165.0, -145.0, -68.0, -14.0, 0.0], &[0.0, 1.0, 1.0, 0.5, 0.0])
-    } else {
-        drag_x.interpolate(&[-1.0, 0.0], &[0.0, 0.0])
-    };
-    let trash_opacity = if can_archive {
-        drag_x.interpolate(&[-ROW_MAX_DRAG, -165.0, -140.0], &[1.0, 1.0, 0.0])
-    } else {
-        drag_x.interpolate(&[-68.0, -14.0, 0.0], &[1.0, 0.5, 0.0])
-    };
+    let strips_mounted = signal(false);
+    let swipe_epoch = Rc::new(Cell::new(0u64));
 
     let wheel_swipe = Rc::new(BackSwipe::default());
     let wheel_gen = Rc::new(Cell::new(0u64));
     let committed = Rc::new(Cell::new(false));
 
+    // Reset transient swipe state if this recycled cell switches to another conversation.
+    let last_conv_id = Rc::new(RefCell::new(
+        meta.with_untracked(|m| m.as_ref().map(|m| m.id.clone()).unwrap_or_default()),
+    ));
+    let committed_reset = committed.clone();
+    let epoch_reset = swipe_epoch.clone();
+    effect(move || {
+        let changed = meta.with(|m| {
+            let next = m.as_ref().map(|m| m.id.as_str()).unwrap_or("");
+            let mut prev = last_conv_id.borrow_mut();
+            if prev.as_str() != next {
+                prev.clear();
+                prev.push_str(next);
+                true
+            } else {
+                false
+            }
+        });
+        if changed && (strips_mounted.get_untracked() || committed_reset.get()) {
+            epoch_reset.set(epoch_reset.get().wrapping_add(1));
+            committed_reset.set(false);
+            drag_x.stop();
+            drag_x.set(0.0);
+            strips_mounted.set(false);
+        }
+    });
+
+    let snap_back = {
+        let swipe_epoch = swipe_epoch.clone();
+        move |velocity: Option<f32>| {
+            let ep = swipe_epoch.get().wrapping_add(1);
+            swipe_epoch.set(ep);
+            let end = drag_x.spring(0.0, row_spring(velocity));
+            let swipe_epoch = swipe_epoch.clone();
+            spawn(async move {
+                let _ = end.await;
+                if swipe_epoch.get() == ep {
+                    strips_mounted.set(false);
+                }
+            });
+        }
+    };
+
     let settle_action = {
-        let conv_id = conv_id.clone();
         let committed = committed.clone();
+        let snap_back = snap_back.clone();
+        let swipe_epoch = swipe_epoch.clone();
         move |pos: f32, velocity: f32| {
             if committed.get() {
                 return;
             }
-            match settle_row_swipe(pos, velocity, can_archive) {
+            let Some(m) = meta.get_untracked() else {
+                snap_back(Some(velocity));
+                return;
+            };
+            match settle_row_swipe(pos, velocity, m.can_archive) {
                 RowSwipeDecision::ToggleRead => {
-                    store::toggle_read(conv_id.clone());
+                    store::toggle_read(m.id);
                     store::show_toast(
-                        if unread {
+                        if m.unread {
                             "Marked as read"
                         } else {
                             "Marked as unread"
@@ -1703,21 +1795,23 @@ pub fn swipeable_row(
                         None,
                         false,
                     );
-                    let _ = drag_x.spring(0.0, row_spring(Some(velocity)));
+                    snap_back(Some(velocity));
                 }
                 RowSwipeDecision::ToggleStar => {
-                    store::toggle_star(conv_id.clone());
+                    store::toggle_star(m.id);
                     store::show_toast(
-                        if starred { "Removed star" } else { "Starred" },
+                        if m.starred { "Removed star" } else { "Starred" },
                         None,
                         false,
                     );
-                    let _ = drag_x.spring(0.0, row_spring(Some(velocity)));
+                    snap_back(Some(velocity));
                 }
                 RowSwipeDecision::Archive => {
                     committed.set(true);
+                    let ep = swipe_epoch.get().wrapping_add(1);
+                    swipe_epoch.set(ep);
                     let end = drag_x.spring(-ROW_MAX_DRAG, row_spring(Some(velocity)));
-                    let id = conv_id.clone();
+                    let id = m.id;
                     spawn(async move {
                         let _ = end.await;
                         store::archive(id);
@@ -1725,16 +1819,30 @@ pub fn swipeable_row(
                 }
                 RowSwipeDecision::Trash => {
                     committed.set(true);
+                    let ep = swipe_epoch.get().wrapping_add(1);
+                    swipe_epoch.set(ep);
                     let end = drag_x.spring(-ROW_MAX_DRAG, row_spring(Some(velocity)));
-                    let id = conv_id.clone();
+                    let id = m.id;
                     spawn(async move {
                         let _ = end.await;
                         store::trash(id);
                     });
                 }
                 RowSwipeDecision::None => {
-                    let _ = drag_x.spring(0.0, row_spring(Some(velocity)));
+                    snap_back(Some(velocity));
                 }
+            }
+        }
+    };
+
+    let clear_hover = {
+        let s = s.clone();
+        move || {
+            let cur_id = meta.with_untracked(|m| m.as_ref().map(|m| m.id.clone()));
+            if let Some(cid) = cur_id
+                && s.hovered_id.get_untracked().as_deref() == Some(cid.as_str())
+            {
+                s.hovered_id.set(None);
             }
         }
     };
@@ -1742,15 +1850,18 @@ pub fn swipeable_row(
     let settle_pan = settle_action.clone();
     let settle_trackpad = settle_action.clone();
     let settle_wheel = settle_action;
+    let snap_pan = snap_back.clone();
+    let snap_trackpad = snap_back.clone();
+    let snap_wheel = snap_back;
+    let clear_hover_pan = clear_hover.clone();
+    let clear_hover_trackpad = clear_hover.clone();
+    let clear_hover_wheel = clear_hover;
+    let epoch_pan = swipe_epoch.clone();
+    let epoch_trackpad = swipe_epoch.clone();
+    let epoch_wheel = swipe_epoch;
     let wheel_for_pan = wheel_swipe.clone();
     let wheel_gen_for_pan = wheel_gen.clone();
-    let id_for_hover_pan = conv_id.clone();
-    let id_for_hover_trackpad = conv_id.clone();
-    let id_for_hover_wheel = conv_id.clone();
-    let s_pan = s.clone();
-    let s_trackpad = s.clone();
-    let s_wheel = s;
-    let row_test_id = format!("swipe-row-{conv_id}");
+
     let _ = register_trackpad_target(
         row_test_id.clone(),
         SwipeKind::Row,
@@ -1758,18 +1869,18 @@ pub fn swipeable_row(
         enabled,
         move |cmd| match cmd {
             TrackpadCommand::Drag(x) => {
-                if s_trackpad.hovered_id.get_untracked().as_deref()
-                    == Some(id_for_hover_trackpad.as_str())
-                {
-                    s_trackpad.hovered_id.set(None);
+                epoch_trackpad.set(epoch_trackpad.get().wrapping_add(1));
+                if !strips_mounted.get_untracked() {
+                    strips_mounted.set(true);
                 }
+                clear_hover_trackpad();
                 drag_x.set(x);
             }
             TrackpadCommand::Release { offset: pos, velocity } => {
                 settle_trackpad(pos, velocity);
             }
             TrackpadCommand::Cancel => {
-                let _ = drag_x.spring(0.0, row_spring(None));
+                snap_trackpad(None);
             }
         },
     );
@@ -1787,104 +1898,134 @@ pub fn swipeable_row(
         .overflow_hidden()
         .rounded(row_radius)
         .test_id(&row_test_id)
-        // Leading (right-swipe) reveal: Read/Unread
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(row_radius)
-                .bg(Colors::accent())
-                .bind_opacity(&read_opacity)
-                .px(px(16.0))
-                .flex_row()
-                .items_center()
-                .justify_start()
-                .gap(px(6.0))
-                .pointer_events(PointerEvents::None)
-                .child(icon(
-                    if unread {
-                        icons::MARK_READ
-                    } else {
-                        icons::MARK_UNREAD
-                    },
-                    16.0,
-                    Colors::on_accent(),
-                ))
-                .child(
-                    text(if unread { "Read" } else { "Unread" })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Colors::on_accent()),
-                ),
-        )
-        // Deep leading (right-swipe) reveal: Star
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(row_radius)
-                .bg(Colors::star())
-                .bind_opacity(&star_opacity)
-                .px(px(16.0))
-                .flex_row()
-                .items_center()
-                .justify_start()
-                .gap(px(6.0))
-                .pointer_events(PointerEvents::None)
-                .child(icon(icons::STAR_FILL, 16.0, Colors::on_accent()))
-                .child(
-                    text(if starred { "Unstar" } else { "Star" })
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Colors::on_accent()),
-                ),
-        )
-        // Trailing (left-swipe) reveal: Archive
-        .when(can_archive, |v| {
-            v.child(
+        // Action reveal strips are mounted lazily ONLY while this row is actively sliding.
+        .child(dynamic(move || {
+            if !strips_mounted.get() {
+                return None;
+            }
+            let m = meta.get()?;
+            let unread = m.unread;
+            let starred = m.starred;
+            let can_archive = m.can_archive;
+            let read_opacity =
+                drag_x.interpolate(&[0.0, 14.0, 68.0, 145.0, 165.0], &[0.0, 0.5, 1.0, 1.0, 0.0]);
+            let star_opacity =
+                drag_x.interpolate(&[140.0, 165.0, ROW_MAX_DRAG], &[0.0, 1.0, 1.0]);
+            let archive_opacity = if can_archive {
+                drag_x.interpolate(&[-165.0, -145.0, -68.0, -14.0, 0.0], &[0.0, 1.0, 1.0, 0.5, 0.0])
+            } else {
+                drag_x.interpolate(&[-1.0, 0.0], &[0.0, 0.0])
+            };
+            let trash_opacity = if can_archive {
+                drag_x.interpolate(&[-ROW_MAX_DRAG, -165.0, -140.0], &[1.0, 1.0, 0.0])
+            } else {
+                drag_x.interpolate(&[-68.0, -14.0, 0.0], &[1.0, 0.5, 0.0])
+            };
+            Some(
                 view()
                     .absolute()
                     .inset_0()
-                    .rounded(row_radius)
-                    .bg(Colors::success())
-                    .bind_opacity(&archive_opacity)
-                    .px(px(16.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.0))
                     .pointer_events(PointerEvents::None)
+                    // Leading (right-swipe) reveal: Read/Unread
                     .child(
-                        text("Archive")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Colors::on_accent()),
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .rounded(row_radius)
+                            .bg(Colors::accent())
+                            .bind_opacity(&read_opacity)
+                            .px(px(16.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_start()
+                            .gap(px(6.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(icon(
+                                if unread {
+                                    icons::MARK_READ
+                                } else {
+                                    icons::MARK_UNREAD
+                                },
+                                16.0,
+                                Colors::on_accent(),
+                            ))
+                            .child(
+                                text(if unread { "Read" } else { "Unread" })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Colors::on_accent()),
+                            ),
                     )
-                    .child(icon(icons::ARCHIVE, 16.0, Colors::on_accent())),
+                    // Deep leading (right-swipe) reveal: Star
+                    .child(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .rounded(row_radius)
+                            .bg(Colors::star())
+                            .bind_opacity(&star_opacity)
+                            .px(px(16.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_start()
+                            .gap(px(6.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(icon(icons::STAR_FILL, 16.0, Colors::on_accent()))
+                            .child(
+                                text(if starred { "Unstar" } else { "Star" })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Colors::on_accent()),
+                            ),
+                    )
+                    // Trailing (left-swipe) reveal: Archive
+                    .when(can_archive, |v| {
+                        v.child(
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .rounded(row_radius)
+                                .bg(Colors::success())
+                                .bind_opacity(&archive_opacity)
+                                .px(px(16.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    text("Archive")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Colors::on_accent()),
+                                )
+                                .child(icon(icons::ARCHIVE, 16.0, Colors::on_accent())),
+                        )
+                    })
+                    // Trailing (deep left-swipe or non-archivable) reveal: Trash
+                    .child(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .rounded(row_radius)
+                            .bg(Colors::danger())
+                            .bind_opacity(&trash_opacity)
+                            .px(px(16.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(
+                                text("Trash")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Colors::on_accent()),
+                            )
+                            .child(icon(icons::DELETE, 16.0, Colors::on_accent())),
+                    ),
             )
-        })
-        // Trailing (deep left-swipe or non-archivable) reveal: Trash
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .rounded(row_radius)
-                .bg(Colors::danger())
-                .bind_opacity(&trash_opacity)
-                .px(px(16.0))
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(6.0))
-                .pointer_events(PointerEvents::None)
-                .child(
-                    text("Trash")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Colors::on_accent()),
-                )
-                .child(icon(icons::DELETE, 16.0, Colors::on_accent())),
-        )
+        }))
         // Sliding foreground row card
         .child(
             view()
@@ -1897,20 +2038,21 @@ pub fn swipeable_row(
                 .on_pan_start(move |_: &PanEvent| {
                     wheel_for_pan.reset();
                     wheel_gen_for_pan.set(wheel_gen_for_pan.get().wrapping_add(1));
+                    epoch_pan.set(epoch_pan.get().wrapping_add(1));
                     drag_x.stop();
-                    if s_pan.hovered_id.get_untracked().as_deref()
-                        == Some(id_for_hover_pan.as_str())
-                    {
-                        s_pan.hovered_id.set(None);
+                    if !strips_mounted.get_untracked() {
+                        strips_mounted.set(true);
                     }
+                    clear_hover_pan();
                 })
                 .on_pan_end(move |e: &PanEvent| {
                     if !enabled() {
                         drag_x.set(0.0);
+                        strips_mounted.set(false);
                         return;
                     }
                     if e.cancelled {
-                        let _ = drag_x.spring(0.0, row_spring(None));
+                        snap_pan(None);
                         return;
                     }
                     let pos = e
@@ -1930,11 +2072,11 @@ pub fn swipeable_row(
                         );
                         match step {
                             Step::Drag(x) => {
-                                if s_wheel.hovered_id.get_untracked().as_deref()
-                                    == Some(id_for_hover_wheel.as_str())
-                                {
-                                    s_wheel.hovered_id.set(None);
+                                epoch_wheel.set(epoch_wheel.get().wrapping_add(1));
+                                if !strips_mounted.get_untracked() {
+                                    strips_mounted.set(true);
                                 }
+                                clear_hover_wheel();
                                 drag_x.set(x);
                                 let epoch = wheel_gen.get().wrapping_add(1);
                                 wheel_gen.set(epoch);
@@ -1957,22 +2099,29 @@ pub fn swipeable_row(
                                 settle_wheel(pos, velocity);
                             }
                             Step::Cancel(_) => {
-                                let _ = drag_x.spring(0.0, row_spring(None));
+                                snap_wheel(None);
                             }
                             Step::Pass | Step::Consume => {}
                         }
                     })
                 })
-                // Solid card backdrop visible only while sliding so revealed colors never bleed through.
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .rounded(row_radius)
-                        .bg(Colors::card())
-                        .bind_opacity(&card_cover)
-                        .pointer_events(PointerEvents::None),
-                )
+                // Solid card backdrop mounted only while sliding so revealed colors never bleed through.
+                .child(dynamic(move || {
+                    if !strips_mounted.get() {
+                        return None;
+                    }
+                    let card_cover =
+                        drag_x.interpolate(&[-6.0, -1.0, 0.0, 1.0, 6.0], &[1.0, 1.0, 0.0, 1.0, 1.0]);
+                    Some(
+                        view()
+                            .absolute()
+                            .inset_0()
+                            .rounded(row_radius)
+                            .bg(Colors::card())
+                            .bind_opacity(&card_cover)
+                            .pointer_events(PointerEvents::None),
+                    )
+                }))
                 .child(row_content),
         )
 }
@@ -2054,6 +2203,7 @@ mod macos_trackpad {
         monitor: Option<Retained<AnyObject>>,
         swipe: BackSwipe,
         candidate: Option<CandidateTarget>,
+        candidate_at: Option<(Instant, f64, f64)>,
         locked: Option<TargetHandle>,
         passed_to_appkit: bool,
         ts_anchor: Option<(f64, Instant)>,
@@ -2066,6 +2216,7 @@ mod macos_trackpad {
                 monitor: None,
                 swipe: BackSwipe::with_preferences(preferences()),
                 candidate: None,
+                candidate_at: None,
                 locked: None,
                 passed_to_appkit: false,
                 ts_anchor: None,
@@ -2423,11 +2574,23 @@ mod macos_trackpad {
             };
 
             // Resolve candidate target at the beginning of each trackpad gesture (or fresh
-            // phase-less stream).
+            // phase-less stream), reusing `MayBegin`'s hit-test when `Began` arrives immediately
+            // at the same pointer location.
             let is_start = matches!(phase, TrackpadPhase::MayBegin | TrackpadPhase::Began)
                 || (phase == TrackpadPhase::None && st.candidate.is_none());
             if is_start {
-                st.candidate = hit_test_target(&window, event);
+                let loc = event.locationInWindow();
+                let now = Instant::now();
+                let reuse = phase == TrackpadPhase::Began
+                    && st.candidate_at.is_some_and(|(at, lx, ly)| {
+                        now.duration_since(at) <= Duration::from_millis(150)
+                            && (loc.x - lx).abs() <= 2.0
+                            && (loc.y - ly).abs() <= 2.0
+                    });
+                if !reuse {
+                    st.candidate = hit_test_target(&window, event);
+                    st.candidate_at = Some((now, loc.x, loc.y));
+                }
                 st.locked = None;
                 if phase == TrackpadPhase::MayBegin {
                     st.passed_to_appkit = false;
@@ -2435,7 +2598,6 @@ mod macos_trackpad {
                     st.passed_to_appkit = false;
                 }
             }
-
             let (can_start, allowed_dir, bounds, lock_side) = match &st.candidate {
                 Some(cand) => {
                     let (dir, b, lock) = cand.params();

@@ -2,6 +2,7 @@
 //! layout helpers, reactive store, gestures, notifications, and shared widgets.
 
 pub mod avatars;
+pub mod bench;
 pub mod design;
 pub mod engine;
 pub mod glass;

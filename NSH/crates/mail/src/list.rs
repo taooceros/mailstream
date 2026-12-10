@@ -644,6 +644,16 @@ pub fn mail_list_island() -> View {
             list_scroll_ref.scroll_to_offset(px(0.0), false);
         }
     });
+    mailstream_nsh_core::bench::attach_list(&list_ref, move || {
+        rows.with_untracked(|list| {
+            list.iter()
+                .filter_map(|r| match r {
+                    MailListRow::Conversation(c) => Some(c.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    });
     view()
         .flex_1()
         .min_w(move || {
@@ -1259,58 +1269,888 @@ fn search_bar() -> View {
         )
 }
 
+fn hidden_inline_style() -> nsh_core::element::Style {
+    thread_local! {
+        static HIDDEN: nsh_core::element::Style =
+            nsh_core::element::Style::from(nsh_core::element::StyleRefinement::default().hidden());
+    }
+    HIDDEN.with(Clone::clone)
+}
+
+fn weight_inline_style(weight: FontWeight) -> nsh_core::element::Style {
+    thread_local! {
+        static BOLD: nsh_core::element::Style = nsh_core::element::Style::from(
+            nsh_core::element::StyleRefinement::default().font_weight(FontWeight::BOLD),
+        );
+        static SEMIBOLD: nsh_core::element::Style = nsh_core::element::Style::from(
+            nsh_core::element::StyleRefinement::default().font_weight(FontWeight::SEMIBOLD),
+        );
+        static MEDIUM: nsh_core::element::Style = nsh_core::element::Style::from(
+            nsh_core::element::StyleRefinement::default().font_weight(FontWeight::MEDIUM),
+        );
+        static NORMAL: nsh_core::element::Style = nsh_core::element::Style::from(
+            nsh_core::element::StyleRefinement::default().font_weight(FontWeight::NORMAL),
+        );
+    }
+    match weight {
+        FontWeight::BOLD => BOLD.with(Clone::clone),
+        FontWeight::SEMIBOLD => SEMIBOLD.with(Clone::clone),
+        FontWeight::MEDIUM => MEDIUM.with(Clone::clone),
+        _ => NORMAL.with(Clone::clone),
+    }
+}
+
 fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement {
-    let row_data = computed(move || {
+    let s = store::store();
+    let has_rule = computed(move || {
         let idx = at.index();
         rows.with(|list| {
-            let cur = list.get(idx).cloned();
-            let next_is_conv = matches!(
+            matches!(
                 list.get(idx + 1),
                 Some(MailListRow::Conversation(_) | MailListRow::Bundle { .. })
-            );
-            (cur, next_is_conv)
+            )
         })
     });
+    let touch_mode = computed(mailstream_nsh_core::layout::is_touch_compact);
+
     view().child(dynamic(move || {
-        let (row, has_rule) = row_data.get();
-        match row {
-            Some(MailListRow::SectionHeader {
-                title,
-                count,
-                waiting,
-                ..
-            }) => section_header_row(title, count, waiting).into_element(),
-            Some(MailListRow::Bundle {
-                category,
-                count,
-                unread,
-                senders,
-                latest_when,
-            }) => bundle_row(category, count, unread, senders, latest_when, has_rule)
-                .into_element(),
-            Some(MailListRow::Conversation(conv)) => {
-                let s = store::store();
-                if s.search_active.get() || s.open_bundle.get().is_some() {
-                    conversation_row(conv, has_rule).into_element()
-                } else {
-                    let id = conv.id.clone();
-                    let unread = conv.unread;
-                    let starred = conv.starred;
-                    let can_archive = conv.can_archive();
-                    swipe::swipeable_row(
-                        id,
-                        unread,
-                        starred,
-                        can_archive,
-                        move || !s.search_active.get() && s.open_bundle.get().is_none(),
-                        conversation_row(conv, has_rule),
-                    )
-                    .into_element()
-                }
-            }
-            None => view().into_element(),
+        if touch_mode.get() {
+            let row_data = computed(move || {
+                let idx = at.index();
+                rows.with(|list| list.get(idx).cloned())
+            });
+            return view()
+                .child(dynamic(move || {
+                    let rule = has_rule.get();
+                    match row_data.get() {
+                        Some(MailListRow::SectionHeader {
+                            title,
+                            count,
+                            waiting,
+                            ..
+                        }) => section_header_row(title, count, waiting).into_element(),
+                        Some(MailListRow::Bundle {
+                            category,
+                            count,
+                            unread,
+                            senders,
+                            latest_when,
+                        }) => bundle_row(category, count, unread, senders, latest_when, rule)
+                            .into_element(),
+                        Some(MailListRow::Conversation(c)) => {
+                            if !s.search_active.get() && s.open_bundle.get().is_none() {
+                                let id = c.id.clone();
+                                let unread = c.unread;
+                                let starred = c.starred;
+                                let can_archive = c.can_archive();
+                                swipe::swipeable_row(
+                                    id,
+                                    unread,
+                                    starred,
+                                    can_archive,
+                                    move || !s.search_active.get() && s.open_bundle.get().is_none(),
+                                    conversation_row(c, rule),
+                                )
+                                .into_element()
+                            } else {
+                                conversation_row(c, rule).into_element()
+                            }
+                        }
+                        None => view().into_element(),
+                    }
+                }))
+                .into_element();
         }
+
+        // Desktop: keep the recycled conversation row + swipe wrapper AND section header mounted
+        // in-place (hidden via `Display::None` when inactive) so scrolling across section headers
+        // never tears down or rebuilds native NSViews.
+        let is_conv = computed(move || {
+            let idx = at.index();
+            rows.with(|list| matches!(list.get(idx), Some(MailListRow::Conversation(_))))
+        });
+        let is_section = computed(move || {
+            let idx = at.index();
+            rows.with(|list| matches!(list.get(idx), Some(MailListRow::SectionHeader { .. })))
+        });
+        let is_bundle = computed(move || {
+            let idx = at.index();
+            rows.with(|list| matches!(list.get(idx), Some(MailListRow::Bundle { .. })))
+        });
+        let conv = computed(move || {
+            let idx = at.index();
+            rows.with(|list| match list.get(idx) {
+                Some(MailListRow::Conversation(c)) => Some(c.clone()),
+                _ => None,
+            })
+        });
+        let meta = computed(move || {
+            conv.with(|opt| {
+                opt.as_ref().map(|c| swipe::SwipeRowMeta {
+                    id: c.id.clone(),
+                    unread: c.unread,
+                    starred: c.starred,
+                    can_archive: c.can_archive(),
+                })
+            })
+        });
+
+        let conv_view = swipe::swipeable_row_recycled(
+            meta,
+            move || is_conv.get() && !s.search_active.get() && s.open_bundle.get().is_none(),
+            recycled_conversation_row(conv, has_rule),
+        )
+        .state_inline_style(move || {
+            if is_conv.get() {
+                nsh_core::element::Style::default()
+            } else {
+                hidden_inline_style()
+            }
+        });
+
+        // Section header mounted lazily on first encounter in this slot, then updated in place.
+        let section_mounted = signal(false);
+        effect(move || {
+            if is_section.get() && !section_mounted.get_untracked() {
+                section_mounted.set(true);
+            }
+        });
+        let section_view = dynamic(move || {
+            if !section_mounted.get() {
+                return None;
+            }
+            let sec_title = computed(move || {
+                let idx = at.index();
+                rows.with(|list| match list.get(idx) {
+                    Some(MailListRow::SectionHeader { title, .. }) => title.clone(),
+                    _ => String::new(),
+                })
+            });
+            let sec_count = computed(move || {
+                let idx = at.index();
+                rows.with(|list| match list.get(idx) {
+                    Some(MailListRow::SectionHeader { count, .. }) => count.to_string(),
+                    _ => String::new(),
+                })
+            });
+            let sec_waiting = computed(move || {
+                let idx = at.index();
+                rows.with(|list| {
+                    matches!(
+                        list.get(idx),
+                        Some(MailListRow::SectionHeader { waiting: true, .. })
+                    )
+                })
+            });
+            Some(
+                view()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .pt(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .state_inline_style(move || {
+                        if is_section.get() {
+                            nsh_core::element::Style::default()
+                        } else {
+                            hidden_inline_style()
+                        }
+                    })
+                    .child(icon(icons::SCHEDULE, 13.5, Colors::waiting()).state_inline_style(
+                        move || {
+                            if sec_waiting.get() {
+                                nsh_core::element::Style::default()
+                            } else {
+                                hidden_inline_style()
+                            }
+                        },
+                    ))
+                    .child(
+                        text(move || sec_title.get())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if sec_waiting.get() {
+                                    Colors::waiting()
+                                } else {
+                                    Colors::muted()
+                                }
+                            }),
+                    )
+                    .child(
+                        text(move || sec_count.get())
+                            .text_size(px(11.0))
+                            .text_color(Colors::faint()),
+                    ),
+            )
+        });
+
+        let bundle_view = dynamic(move || {
+            if !is_bundle.get() {
+                return None;
+            }
+            let data = computed(move || {
+                let idx = at.index();
+                rows.with(|list| match list.get(idx) {
+                    Some(MailListRow::Bundle {
+                        category,
+                        count,
+                        unread,
+                        senders,
+                        latest_when,
+                    }) => Some((
+                        *category,
+                        *count,
+                        *unread,
+                        senders.clone(),
+                        latest_when.clone(),
+                    )),
+                    _ => None,
+                })
+            });
+            Some(
+                view()
+                    .child(dynamic(move || {
+                        data.get().map(
+                            |(category, count, unread, senders, latest_when)| {
+                                bundle_row(
+                                    category,
+                                    count,
+                                    unread,
+                                    senders,
+                                    latest_when,
+                                    has_rule.get(),
+                                )
+                            },
+                        )
+                    }))
+                    .into_element(),
+            )
+        });
+
+        view()
+            .child(conv_view)
+            .child(section_view)
+            .child(bundle_view)
+            .into_element()
     }))
+}
+
+/// In-place recycled desktop conversation row for virtualized lists: mounts its native NSView
+/// subtree once per cell slot and updates text, colors, avatar, and optional badges in place
+/// without destroying/recreating views during scroll or hover.
+fn recycled_conversation_row(
+    conv: Memo<Option<Conversation>>,
+    has_rule: Memo<bool>,
+) -> View {
+    let s = store::store();
+    let st = ui_state();
+
+    let conv_id = computed(move || {
+        conv.with(|c| c.as_ref().map(|c| c.id.clone()).unwrap_or_default())
+    });
+    let is_unread = computed(move || conv.with(|c| c.as_ref().is_some_and(|c| c.unread)));
+    let is_starred = computed(move || conv.with(|c| c.as_ref().is_some_and(|c| c.starred)));
+    let is_waiting = computed(move || conv.with(|c| c.as_ref().is_some_and(|c| c.waiting)));
+    let msg_count = computed(move || conv.with(|c| c.as_ref().map_or(0, |c| c.message_count)));
+    let has_attachment =
+        computed(move || conv.with(|c| c.as_ref().is_some_and(|c| c.has_attachment)));
+    let can_archive = computed(move || conv.with(|c| c.as_ref().is_some_and(Conversation::can_archive)));
+
+    let sender = computed(move || {
+        conv.with(|c| c.as_ref().map(engine::conversation_sender).unwrap_or_default())
+    });
+    let avatar_email = computed(move || {
+        conv.with(|c| c.as_ref().map(avatars::conversation_avatar_email).unwrap_or_default())
+    });
+    let initials = computed(move || {
+        conv.with(|c| {
+            let Some(c) = c.as_ref() else {
+                return String::new();
+            };
+            if !c.avatar.initial.is_empty() {
+                c.avatar.initial.clone()
+            } else {
+                engine::conversation_sender(c)
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string()
+            }
+        })
+    });
+    let avatar_slot = computed(move || conv.with(|c| c.as_ref().map_or(0, |c| c.avatar.slot)));
+    let conv_tag = computed(move || {
+        conv.with(|c| c.as_ref().map(|c| c.tag.clone()).unwrap_or_default())
+    });
+    let subject = computed(move || {
+        conv.with(|c| {
+            let Some(c) = c.as_ref() else {
+                return String::new();
+            };
+            if !c.title.is_empty() {
+                c.title.clone()
+            } else if !c.subject.is_empty() {
+                c.subject.clone()
+            } else {
+                "(no subject)".to_owned()
+            }
+        })
+    });
+    let snippet = computed(move || {
+        conv.with(|c| {
+            c.as_ref()
+                .and_then(|c| c.snippet.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("  —  {s}"))
+                .unwrap_or_default()
+        })
+    });
+    let when_str = computed(move || {
+        conv.with(|c| c.as_ref().map(|c| c.when.clone()).unwrap_or_default())
+    });
+    let first_topic = computed(move || {
+        conv.with(|c| c.as_ref().and_then(|c| c.labels.first().cloned()))
+    });
+    let account_idx = computed(move || {
+        conv.with(|c| {
+            let acc_id = &c.as_ref()?.account;
+            s.accounts.with_untracked(|accs| {
+                if accs.len() > 1 {
+                    accs.iter().position(|a| &a.id == acc_id)
+                } else {
+                    None
+                }
+            })
+        })
+    });
+
+    // Per-cell Memo<bool> boundaries stop global hover/selection updates from waking non-matching
+    // rows' style or child closures.
+    let is_multi_selected = computed(move || {
+        conv_id.with(|id| !id.is_empty() && is_multi_selected_tracked(id))
+    });
+    let is_selected = computed(move || {
+        is_multi_selected.get()
+            || conv_id.with(|id| {
+                !id.is_empty()
+                    && (st.focused_id.get().as_deref() == Some(id.as_str())
+                        || s.selected_id.get().as_deref() == Some(id.as_str()))
+            })
+    });
+    let is_hovered = computed(move || {
+        conv_id.with(|id| !id.is_empty() && s.hovered_id.get().as_deref() == Some(id.as_str()))
+    });
+    let is_lifted = computed(move || is_selected.get() || is_hovered.get());
+
+    // Mount the floating hover action capsule lazily on first hover of this cell slot, then reuse
+    // it via `Display::None` / `Display::Flex` on subsequent hovers (zero NSView/SVG churn).
+    let hover_capsule_mounted = signal(false);
+    effect(move || {
+        if is_hovered.get() && !hover_capsule_mounted.get_untracked() {
+            hover_capsule_mounted.set(true);
+        }
+    });
+
+    view()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(10.0))
+        .border_1()
+        .relative()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .cursor(Cursor::Pointer)
+        .bg(move || {
+            if is_selected.get() {
+                Colors::selected_card()
+            } else if is_hovered.get() {
+                Colors::half_lifted()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .border_color(move || {
+            if is_selected.get() {
+                Colors::selected_rim()
+            } else if is_hovered.get() {
+                Colors::card_border()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            let id = conv_id.get_untracked();
+            if !id.is_empty() {
+                s.hovered_id.set(Some(id));
+            }
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            let id = conv_id.get_untracked();
+            if !id.is_empty() && s.hovered_id.get_untracked().as_deref() == Some(id.as_str()) {
+                s.hovered_id.set(None);
+            }
+        })
+        .on_press(move |e: &PressEvent| {
+            let id = conv_id.get_untracked();
+            if !id.is_empty() {
+                handle_row_press(&id, e.modifiers);
+            }
+        })
+        .on_context_menu(move |e: &ContextMenuEvent| {
+            let id = conv_id.get_untracked();
+            if !id.is_empty() {
+                menu::open_for_row(id, e.page_position);
+            }
+        })
+        // Unread dot + circular real avatar (or check mark overlay when multi-selected)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(move || {
+                            if is_unread.get() {
+                                Colors::accent()
+                            } else {
+                                AdaptiveColor::TRANSPARENT
+                            }
+                        }),
+                )
+                .child(
+                    view()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded_full()
+                        .relative()
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |e: &PressEvent| {
+                            let id = conv_id.get_untracked();
+                            if id.is_empty() {
+                                return;
+                            }
+                            if e.modifiers.shift {
+                                handle_row_press(&id, e.modifiers);
+                            } else {
+                                toggle_row_selection(&id);
+                            }
+                        })
+                        .child(avatars::avatar_reactive(
+                            avatar_email,
+                            initials,
+                            avatar_slot,
+                            34.0,
+                        ))
+                        .child(dynamic(move || {
+                            is_multi_selected.get().then(|| {
+                                view()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded_full()
+                                    .bg(Colors::accent())
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(icons::CHECK, 18.0, Colors::on_accent()))
+                            })
+                        })),
+                ),
+        )
+        // Two-line body
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                // Line 1: Senders, thread count, waiting indicator, attachment/account dot, date
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    text(move || sender.get())
+                                        .text_size(px(13.0))
+                                        .text_color(Colors::text())
+                                        .number_of_lines(1)
+                                        .state_inline_style(move || {
+                                            weight_inline_style(if is_unread.get() {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::SEMIBOLD
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    text(move || {
+                                        let n = msg_count.get();
+                                        if n > 1 { n.to_string() } else { String::new() }
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(Colors::muted())
+                                    .state_inline_style(move || {
+                                        if msg_count.get() > 1 {
+                                            nsh_core::element::Style::default()
+                                        } else {
+                                            hidden_inline_style()
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    icon(icons::REPLY, 13.0, Colors::waiting()).state_inline_style(
+                                        move || {
+                                            if is_waiting.get() {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    icon(icons::ATTACH, 13.0, Colors::muted()).state_inline_style(
+                                        move || {
+                                            if has_attachment.get() {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(move || {
+                                            account_idx
+                                                .get()
+                                                .map(account_color)
+                                                .unwrap_or(AdaptiveColor::TRANSPARENT)
+                                        })
+                                        .state_inline_style(move || {
+                                            if account_idx.get().is_some() {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    text(move || when_str.get())
+                                        .text_size(px(11.0))
+                                        .text_color(move || {
+                                            if is_unread.get() {
+                                                Colors::accent()
+                                            } else {
+                                                Colors::muted()
+                                            }
+                                        })
+                                        .state_inline_style(move || {
+                                            weight_inline_style(if is_unread.get() {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                        }),
+                                ),
+                        ),
+                )
+                // Line 2: Subject — Snippet + clickable topic tag + star
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(
+                                    text(move || conv_tag.get())
+                                        .flex_shrink_0()
+                                        .mr(px(4.0))
+                                        .text_size(px(12.0))
+                                        .text_color(Colors::muted())
+                                        .number_of_lines(1)
+                                        .state_inline_style(move || {
+                                            if conv_tag.with(|t| !t.is_empty()) {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    text(move || subject.get())
+                                        .flex_shrink_0()
+                                        .max_w(relative(0.75))
+                                        .text_size(px(12.0))
+                                        .text_color(Colors::text())
+                                        .number_of_lines(1)
+                                        .state_inline_style(move || {
+                                            weight_inline_style(if is_unread.get() {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    text(move || snippet.get())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.0))
+                                        .text_color(Colors::muted())
+                                        .number_of_lines(1)
+                                        .state_inline_style(move || {
+                                            if snippet.with(|s| !s.is_empty()) {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    view()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(Colors::chip())
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .cursor(Cursor::Pointer)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .state_inline_style(move || {
+                                            if first_topic.with(Option::is_some) {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        })
+                                        .on_press(move |e: &PressEvent| {
+                                            let cid = conv_id.get_untracked();
+                                            if !cid.is_empty() {
+                                                tags::open_for(
+                                                    vec![cid],
+                                                    Some((e.page_position.x.0, e.page_position.y.0)),
+                                                );
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(move || {
+                                                    first_topic.with(|t| {
+                                                        t.as_deref()
+                                                            .map(tags::topic_color)
+                                                            .unwrap_or(AdaptiveColor::TRANSPARENT)
+                                                    })
+                                                }),
+                                        )
+                                        .child(
+                                            text(move || first_topic.get().unwrap_or_default())
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Colors::muted())
+                                                .number_of_lines(1),
+                                        ),
+                                )
+                                .child(
+                                    icon(icons::STAR_FILL, 13.0, Colors::star()).state_inline_style(
+                                        move || {
+                                            if is_starred.get() {
+                                                nsh_core::element::Style::default()
+                                            } else {
+                                                hidden_inline_style()
+                                            }
+                                        },
+                                    ),
+                                ),
+                        ),
+                ),
+        )
+        // Floating hover action capsule (lazily mounted once per cell slot on first hover,
+        // then shown/hidden in place via `Display::None`).
+        .child(dynamic(move || {
+            if !hover_capsule_mounted.get() {
+                return None;
+            }
+            Some(
+                view()
+                    .absolute()
+                    .right(px(8.0))
+                    .top(px(13.0))
+                    .h(px(30.0))
+                    .px(px(4.0))
+                    .rounded_full()
+                    .bg(Colors::capsule())
+                    .border_1()
+                    .border_color(Colors::card_border())
+                    .shadow(card_shadow())
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .state_inline_style(move || {
+                        if is_hovered.get() {
+                            nsh_core::element::Style::default()
+                        } else {
+                            hidden_inline_style()
+                        }
+                    })
+                    .child(
+                        mini_action(icons::ARCHIVE, Colors::glyph(), "Archive", move || {
+                            let id = conv_id.get_untracked();
+                            if !id.is_empty() {
+                                store::archive(id);
+                            }
+                        })
+                        .state_inline_style(move || {
+                            if can_archive.get() {
+                                nsh_core::element::Style::default()
+                            } else {
+                                hidden_inline_style()
+                            }
+                        }),
+                    )
+                    .child(
+                        view()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .cursor(Cursor::Pointer)
+                            .label("Toggle read")
+                            .hover(|st| st.bg(Colors::hover()))
+                            .on_press(move || {
+                                let id = conv_id.get_untracked();
+                                if !id.is_empty() {
+                                    store::toggle_read(id);
+                                }
+                            })
+                            .child(icon(icons::MARK_READ, 14.5, Colors::glyph()).state_inline_style(
+                                move || {
+                                    if is_unread.get() {
+                                        nsh_core::element::Style::default()
+                                    } else {
+                                        hidden_inline_style()
+                                    }
+                                },
+                            ))
+                            .child(
+                                icon(icons::MARK_UNREAD, 14.5, Colors::glyph()).state_inline_style(
+                                    move || {
+                                        if !is_unread.get() {
+                                            nsh_core::element::Style::default()
+                                        } else {
+                                            hidden_inline_style()
+                                        }
+                                    },
+                                ),
+                            ),
+                    )
+                    .child(mini_action(
+                        icons::DELETE,
+                        Colors::glyph(),
+                        "Trash",
+                        move || {
+                            let id = conv_id.get_untracked();
+                            if !id.is_empty() {
+                                store::trash(id);
+                            }
+                        },
+                    ))
+                    .child(
+                        view()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .cursor(Cursor::Pointer)
+                            .label("Star")
+                            .hover(|st| st.bg(Colors::hover()))
+                            .on_press(move || {
+                                let id = conv_id.get_untracked();
+                                if !id.is_empty() {
+                                    store::toggle_star(id);
+                                }
+                            })
+                            .child(icon(icons::STAR_FILL, 14.5, Colors::star()).state_inline_style(
+                                move || {
+                                    if is_starred.get() {
+                                        nsh_core::element::Style::default()
+                                    } else {
+                                        hidden_inline_style()
+                                    }
+                                },
+                            ))
+                            .child(icon(icons::STAR, 14.5, Colors::glyph()).state_inline_style(
+                                move || {
+                                    if !is_starred.get() {
+                                        nsh_core::element::Style::default()
+                                    } else {
+                                        hidden_inline_style()
+                                    }
+                                },
+                            )),
+                    ),
+            )
+        }))
+        // Indented hairline rule (hidden via opacity when row is selected, focused, or hovered)
+        .child(
+            view()
+                .absolute()
+                .left(px(60.0))
+                .right(px(10.0))
+                .bottom(px(0.0))
+                .h(px(1.0))
+                .bg(Colors::line())
+                .pointer_events(PointerEvents::None)
+                .opacity(move || {
+                    if has_rule.get() && !is_lifted.get() {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    }
+                }),
+        )
 }
 
 fn section_header_row(title: String, count: usize, waiting: bool) -> View {
@@ -2284,16 +3124,24 @@ fn bundle_layer(category: Category) -> View {
                 list(
                     move || items.with(|list| list.len()),
                     move |at| {
-                        let row_data = computed(move || {
+                        let touch = mailstream_nsh_core::layout::is_touch_compact();
+                        let conv = computed(move || {
                             let idx = at.index();
-                            items.with(|list| {
-                                (list.get(idx).cloned(), idx + 1 < list.len())
-                            })
+                            items.with(|list| list.get(idx).cloned())
                         });
-                        view().child(dynamic(move || {
-                            let (item, has_rule) = row_data.get();
-                            item.map(|c| conversation_row(c, has_rule))
-                        }))
+                        let has_rule = computed(move || {
+                            let idx = at.index();
+                            items.with(|list| idx + 1 < list.len())
+                        });
+                        if touch {
+                            view()
+                                .child(dynamic(move || {
+                                    conv.get().map(|c| conversation_row(c, has_rule.get()))
+                                }))
+                                .into_element()
+                        } else {
+                            recycled_conversation_row(conv, has_rule).into_element()
+                        }
                     },
                 )
                 .key_at(move |i| {
