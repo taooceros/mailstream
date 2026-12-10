@@ -6995,6 +6995,7 @@ dependencies = [
  "mailstream-nsh",
  "ndk-context",
  "nsh-platform-android",
+ "serde_json",
 ]
 
 [[package]]
@@ -7071,6 +7072,7 @@ dependencies = [
  "nsh-core",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

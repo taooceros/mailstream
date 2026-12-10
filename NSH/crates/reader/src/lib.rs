@@ -13,15 +13,19 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+mod blitz;
+
+pub use blitz::copy_active_selection;
 
 use nsh_base::input;
 use nsh_core::prelude::*;
+use nsh_core::platform::Os;
 use nsh_core::web_resource::WebResource;
 use mailstream_nsh_core::design::{
     Colors, adaptive, format_bytes, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
 };
 use mailstream_nsh_core::engine::{self, Address, Attachment, InlineParts, MailWebView, Message, Thread};
-use mailstream_nsh_core::store;
+use mailstream_nsh_core::store::{self, ReaderRenderer};
 use mailstream_nsh_core::{avatars, invitation, tags};
 
 const ICON_DOWNLOAD: &str = include_str!("../../../../GPUI/assets/icons/download.svg");
@@ -138,6 +142,7 @@ fn thread_view(thread: Thread) -> View {
     let is_chat_log = thread.conversation.chat_log();
     let own = store::own_addresses();
     let msg_ids: Vec<String> = thread.messages.iter().map(|m| m.id.clone()).collect();
+    let has_html = thread.messages.iter().any(|m| m.html_body().is_some());
 
     // Target message to scroll into view for multi-message threads (first unread, else last),
     // skipping scroll when that target is the very first message (so the title stays visible).
@@ -477,7 +482,8 @@ fn thread_view(thread: Thread) -> View {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(Colors::muted()),
                                                 ),
-                                        ),
+                                        )
+                                        .when(has_html, |v| v.child(renderer_switch_pill())),
                                 ),
                         )
                         // Remote images bar (shown only when remote content is blocked)
@@ -1131,26 +1137,106 @@ fn recipients_block(
     }))
 }
 
-/// Renders an HTML email inside NSH's native `WebView` (`WKWebView` on macOS):
-/// - Uncapped height measured via `getBoundingClientRect().height`, updated on image load,
-///   fonts ready, resize, quote fold toggle, and recolour.
-/// - `InlineParts::Served` + `.url_scheme("mscid", ...)` serving `mailstream::served_inline_part`.
-/// - `.incognito(true)` + `.allow_navigation([])` + link click interception via `is_mail_link`.
-/// - `mail_web_recolour` + white paper-sheet container in dark mode when `moved.paper == true`.
-/// - `•••` quote toggle calling `window.mailstreamFold(open)` whenever `window.mailstreamQuoted`.
+/// Renders an HTML email using either Blitz (`ReaderRenderer::Blitz`) or the platform WebView
+/// (`ReaderRenderer::WebView`: `WKWebView` on macOS, zero-patch native `MailWebView` on Android).
 fn html_message_view(
     conv_id: String,
     msg_id: String,
     raw_html: String,
     plain_fallback: String,
 ) -> View {
+    let s = store::store();
+    view().w_full().child(dynamic(move || {
+        match s.reader_renderer.get() {
+            ReaderRenderer::Blitz => blitz::blitz_message_view(
+                conv_id.clone(),
+                msg_id.clone(),
+                raw_html.clone(),
+                plain_fallback.clone(),
+            )
+            .into_element(),
+            ReaderRenderer::WebView => webview_message_view(
+                conv_id.clone(),
+                msg_id.clone(),
+                raw_html.clone(),
+                plain_fallback.clone(),
+            )
+            .into_element(),
+        }
+    }))
+}
+
+/// Compact segmented `Blitz | WebView` switcher shown beside the thread pills whenever a thread has
+/// an HTML body, aligned with `GPUI/src/ui/reader.rs::render_renderer_switch`.
+fn renderer_switch_pill() -> View {
+    let s = store::store();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(6.0))
+        .bg(Colors::chip())
+        .test_id("reader-renderer-switch")
+        .child(ReaderRenderer::ALL.into_iter().map(move |choice| {
+            let tid = format!("reader-switch-{}", choice.as_setting_value());
+            view()
+                .px(px(7.0))
+                .py(px(1.5))
+                .rounded(px(4.5))
+                .cursor(Cursor::Pointer)
+                .test_id(&tid)
+                .bg(move || {
+                    if s.reader_renderer.get() == choice {
+                        Colors::background()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .on_press(move || store::save_reader_renderer(choice))
+                .child(
+                    text(choice.title())
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if s.reader_renderer.get() == choice {
+                                Colors::text()
+                            } else {
+                                Colors::muted()
+                            }
+                        }),
+                )
+        }))
+}
+
+fn eval_webview_js(web_ref: &ElementRef, is_android_native: bool, script: &str) {
+    if is_android_native {
+        web_ref.command("eval", serde_json::json!(script));
+    } else {
+        web_ref.inject_java_script(script);
+    }
+}
+
+/// Renders an HTML email inside the platform WebView:
+/// - Android: our zero-patch non-scrolling native component `native("mail-webview")` registered
+///   via `nsh-platform-android::components!` so the outer `scroll()` owns scrolling cleanly.
+/// - macOS / Linux / Windows: NSH's built-in `web_view_html` (`WKWebView` / WebKitGTK / WebView2).
+fn webview_message_view(
+    conv_id: String,
+    msg_id: String,
+    raw_html: String,
+    plain_fallback: String,
+) -> View {
+    let is_android_native = os() == Os::Android;
     let height = signal(px(120.0));
     let has_quoted = signal(false);
     let paper = signal(false);
     let web_ok = signal(true);
-    spawn(async move {
-        web_ok.set(web_view_available().await);
-    });
+    if !is_android_native {
+        spawn(async move {
+            web_ok.set(web_view_available().await);
+        });
+    }
 
     let s = store::store();
     let conv_for_dyn = conv_id.clone();
@@ -1182,71 +1268,86 @@ fn html_message_view(
         // Reset paper flag when switching appearance / reloading.
         paper.set(false);
 
-        let web_node = web_view_html(document, None)
-            .element_ref(&web_ref)
-            .w_full()
-            .h(move || height.get())
-            .scrollable(false)
-            .incognito(true)
-            .allow_navigation(Vec::<&str>::new())
-            .url_scheme("mscid", |req| {
-                if let Some((bytes, mime)) = mailstream::served_inline_part(req.url()) {
-                    req.respond(WebResource::new(mime, bytes));
-                } else {
-                    req.fail();
-                }
-            })
-            .injected_java_script(measure_script)
-            .on_message(move |msg: &str| {
-                if let Some(json_str) = msg.strip_prefix("state:") {
-                    if let Ok(state) = serde_json::from_str::<WebPageState>(json_str) {
-                        if state.h.is_finite() && state.h > 0.0 {
-                            let next = state.h.max(24.0);
-                            if (height.get_untracked().0 - next).abs() >= 1.0 {
-                                height.set(px(next));
-                            }
+        let handle_message = move |msg: &str| {
+            if msg == "unavailable" {
+                web_ok.set(false);
+            } else if let Some(json_str) = msg.strip_prefix("state:") {
+                if let Ok(state) = serde_json::from_str::<WebPageState>(json_str) {
+                    if state.h.is_finite() && state.h > 0.0 {
+                        let next = state.h.max(24.0);
+                        if (height.get_untracked().0 - next).abs() >= 1.0 {
+                            height.set(px(next));
                         }
-                        if has_quoted.get_untracked() != state.quoted {
-                            has_quoted.set(state.quoted);
-                        }
-                        store::set_message_remote_blocked(
-                            msg_id_msg.clone(),
-                            !remote && state.remote,
-                        );
                     }
-                } else if let Some(payload) = msg.strip_prefix("colours:") {
-                    let theme = if is_dark {
-                        mailstream::HtmlTheme {
-                            dark: true,
-                            surface: 0x231E1B,
-                            text: 0xF6EFE7,
-                            link: 0x0A84FF,
-                        }
+                    if has_quoted.get_untracked() != state.quoted {
+                        has_quoted.set(state.quoted);
+                    }
+                    store::set_message_remote_blocked(
+                        msg_id_msg.clone(),
+                        !remote && state.remote,
+                    );
+                }
+            } else if let Some(payload) = msg.strip_prefix("colours:") {
+                let theme = blitz::reader_html_theme(is_dark);
+                if let Some(moved) = mailstream::mail_web_recolour(payload.to_owned(), theme) {
+                    paper.set(moved.paper);
+                    let script = format!(
+                        "{}\nif (window.__msPostState) window.__msPostState();",
+                        moved.script
+                    );
+                    eval_webview_js(&web_ref_msg, is_android_native, &script);
+                }
+            } else if let Some(url) = msg.strip_prefix("link:")
+                && mailstream::is_mail_link(url)
+            {
+                let target = url.to_owned();
+                spawn(async move {
+                    let _ = open_url(target).await;
+                });
+            }
+        };
+
+        let web_node: AnyElement = if is_android_native {
+            native("mail-webview")
+                .element_ref(&web_ref)
+                .w_full()
+                .h(move || height.get())
+                .test_id(&format!("mail-webview-{}", msg_for_dyn))
+                .prop(
+                    "doc",
+                    serde_json::json!({
+                        "html": document,
+                        "script": measure_script,
+                    }),
+                )
+                .on_native_event(move |ev: &NativeEvent| {
+                    if ev.name.as_ref() == "message"
+                        && let Some(msg) = ev.data.as_str()
+                    {
+                        handle_message(msg);
+                    }
+                })
+                .into_element()
+        } else {
+            web_view_html(document, None)
+                .element_ref(&web_ref)
+                .w_full()
+                .h(move || height.get())
+                .test_id(&format!("mail-webview-{}", msg_for_dyn))
+                .scrollable(false)
+                .incognito(true)
+                .allow_navigation(Vec::<&str>::new())
+                .url_scheme("mscid", |req| {
+                    if let Some((bytes, mime)) = mailstream::served_inline_part(req.url()) {
+                        req.respond(WebResource::new(mime, bytes));
                     } else {
-                        mailstream::HtmlTheme {
-                            dark: false,
-                            surface: 0xFFFDF9,
-                            text: 0x2B2420,
-                            link: 0x007AFF,
-                        }
-                    };
-                    if let Some(moved) = mailstream::mail_web_recolour(payload.to_owned(), theme) {
-                        paper.set(moved.paper);
-                        let script = format!(
-                            "{}\nif (window.__msPostState) window.__msPostState();",
-                            moved.script
-                        );
-                        web_ref_msg.inject_java_script(&script);
+                        req.fail();
                     }
-                } else if let Some(url) = msg.strip_prefix("link:")
-                    && mailstream::is_mail_link(url)
-                {
-                    let target = url.to_owned();
-                    spawn(async move {
-                        let _ = open_url(target).await;
-                    });
-                }
-            });
+                })
+                .injected_java_script(measure_script)
+                .on_message(handle_message)
+                .into_element()
+        };
 
         let sheet_wrap = view()
             .w_full()
@@ -1277,9 +1378,11 @@ fn html_message_view(
                 Some(
                     fold_toggle_button(id_toggle.clone(), open, move || {
                         let now_open = store::toggle_quotes(id_toggle.clone());
-                        wref.inject_java_script(&format!(
-                            "if (window.mailstreamFold) window.mailstreamFold({now_open});"
-                        ));
+                        eval_webview_js(
+                            &wref,
+                            is_android_native,
+                            &format!("if (window.mailstreamFold) window.mailstreamFold({now_open});"),
+                        );
                     })
                     .into_element(),
                 )

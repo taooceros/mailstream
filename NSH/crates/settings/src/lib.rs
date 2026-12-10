@@ -28,7 +28,7 @@ use mailstream_nsh_core::engine::{
     TaggingStatus,
 };
 use mailstream_nsh_core::notifications;
-use mailstream_nsh_core::store::{self, AppearanceChoice};
+use mailstream_nsh_core::store::{self, AppearanceChoice, READER_RENDERER_KEY, ReaderRenderer};
 use mailstream_nsh_core::swipe;
 
 #[cfg(target_os = "macos")]
@@ -40,6 +40,7 @@ const MONO_FONT: &str = "monospace";
 const PREVIEW_LIMIT: usize = 5;
 
 const FLUTTER_ONLY: &str = "flutter.";
+const NSH_ONLY: &str = "nsh.";
 const AI_TAGGING: &str = "aiTagging.enabled";
 const TAGGING_DEVICES_MODE: &str = "aiTagging.devicesMode";
 const TAGGING_DEVICES: &str = "aiTagging.devices";
@@ -112,6 +113,7 @@ pub fn setting_title(key: &str) -> &str {
         "gpui.showFrameRate" => "Show frame rate",
         "gpui.listWidth" => "List width (‰ of the window)",
         "gpui.calendarWidth" => "Calendar width (‰ of the window)",
+        "nsh.readerRenderer" => "HTML mail renderer",
         other => other,
     }
 }
@@ -124,6 +126,8 @@ fn choice_title<'a>(key: &str, word: &'a str) -> &'a str {
         ("notifications.mail", "off") => "Off",
         (_, "all") => "All devices",
         (_, "selected") => "Selected devices",
+        ("nsh.readerRenderer", "blitz") => "Blitz",
+        ("nsh.readerRenderer", "webview") => "WebView",
         (_, other) => other,
     }
 }
@@ -157,7 +161,7 @@ fn in_section(key: &str, prefixes: &[&str]) -> bool {
 }
 
 fn shown_key(key: &str) -> bool {
-    !key.starts_with(FLUTTER_ONLY) && key != TAGGING_DEVICES
+    !key.starts_with(FLUTTER_ONLY) && !key.starts_with(NSH_ONLY) && key != TAGGING_DEVICES
 }
 
 fn parse_added_addresses(typed: &str) -> Vec<String> {
@@ -396,6 +400,11 @@ fn write_setting(key: String, value: Option<SettingValue>) {
     {
         store::set_fps(*enabled);
     }
+    if let Some(SettingValue::Text { text }) = &value
+        && key == READER_RENDERER_KEY
+    {
+        store::set_reader_renderer(ReaderRenderer::from_name(Some(text)));
+    }
     store::spawn_app(async move {
         let res = match value {
             Some(v) => engine::engine().set_setting(key.clone(), v).await,
@@ -413,6 +422,11 @@ fn write_setting(key: String, value: Option<SettingValue>) {
                     && let SettingValue::Flag { enabled } = updated.value
                 {
                     store::set_fps(enabled);
+                }
+                if k_for_res == READER_RENDERER_KEY
+                    && let SettingValue::Text { text } = &updated.value
+                {
+                    store::set_reader_renderer(ReaderRenderer::from_name(Some(text)));
                 }
                 store::load_settings();
                 if k_for_res.starts_with("autoRead.") {
@@ -1405,6 +1419,44 @@ fn appearance_card() -> View {
                         .child(appearance_pill("System", AppearanceChoice::System))
                         .child(appearance_pill("Light", AppearanceChoice::Light))
                         .child(appearance_pill("Dark", AppearanceChoice::Dark)),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(Colors::line())
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .gap(px(2.0))
+                        .child(
+                            text("HTML Mail Renderer")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text()),
+                        )
+                        .child(
+                            text("Blitz draws HTML in Rust for single-scroll reading; WebView uses the platform browser engine.")
+                                .text_size(px(11.5))
+                                .text_color(Colors::muted()),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .p(px(3.0))
+                        .rounded(px(9.0))
+                        .bg(Colors::chip())
+                        .child(reader_renderer_pill(ReaderRenderer::Blitz))
+                        .child(reader_renderer_pill(ReaderRenderer::WebView)),
                 ),
         )
         .child(
@@ -4253,6 +4305,33 @@ fn appearance_pill(label: &'static str, choice: AppearanceChoice) -> View {
         .on_press(move || store::set_appearance(choice))
         .child(
             text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Colors::text()),
+        )
+}
+
+fn reader_renderer_pill(choice: ReaderRenderer) -> View {
+    let s = store::store();
+    let test_id = format!("reader-renderer-{}", choice.as_setting_value());
+    view()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .test_id(&test_id)
+        .bg(move || {
+            if s.reader_renderer.get() == choice {
+                Colors::background()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .on_press(move || store::save_reader_renderer(choice))
+        .child(
+            text(choice.title())
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(Colors::text()),

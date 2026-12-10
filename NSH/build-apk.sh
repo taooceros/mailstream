@@ -185,16 +185,11 @@ echo "==> Linking AndroidManifest.xml and resources with aapt2"
   -o "$OUT_DIR/unaligned.apk" \
   "$OUT_DIR/res/app-res.zip"
 
-echo "==> Preparing patched nsh-platform-android Java runtime"
-JAVA_SRC_DIR="$OUT_DIR/java-src"
-cp -R "$NSH_ANDROID_JAVA" "$JAVA_SRC_DIR"
-patch -p1 --batch --forward -d "$JAVA_SRC_DIR" < "$NSH_DIR/android/webbox-scrollable.patch"
-
-echo "==> Compiling nsh-platform-android Java runtime and generated R.java"
+echo "==> Compiling nsh-platform-android Java runtime, Mailstream Android helpers, and generated R.java"
 JAVA_SRCS=()
 while IFS= read -r jf; do
   [[ -n "$jf" ]] && JAVA_SRCS+=("$jf")
-done < <(find "$JAVA_SRC_DIR" "$OUT_DIR/gen" -name '*.java' | sort)
+done < <(find "$NSH_ANDROID_JAVA" "$NSH_DIR/android/java" "$OUT_DIR/gen" -name '*.java' | sort)
 javac --release 11 -classpath "$ANDROID_JAR" -d "$OUT_DIR/classes" "${JAVA_SRCS[@]}"
 
 echo "==> Dexing classes with d8"

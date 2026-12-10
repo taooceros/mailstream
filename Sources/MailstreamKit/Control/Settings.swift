@@ -25,6 +25,7 @@ nonisolated enum Setting: String, CaseIterable, Sendable {
     case gpuiShowFrameRate = "gpui.showFrameRate"
     case gpuiListWidth = "gpui.listWidth"
     case gpuiCalendarWidth = "gpui.calendarWidth"
+    case nshReaderRenderer = "nsh.readerRenderer"
     case autoReadEnabled = "autoRead.enabled"
     case autoReadDays = "autoRead.days"
 
@@ -88,6 +89,9 @@ nonisolated enum Setting: String, CaseIterable, Sendable {
         case .gpuiCalendarWidth:
             (.int(100...900), 400,
              "Width of the calendar beside an open event in Mailstream GPUI, in thousandths of the window's width beside the sidebar. Drag the gap between them to change it; double-click the gap to reset.")
+        case .nshReaderRenderer:
+            (.choice(["blitz", "webview"]), "blitz",
+             "HTML mail renderer in Mailstream NSH: blitz draws mail in Rust for fast single-scroll reading; webview uses the platform WebView (WKWebView on macOS, MailWebView on Android).")
         case .autoReadEnabled:
             (.bool, false,
              "Mark stale notifications and newsletters (ads, promotions) read on their own, as AI tagging sorts them: unread ones older than autoRead.days, and a newsletter once its sender sends a newer one. Never mail waiting on you, starred mail, people, invitations or threads you wrote in. Mailstream Flutter offers Undo.")

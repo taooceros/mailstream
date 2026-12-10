@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod mail_webview;
 /// Writable app-private directory layout derived from Android's `Context.getFilesDir()` and
 /// `Context.getCacheDir()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +216,9 @@ nsh::main!({
     android_runtime::init();
     nsh::Root::of::<mailstream_nsh::App>()
 });
+
+#[cfg(target_os = "android")]
+nsh::components!(mail_webview::register);
 
 #[cfg(test)]
 mod tests {

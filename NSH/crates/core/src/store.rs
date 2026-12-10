@@ -304,6 +304,58 @@ pub enum AppearanceChoice {
     Dark,
 }
 
+/// HTML email body renderer used by the NSH reading pane (`nsh.readerRenderer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderRenderer {
+    Blitz,
+    WebView,
+}
+
+impl ReaderRenderer {
+    pub const ALL: [ReaderRenderer; 2] = [ReaderRenderer::Blitz, ReaderRenderer::WebView];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ReaderRenderer::Blitz => "Blitz",
+            ReaderRenderer::WebView => "WebView",
+        }
+    }
+
+    pub fn as_setting_value(self) -> &'static str {
+        match self {
+            ReaderRenderer::Blitz => "blitz",
+            ReaderRenderer::WebView => "webview",
+        }
+    }
+
+    /// Parses `"webview"` / `"webKit"` (case-insensitive) as `WebView`; anything else as `Blitz`.
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name.map(str::trim) {
+            Some(v)
+                if v.eq_ignore_ascii_case("webview")
+                    || v.eq_ignore_ascii_case("webkit") =>
+            {
+                ReaderRenderer::WebView
+            }
+            _ => ReaderRenderer::Blitz,
+        }
+    }
+}
+
+pub const READER_RENDERER_KEY: &str = "nsh.readerRenderer";
+
+fn env_reader_renderer() -> Option<ReaderRenderer> {
+    std::env::var("MAILSTREAM_READER_RENDERER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| ReaderRenderer::from_name(Some(&v)))
+}
+
+static READER_RENDERER_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static READER_RENDERER_SAVES_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Application state stored per NSH surface via `global::<AppStore>()`.
 #[derive(Clone)]
 pub struct AppStore {
@@ -366,6 +418,7 @@ pub struct AppStore {
     pub device_sync_error: Signal<Option<String>>,
     pub appearance: Signal<AppearanceChoice>,
     pub fps_on: Signal<bool>,
+    pub reader_renderer: Signal<ReaderRenderer>,
 }
 
 impl Default for AppStore {
@@ -427,6 +480,7 @@ impl Default for AppStore {
             device_sync_error: signal(None),
             appearance: signal(AppearanceChoice::System),
             fps_on: signal(false),
+            reader_renderer: signal(env_reader_renderer().unwrap_or(ReaderRenderer::Blitz)),
         }
     }
 }
@@ -2439,6 +2493,7 @@ pub fn connect_calendar_account(
 // MARK: - Settings
 
 pub fn load_settings() {
+    let seq_before = READER_RENDERER_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
     spawn_app(async move {
         if let Ok(settings) = engine::engine().settings().await {
             if let Some(SettingValue::Flag { enabled }) = settings
@@ -2449,6 +2504,20 @@ pub fn load_settings() {
                 && store().fps_on.get_untracked() != *enabled
             {
                 set_fps(*enabled);
+            }
+            if env_reader_renderer().is_none()
+                && READER_RENDERER_SAVES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && READER_RENDERER_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) == seq_before
+                && let Some(SettingValue::Text { text }) = settings
+                    .settings
+                    .iter()
+                    .find(|e| e.key == READER_RENDERER_KEY)
+                    .map(|e| &e.value)
+            {
+                let next = ReaderRenderer::from_name(Some(text));
+                if store().reader_renderer.get_untracked() != next {
+                    set_reader_renderer(next);
+                }
             }
             store().settings.set(Some(settings));
         }
@@ -2607,6 +2676,31 @@ pub fn set_fps(enabled: bool) {
 pub fn toggle_fps() {
     let next = !store().fps_on.get_untracked();
     set_fps(next);
+}
+
+pub fn set_reader_renderer(renderer: ReaderRenderer) {
+    READER_RENDERER_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    store().reader_renderer.set(renderer);
+}
+
+pub fn save_reader_renderer(renderer: ReaderRenderer) {
+    set_reader_renderer(renderer);
+    READER_RENDERER_SAVES_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    spawn_app(async move {
+        let res = engine::engine()
+            .set_setting(
+                READER_RENDERER_KEY.to_owned(),
+                SettingValue::Text {
+                    text: renderer.as_setting_value().to_owned(),
+                },
+            )
+            .await;
+        READER_RENDERER_SAVES_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        match res {
+            Ok(_) => load_settings(),
+            Err(err) => show_toast(format!("Setting failed: {err}"), None, true),
+        }
+    });
 }
 
 // MARK: - Toast

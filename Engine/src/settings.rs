@@ -40,6 +40,7 @@ pub enum Setting {
     GpuiShowFrameRate,
     GpuiListWidth,
     GpuiCalendarWidth,
+    NshReaderRenderer,
     AutoReadEnabled,
     AutoReadDays,
     NotificationsEnabled,
@@ -64,7 +65,7 @@ enum Kind {
 pub type Values = BTreeMap<Setting, Value>;
 
 impl Setting {
-    pub const ALL: [Setting; 25] = [
+    pub const ALL: [Setting; 26] = [
         Self::AiTaggingEnabled,
         Self::AiTaggingDevicesMode,
         Self::AiTaggingDevices,
@@ -85,6 +86,7 @@ impl Setting {
         Self::GpuiShowFrameRate,
         Self::GpuiListWidth,
         Self::GpuiCalendarWidth,
+        Self::NshReaderRenderer,
         Self::AutoReadEnabled,
         Self::AutoReadDays,
         Self::NotificationsEnabled,
@@ -114,6 +116,7 @@ impl Setting {
             Self::GpuiShowFrameRate => "gpui.showFrameRate",
             Self::GpuiListWidth => "gpui.listWidth",
             Self::GpuiCalendarWidth => "gpui.calendarWidth",
+            Self::NshReaderRenderer => "nsh.readerRenderer",
             Self::AutoReadEnabled => "autoRead.enabled",
             Self::AutoReadDays => "autoRead.days",
             Self::NotificationsEnabled => "notifications.enabled",
@@ -206,6 +209,11 @@ impl Setting {
                 Kind::Int(100, 900),
                 json!(400),
                 "Width of the calendar beside an open event in Mailstream GPUI, in thousandths of the window's width beside the sidebar. Drag the gap between them to change it; double-click the gap to reset.",
+            ),
+            Self::NshReaderRenderer => (
+                Kind::Choice(&["blitz", "webview"]),
+                json!("blitz"),
+                "HTML mail renderer in Mailstream NSH: blitz draws mail in Rust for fast single-scroll reading; webview uses the platform WebView (WKWebView on macOS, MailWebView on Android).",
             ),
             Self::AutoReadEnabled => (
                 Kind::Bool,
@@ -847,7 +855,7 @@ mod tests {
         let dir = temp();
         let settings = Settings::new(&dir);
         let list = run(&settings, "config.list", json!({})).unwrap();
-        assert_eq!(list["settings"].as_array().unwrap().len(), 25);
+        assert_eq!(list["settings"].as_array().unwrap().len(), 26);
         assert_eq!(
             list["settings"][1],
             json!({

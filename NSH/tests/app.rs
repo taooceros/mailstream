@@ -1372,3 +1372,88 @@ fn android_phone_layout_safe_area_and_settings_exit_flow() {
     app.wait_for("Waiting on you")
         .expect("returned to Mail Inbox from Calendar");
 }
+
+#[test]
+fn blitz_renderer_quote_folding_settings_and_android_mail_webview() {
+    // 1. Desktop: default renderer is Blitz, with live quote folding and Blitz <-> WebView switch.
+    {
+        let (mut app, _guard) = start_app();
+        app.wait_for("Native Shell prototype review & Friday demo")
+            .expect("inbox loads");
+        app.press("Native Shell prototype review & Friday demo")
+            .expect("open HTML thread");
+        app.wait_for("id:reader-renderer-switch")
+            .expect("renderer switch mounts for HTML thread");
+        app.wait_for("id:blitz-body-m-design-2")
+            .expect("Blitz renderer mounts by default");
+        app.wait_for("id:fold-m-design-2")
+            .expect("Blitz detects quoted history and shows fold toggle");
+        app.press("id:fold-m-design-2")
+            .expect("expand Blitz quoted history");
+        app.press("id:fold-m-design-2")
+            .expect("collapse Blitz quoted history");
+
+        // Switch live to WebView and back to Blitz from reader header pill.
+        app.press("id:reader-switch-webview")
+            .expect("switch reader to WebView");
+        app.wait_for("id:mail-webview-m-design-2")
+            .expect("WebView mounts after switching");
+        app.wait_for_gone("id:blitz-body-m-design-2", Duration::from_secs(2))
+            .expect("Blitz body unmounts in WebView mode");
+        app.press("id:reader-switch-blitz")
+            .expect("switch reader back to Blitz");
+        app.wait_for("id:blitz-body-m-design-2")
+            .expect("Blitz remounts cleanly");
+
+        // Settings exposes HTML Mail Renderer switcher under Appearance & Runtime.
+        app.press("id:tab-settings").expect("open Settings");
+        app.wait_for("HTML Mail Renderer")
+            .expect("HTML Mail Renderer row renders in Settings");
+        app.wait_for("id:reader-renderer-blitz")
+            .expect("Blitz pill in Settings");
+        app.wait_for("id:reader-renderer-webview")
+            .expect("WebView pill in Settings");
+        app.press("id:reader-renderer-webview")
+            .expect("select WebView from Settings");
+        app.press("id:reader-renderer-blitz")
+            .expect("restore Blitz from Settings");
+    }
+
+    // 2. Android viewport: Blitz works by default and switching to WebView mounts our zero-patch
+    //    native("mail-webview") component.
+    {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_seed();
+        let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
+        cfg.viewport = Size {
+            width: px(390.0),
+            height: px(844.0),
+        };
+        cfg.environment.os = Os::Android;
+        cfg.environment.safe_area = nsh_core::EdgeInsets {
+            top: px(52.0),
+            right: px(0.0),
+            bottom: px(24.0),
+            left: px(0.0),
+        };
+        let mut app =
+            Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
+                .expect("headless android app starts");
+
+        app.wait_for("Native Shell prototype review & Friday demo")
+            .expect("android inbox loads");
+        app.press("Native Shell prototype review & Friday demo")
+            .expect("open HTML thread on android");
+        app.wait_for("id:blitz-body-m-design-2")
+            .expect("Blitz renders HTML mail on Android");
+        app.press("id:reader-switch-webview")
+            .expect("switch Android reader to native MailWebView");
+        app.wait_for("id:mail-webview-m-design-2")
+            .expect("Android native mail-webview component mounts");
+        app.press("id:reader-switch-blitz")
+            .expect("restore Blitz on Android");
+        app.wait_for("id:blitz-body-m-design-2")
+            .expect("Blitz remounts on Android");
+        drop(guard);
+    }
+}

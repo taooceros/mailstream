@@ -137,6 +137,9 @@ pub fn shell() -> impl IntoElement {
             store::undo_action(None);
         }
     });
+    on_key_with("mod+c", mail_opts, move |_| {
+        let _ = reader::copy_active_selection();
+    });
     on_key_with("mod+a", mail_opts, move |_| {
         if mail_browse_ready() {
             list::select_all_visible();

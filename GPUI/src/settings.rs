@@ -194,6 +194,8 @@ const SECTIONS: &[(&str, &[&str])] = &[
 
 /// Keys only the Flutter app reads.
 const FLUTTER_ONLY: &str = "flutter.";
+/// Keys only the NSH app reads.
+const NSH_ONLY: &str = "nsh.";
 
 const AI_TAGGING: &str = "aiTagging.enabled";
 const TAGGING_DEVICES_MODE: &str = "aiTagging.devicesMode";
@@ -253,7 +255,7 @@ fn in_section(key: &str, prefixes: &[&str]) -> bool {
 
 /// Shown in some section of this window.
 fn shown(key: &str) -> bool {
-    !key.starts_with(FLUTTER_ONLY) && key != TAGGING_DEVICES
+    !key.starts_with(FLUTTER_ONLY) && !key.starts_with(NSH_ONLY) && key != TAGGING_DEVICES
 }
 
 // MARK: - The window
