@@ -121,20 +121,44 @@ fn with_file_drop(v: View) -> View {
         .on_file_drop(move |ev: &FileDropEvent| column::handle_file_drop(ev))
 }
 
+fn docked_column_max_width(reader_open: bool) -> f32 {
+    let vw = window().width.0;
+    if vw > 0.0 && reader_open && vw < 1360.0 {
+        (vw - 814.0).clamp(column::MIN_COLUMN_WIDTH, column::MAX_COLUMN_WIDTH)
+    } else {
+        column::MAX_COLUMN_WIDTH
+    }
+}
+
+fn current_float_rect_tracked(
+    float_origin: Signal<Option<(f32, f32)>>,
+    float_size: Signal<(f32, f32)>,
+) -> (f32, f32, f32, f32) {
+    let win = window();
+    column::clamp_float_rect(float_origin.get(), float_size.get(), win.width.0, win.height.0)
+}
+
+fn current_float_rect_untracked(
+    float_origin: Signal<Option<(f32, f32)>>,
+    float_size: Signal<(f32, f32)>,
+) -> (f32, f32, f32, f32) {
+    let win = window();
+    column::clamp_float_rect(
+        float_origin.get_untracked(),
+        float_size.get_untracked(),
+        win.width.0,
+        win.height.0,
+    )
+}
+
 fn docked_column_shell() -> View {
     let cs = compose_store();
     with_file_drop(
         view()
             .w(move || {
                 let w = cs.width.get();
-                let vw = window().width.0;
-                let reader_open = store::store().selected_id.get().is_some();
-                let max_fit = if vw > 0.0 && reader_open && vw < 1360.0 {
-                    (vw - 814.0).clamp(column::MIN_COLUMN_WIDTH, column::MAX_COLUMN_WIDTH)
-                } else {
-                    column::MAX_COLUMN_WIDTH
-                };
-                px(w.min(max_fit))
+                let max_fit = docked_column_max_width(store::store().selected_id.get().is_some());
+                px(w.clamp(column::MIN_COLUMN_WIDTH, max_fit))
             })
             .h(relative(1.0))
             .rounded(px(14.0))
@@ -151,46 +175,58 @@ fn docked_column_shell() -> View {
 /// 10pt draggable resize gap beside the docked compose column.
 fn column_resize_gap(leading: bool) -> View {
     let cs = compose_store();
-    let dragging = Rc::new(Cell::new(false));
-    let start_x = Rc::new(Cell::new(0.0f32));
-    let start_w = Rc::new(Cell::new(column::DEFAULT_COLUMN_WIDTH));
-
-    let d_down = dragging.clone();
-    let sx_down = start_x.clone();
-    let sw_down = start_w.clone();
-
-    let d_move = dragging.clone();
-    let sx_move = start_x.clone();
-    let sw_move = start_w.clone();
-
-    let d_up = dragging.clone();
+    let dragging = signal(false);
+    let drag_start: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
+    let ds_grant = drag_start.clone();
+    let ds_move = drag_start.clone();
+    let ds_release = drag_start.clone();
+    let ds_term = drag_start.clone();
 
     view()
         .w(px(10.0))
         .h(relative(1.0))
+        .flex_shrink_0()
         .items_center()
         .justify_center()
         .cursor(Cursor::ColResize)
         .test_id("compose-resize-handle")
-        .on_press_down(move |ev: &PressEvent| {
-            d_down.set(true);
-            sx_down.set(ev.page_position.x.0);
-            sw_down.set(cs.width.get_untracked());
-        })
-        .on_mouse_move(move |ev: &MouseEvent| {
-            if !d_move.get() {
-                return;
+        .on_press(move |ev: &PressEvent| {
+            if ev.clicks >= 2 {
+                column::set_column_width(column::DEFAULT_COLUMN_WIDTH);
             }
-            let dx = ev.page_position.x.0 - sx_move.get();
-            let next = if leading {
-                sw_move.get() + dx
-            } else {
-                sw_move.get() - dx
-            };
-            column::set_column_width(next);
         })
-        .on_mouse_up(move |_: &MouseEvent| {
-            d_up.set(false);
+        .claim_touches(TouchClaim::on_start())
+        .on_responder_grant(move |ev: &ResponderEvent| {
+            let max_fit =
+                docked_column_max_width(store::store().selected_id.get_untracked().is_some());
+            let cur_w = cs
+                .width
+                .get_untracked()
+                .clamp(column::MIN_COLUMN_WIDTH, max_fit);
+            dragging.set(true);
+            ds_grant.set(Some((cur_w, ev.page.x.0)));
+        })
+        .on_responder_move(move |ev: &ResponderEvent| {
+            let Some((start_w, start_x)) = ds_move.get() else {
+                return;
+            };
+            let dx = ev.page.x.0 - start_x;
+            let next = if leading {
+                start_w + dx
+            } else {
+                start_w - dx
+            };
+            let max_fit =
+                docked_column_max_width(store::store().selected_id.get_untracked().is_some());
+            column::set_column_width(next.clamp(column::MIN_COLUMN_WIDTH, max_fit));
+        })
+        .on_responder_release(move |_: &ResponderEvent| {
+            dragging.set(false);
+            ds_release.set(None);
+        })
+        .on_responder_terminate(move |_: &ResponderEvent| {
+            dragging.set(false);
+            ds_term.set(None);
         })
         .hover(|s| s.bg(Colors::hover()))
         .child(
@@ -199,7 +235,7 @@ fn column_resize_gap(leading: bool) -> View {
                 .h(px(36.0))
                 .rounded_full()
                 .bg(Colors::border())
-                .opacity(0.32),
+                .opacity(move || if dragging.get() { 0.85_f32 } else { 0.32_f32 }),
         )
 }
 
@@ -220,38 +256,14 @@ fn compact_fullscreen_compose() -> View {
 
 fn floating_compose_card() -> View {
     let cs = compose_store();
-    let win = window();
-    let vw = win.width.0.max(640.0);
-    let vh = win.height.0.max(480.0);
-    let (raw_w, raw_h) = cs.float_size.get();
-    let w = raw_w.clamp(
-        column::MIN_FLOAT,
-        (vw - 2.0 * column::FLOAT_MARGIN).clamp(column::MIN_FLOAT, column::MAX_FLOAT),
-    );
-    let h = raw_h.clamp(
-        column::MIN_FLOAT,
-        (vh - 2.0 * column::FLOAT_MARGIN).clamp(column::MIN_FLOAT, column::MAX_FLOAT),
-    );
-    let (ox, oy) = cs.float_origin.get().unwrap_or((
-        vw - column::FLOAT_MARGIN - w,
-        vh - column::FLOAT_MARGIN - h,
-    ));
-    let left = ox.clamp(10.0, (vw - w - 10.0).max(10.0));
-    let top = oy.clamp(10.0, (vh - h - 10.0).max(10.0));
-
-    // Top-left resize handle state
-    let resizing = Rc::new(Cell::new(false));
-    let r_start = Rc::new(Cell::new((0.0f32, 0.0f32)));
-    let r_corner = Rc::new(Cell::new((left + w, top + h)));
-
-    let r_down = resizing.clone();
-    let rs_down = r_start.clone();
-    let rc_down = r_corner.clone();
-
-    let r_move = resizing.clone();
-    let rc_move = r_corner.clone();
-
-    let r_up = resizing.clone();
+    let float_origin = cs.float_origin;
+    let float_size = cs.float_size;
+    // (grab_x, grab_y, anchor_right, anchor_bottom)
+    let resize_state: Rc<Cell<Option<(f32, f32, f32, f32)>>> = Rc::new(Cell::new(None));
+    let r_grant = resize_state.clone();
+    let r_move = resize_state.clone();
+    let r_release = resize_state.clone();
+    let r_term = resize_state.clone();
 
     view()
         .absolute()
@@ -260,17 +272,16 @@ fn floating_compose_card() -> View {
         .child(with_file_drop(
             view()
                 .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(w))
-                .h(px(h))
+                .left(move || px(current_float_rect_tracked(float_origin, float_size).0))
+                .top(move || px(current_float_rect_tracked(float_origin, float_size).1))
+                .w(move || px(current_float_rect_tracked(float_origin, float_size).2))
+                .h(move || px(current_float_rect_tracked(float_origin, float_size).3))
                 .rounded(px(14.0))
                 .bg(Colors::background())
                 .border_1()
                 .border_color(Colors::border())
                 .shadow(popover_shadow())
                 .overflow_hidden()
-                .relative()
                 .test_id("compose-floating")
                 .child(compose_panel(true, false))
                 .child(
@@ -282,23 +293,40 @@ fn floating_compose_card() -> View {
                         .h(px(14.0))
                         .cursor(Cursor::NwseResize)
                         .test_id("compose-float-resize")
-                        .on_press_down(move |ev: &PressEvent| {
-                            r_down.set(true);
-                            rs_down.set((ev.page_position.x.0, ev.page_position.y.0));
-                            rc_down.set((left + w, top + h));
+                        .claim_touches(TouchClaim::on_start())
+                        .on_responder_grant(move |ev: &ResponderEvent| {
+                            let (left, top, w, h) =
+                                current_float_rect_untracked(float_origin, float_size);
+                            r_grant.set(Some((
+                                ev.page.x.0 - left,
+                                ev.page.y.0 - top,
+                                left + w,
+                                top + h,
+                            )));
                         })
-                        .on_mouse_move(move |ev: &MouseEvent| {
-                            if !r_move.get() {
+                        .on_responder_move(move |ev: &ResponderEvent| {
+                            let Some((gx, gy, ar, ab)) = r_move.get() else {
                                 return;
-                            }
-                            let (cx, cy) = rc_move.get();
-                            let nw = (cx - ev.page_position.x.0).clamp(column::MIN_FLOAT, column::MAX_FLOAT);
-                            let nh = (cy - ev.page_position.y.0).clamp(column::MIN_FLOAT, column::MAX_FLOAT);
-                            cs.float_size.set((nw, nh));
-                            cs.float_origin.set(Some((cx - nw, cy - nh)));
+                            };
+                            let win = window();
+                            let ((nl, nt), (nw, nh)) = column::resize_float_from_top_left(
+                                ev.page.x.0,
+                                ev.page.y.0,
+                                gx,
+                                gy,
+                                ar,
+                                ab,
+                                win.width.0,
+                                win.height.0,
+                            );
+                            float_size.set((nw, nh));
+                            float_origin.set(Some((nl, nt)));
                         })
-                        .on_mouse_up(move |_: &MouseEvent| {
-                            r_up.set(false);
+                        .on_responder_release(move |_: &ResponderEvent| {
+                            r_release.set(None);
+                        })
+                        .on_responder_terminate(move |_: &ResponderEvent| {
+                            r_term.set(None);
                         }),
                 ),
         ))
@@ -516,15 +544,6 @@ fn render_title_bar(
     let sending_sig = tab.sending;
     let tab_send = tab.clone();
 
-    // Floating drag state on the title bar
-    let dragging = Rc::new(Cell::new(false));
-    let drag_offset = Rc::new(Cell::new((0.0f32, 0.0f32)));
-    let d_down = dragging.clone();
-    let do_down = drag_offset.clone();
-    let d_move = dragging.clone();
-    let do_move = drag_offset.clone();
-    let d_up = dragging.clone();
-
     let mut bar = view()
         .h(px(46.0))
         .px(px(10.0))
@@ -536,33 +555,54 @@ fn render_title_bar(
         .test_id("compose-title-bar");
 
     if floating {
+        let float_origin = cs.float_origin;
+        let float_size = cs.float_size;
+        let drag_offset: Rc<Cell<Option<(f32, f32)>>> = Rc::new(Cell::new(None));
+        let do_grant = drag_offset.clone();
+        let do_move = drag_offset.clone();
+        let do_release = drag_offset.clone();
+        let do_term = drag_offset.clone();
         bar = bar
             .cursor(Cursor::Grab)
-            .on_press_down(move |ev: &PressEvent| {
-                d_down.set(true);
-                let win = window();
-                let (w, h) = cs.float_size.get_untracked();
-                let (ox, oy) = cs.float_origin.get_untracked().unwrap_or((
-                    win.width.0.max(640.0) - column::FLOAT_MARGIN - w,
-                    win.height.0.max(480.0) - column::FLOAT_MARGIN - h,
-                ));
-                do_down.set((ev.page_position.x.0 - ox, ev.page_position.y.0 - oy));
-            })
-            .on_mouse_move(move |ev: &MouseEvent| {
-                if !d_move.get() {
-                    return;
+            .claim_touches(TouchClaim::on_move().ask(|req: &ClaimRequest| {
+                let d = req.event.gesture.delta;
+                if d.x.0.abs() + d.y.0.abs() >= 3.0 {
+                    req.claim();
                 }
-                let (dx, dy) = do_move.get();
-                cs.float_origin
-                    .set(Some((ev.page_position.x.0 - dx, ev.page_position.y.0 - dy)));
+            }))
+            .on_responder_grant(move |ev: &ResponderEvent| {
+                let (left, top, _, _) = current_float_rect_untracked(float_origin, float_size);
+                do_grant.set(Some((ev.page.x.0 - left, ev.page.y.0 - top)));
             })
-            .on_mouse_up(move |_: &MouseEvent| {
-                d_up.set(false);
+            .on_responder_move(move |ev: &ResponderEvent| {
+                let Some((gx, gy)) = do_move.get() else {
+                    return;
+                };
+                let win = window();
+                let (left, top) = column::drag_float_origin(
+                    ev.page.x.0,
+                    ev.page.y.0,
+                    gx,
+                    gy,
+                    float_size.get_untracked(),
+                    win.width.0,
+                    win.height.0,
+                );
+                float_origin.set(Some((left, top)));
+            })
+            .on_responder_release(move |_: &ResponderEvent| {
+                do_release.set(None);
+            })
+            .on_responder_terminate(move |_: &ResponderEvent| {
+                do_term.set(None);
             });
+    } else if !compact {
+        bar = bar.window_drag(true);
     }
 
     // Left capsule: Close + Minimize
     let left_capsule = view()
+        .window_drag(false)
         .flex_row()
         .items_center()
         .rounded(px(9.0))
@@ -596,6 +636,7 @@ fn render_title_bar(
 
     // Right tools capsule: New draft (if single tab), Swap (if docked), Float/Dock, Attach
     let right_capsule = view()
+        .window_drag(false)
         .flex_row()
         .items_center()
         .rounded(px(9.0))
@@ -661,6 +702,7 @@ fn render_title_bar(
 
     // Send accent button with ⌘↩ shortcut hint
     let send_btn = view()
+        .window_drag(false)
         .h(px(30.0))
         .px(px(11.0))
         .rounded(px(9.0))

@@ -23,6 +23,7 @@ pub const FLOAT_HEIGHT: f32 = 580.0;
 pub const MIN_FLOAT: f32 = 340.0;
 pub const MAX_FLOAT: f32 = 820.0;
 pub const FLOAT_MARGIN: f32 = 20.0;
+pub const FLOAT_EDGE_INSET: f32 = 10.0;
 
 const COMPLETION_DELAY: Duration = Duration::from_millis(90);
 const MAX_SUGGESTIONS: usize = 6;
@@ -848,6 +849,72 @@ pub fn set_column_width(width: f32) {
         .set(width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH));
 }
 
+/// Clamped `(left, top, width, height)` for the floating compose card within a viewport of
+/// `(viewport_w, viewport_h)`.
+pub fn clamp_float_rect(
+    origin: Option<(f32, f32)>,
+    size: (f32, f32),
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32, f32, f32) {
+    let vw = viewport_w.max(640.0);
+    let vh = viewport_h.max(480.0);
+    let max_w = (vw - 2.0 * FLOAT_MARGIN).clamp(MIN_FLOAT, MAX_FLOAT);
+    let max_h = (vh - 2.0 * FLOAT_MARGIN).clamp(MIN_FLOAT, MAX_FLOAT);
+    let w = size.0.clamp(MIN_FLOAT, max_w);
+    let h = size.1.clamp(MIN_FLOAT, max_h);
+    let (ox, oy) = origin.unwrap_or((vw - FLOAT_MARGIN - w, vh - FLOAT_MARGIN - h));
+    let left = ox.clamp(FLOAT_EDGE_INSET, (vw - w - FLOAT_EDGE_INSET).max(FLOAT_EDGE_INSET));
+    let top = oy.clamp(FLOAT_EDGE_INSET, (vh - h - FLOAT_EDGE_INSET).max(FLOAT_EDGE_INSET));
+    (left, top, w, h)
+}
+
+/// Computes the clamped `(left, top)` origin while dragging the floating compose card.
+pub fn drag_float_origin(
+    pointer_x: f32,
+    pointer_y: f32,
+    grab_x: f32,
+    grab_y: f32,
+    size: (f32, f32),
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let (left, top, _, _) = clamp_float_rect(
+        Some((pointer_x - grab_x, pointer_y - grab_y)),
+        size,
+        viewport_w,
+        viewport_h,
+    );
+    (left, top)
+}
+
+/// Computes the new `((left, top), (width, height))` while resizing the floating compose card
+/// from its top-left corner, keeping `(anchor_right, anchor_bottom)` fixed.
+pub fn resize_float_from_top_left(
+    pointer_x: f32,
+    pointer_y: f32,
+    grab_x: f32,
+    grab_y: f32,
+    anchor_right: f32,
+    anchor_bottom: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> ((f32, f32), (f32, f32)) {
+    let vw = viewport_w.max(640.0);
+    let vh = viewport_h.max(480.0);
+    let max_w = (vw - 2.0 * FLOAT_MARGIN)
+        .clamp(MIN_FLOAT, MAX_FLOAT)
+        .min((anchor_right - FLOAT_EDGE_INSET).max(MIN_FLOAT));
+    let max_h = (vh - 2.0 * FLOAT_MARGIN)
+        .clamp(MIN_FLOAT, MAX_FLOAT)
+        .min((anchor_bottom - FLOAT_EDGE_INSET).max(MIN_FLOAT));
+    let want_w = anchor_right - (pointer_x - grab_x);
+    let want_h = anchor_bottom - (pointer_y - grab_y);
+    let w = want_w.clamp(MIN_FLOAT, max_w);
+    let h = want_h.clamp(MIN_FLOAT, max_h);
+    ((anchor_right - w, anchor_bottom - h), (w, h))
+}
+
 /// Escape layered dismissal matching GPUI: popovers/confirm bar first, then empty draft closes,
 /// while dirty drafts stay open. Returns `true` if Escape was handled by compose.
 pub fn handle_escape() -> bool {
@@ -1336,4 +1403,56 @@ pub fn send_tab(tab: DraftTab) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_float_rect_defaults_to_bottom_right_and_clamps_edges() {
+        let (l, t, w, h) = clamp_float_rect(None, (FLOAT_WIDTH, FLOAT_HEIGHT), 1240.0, 800.0);
+        assert_eq!((w, h), (FLOAT_WIDTH, FLOAT_HEIGHT));
+        assert_eq!((l, t), (1240.0 - FLOAT_MARGIN - FLOAT_WIDTH, 800.0 - FLOAT_MARGIN - FLOAT_HEIGHT));
+
+        let (l2, t2, _, _) = clamp_float_rect(Some((-500.0, -300.0)), (w, h), 1240.0, 800.0);
+        assert_eq!((l2, t2), (FLOAT_EDGE_INSET, FLOAT_EDGE_INSET));
+
+        let (l3, t3, _, _) = clamp_float_rect(Some((5000.0, 5000.0)), (w, h), 1240.0, 800.0);
+        assert_eq!((l3, t3), (1240.0 - w - FLOAT_EDGE_INSET, 800.0 - h - FLOAT_EDGE_INSET));
+    }
+
+    #[test]
+    fn resize_float_preserves_bottom_right_anchor_and_bounds() {
+        let anchor = (1220.0, 780.0);
+        let ((l, t), (w, h)) = resize_float_from_top_left(
+            600.0,
+            150.0,
+            5.0,
+            5.0,
+            anchor.0,
+            anchor.1,
+            1240.0,
+            800.0,
+        );
+        assert!((l + w - anchor.0).abs() < 0.01);
+        assert!((t + h - anchor.1).abs() < 0.01);
+        assert_eq!((w, h), (625.0, 635.0));
+
+        // Dragging past top-left stops at FLOAT_EDGE_INSET without moving bottom-right.
+        let ((l_min, t_min), (w_max, h_max)) = resize_float_from_top_left(
+            -400.0,
+            -400.0,
+            0.0,
+            0.0,
+            anchor.0,
+            anchor.1,
+            1240.0,
+            800.0,
+        );
+        assert!(l_min >= FLOAT_EDGE_INSET - 0.01);
+        assert!(t_min >= FLOAT_EDGE_INSET - 0.01);
+        assert!((l_min + w_max - anchor.0).abs() < 0.01);
+        assert!((t_min + h_max - anchor.1).abs() < 0.01);
+    }
 }

@@ -1922,3 +1922,199 @@ fn chat_spaces_bottom_pagination_and_reader_refresh_preserve_scroll_position() {
         "chat spaces pagination must not bounce scroll: before={y_before}, after={y_after}"
     );
 }
+
+#[test]
+fn compose_drag_reposition_and_resize() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.press("id:compose-button").expect("open compose column");
+    app.wait_for("id:compose-column").expect("docked compose renders");
+
+    // 1. Docked trailing compose: dragging resize handle left widens the column, right narrows it.
+    let w0 = app
+        .screen()
+        .layout("id:compose-column")
+        .expect("query compose-column")
+        .expect("compose-column visible")
+        .bounds
+        .size
+        .width
+        .0;
+    app.drag(
+        "id:compose-resize-handle",
+        point(px(-90.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .expect("drag trailing resize handle left");
+    let w_wider = app
+        .screen()
+        .layout("id:compose-column")
+        .expect("query compose-column wider")
+        .expect("compose-column visible")
+        .bounds
+        .size
+        .width
+        .0;
+    assert!(
+        w_wider > w0 + 60.0,
+        "dragging trailing resize handle left should widen compose: before={w0}, after={w_wider}"
+    );
+
+    app.drag(
+        "id:compose-resize-handle",
+        point(px(120.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .expect("drag trailing resize handle right");
+    let w_narrower = app
+        .screen()
+        .layout("id:compose-column")
+        .expect("query compose-column narrower")
+        .expect("compose-column visible")
+        .bounds
+        .size
+        .width
+        .0;
+    assert!(
+        w_narrower < w_wider - 80.0,
+        "dragging trailing resize handle right should narrow compose: wider={w_wider}, narrower={w_narrower}"
+    );
+
+    // 2. Docked leading compose (swapped): dragging resize handle right widens the column.
+    app.press("id:compose-swap").expect("swap compose to leading side");
+    app.wait_for("id:compose-column").expect("leading compose renders");
+    let w_lead_before = app
+        .screen()
+        .layout("id:compose-column")
+        .expect("query leading compose")
+        .expect("leading compose visible")
+        .bounds
+        .size
+        .width
+        .0;
+    app.drag(
+        "id:compose-resize-handle",
+        point(px(80.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .expect("drag leading resize handle right");
+    let w_lead_after = app
+        .screen()
+        .layout("id:compose-column")
+        .expect("query leading compose after drag")
+        .expect("leading compose visible")
+        .bounds
+        .size
+        .width
+        .0;
+    assert!(
+        w_lead_after > w_lead_before + 50.0,
+        "dragging leading resize handle right should widen compose: before={w_lead_before}, after={w_lead_after}"
+    );
+
+    // 3. Floating compose: dragging the title bar moves the card cleanly across the window
+    // without remounting or losing pointer capture.
+    app.press("id:compose-float").expect("float compose card");
+    app.wait_for("id:compose-floating").expect("floating compose renders");
+    let before = app
+        .screen()
+        .layout("id:compose-floating")
+        .expect("query compose-floating")
+        .expect("compose-floating visible")
+        .bounds;
+    app.drag(
+        "id:compose-title-bar",
+        point(px(-160.0), px(-110.0)),
+        DragOptions::default(),
+    )
+    .expect("drag floating compose title bar");
+    let moved = app
+        .screen()
+        .layout("id:compose-floating")
+        .expect("query compose-floating after drag")
+        .expect("compose-floating visible")
+        .bounds;
+    assert!(
+        moved.origin.x.0 < before.origin.x.0 - 100.0
+            && moved.origin.y.0 < before.origin.y.0 - 60.0,
+        "dragging title bar should move floating compose: before={before:?}, moved={moved:?}"
+    );
+    assert!(
+        (moved.size.width.0 - before.size.width.0).abs() < 1.0
+            && (moved.size.height.0 - before.size.height.0).abs() < 1.0,
+        "moving floating compose must preserve size: before={before:?}, moved={moved:?}"
+    );
+
+    // 4. Dragging past the top-left edge clamps at the inset and remains immediately draggable back.
+    app.drag(
+        "id:compose-title-bar",
+        point(px(-1500.0), px(-1500.0)),
+        DragOptions::default(),
+    )
+    .expect("drag floating compose past top-left");
+    let clamped = app
+        .screen()
+        .layout("id:compose-floating")
+        .expect("query clamped floating compose")
+        .expect("compose-floating visible")
+        .bounds;
+    assert!(
+        (clamped.origin.x.0 - 10.0).abs() < 1.5 && (clamped.origin.y.0 - 10.0).abs() < 1.5,
+        "floating compose should clamp to 10pt edge inset: clamped={clamped:?}"
+    );
+    app.drag(
+        "id:compose-title-bar",
+        point(px(140.0), px(90.0)),
+        DragOptions::default(),
+    )
+    .expect("drag floating compose back down-right");
+    let back = app
+        .screen()
+        .layout("id:compose-floating")
+        .expect("query floating compose after return drag")
+        .expect("compose-floating visible")
+        .bounds;
+    assert!(
+        back.origin.x.0 > clamped.origin.x.0 + 90.0 && back.origin.y.0 > clamped.origin.y.0 + 50.0,
+        "floating compose should move back smoothly after clamping: clamped={clamped:?}, back={back:?}"
+    );
+
+    // 5. Dragging the top-left resize handle grows the floating card while anchoring bottom-right.
+    let br_before = (
+        back.origin.x.0 + back.size.width.0,
+        back.origin.y.0 + back.size.height.0,
+    );
+    app.drag(
+        "id:compose-float-resize",
+        point(px(-70.0), px(-50.0)),
+        DragOptions::default(),
+    )
+    .expect("drag top-left resize handle");
+    let resized = app
+        .screen()
+        .layout("id:compose-floating")
+        .expect("query floating compose after resize")
+        .expect("compose-floating visible")
+        .bounds;
+    assert!(
+        resized.size.width.0 > back.size.width.0 + 40.0
+            && resized.size.height.0 > back.size.height.0 + 30.0,
+        "top-left resize handle should grow floating compose: before={back:?}, after={resized:?}"
+    );
+    let br_after = (
+        resized.origin.x.0 + resized.size.width.0,
+        resized.origin.y.0 + resized.size.height.0,
+    );
+    assert!(
+        (br_after.0 - br_before.0).abs() < 2.0 && (br_after.1 - br_before.1).abs() < 2.0,
+        "top-left resize must keep bottom-right anchored: before={br_before:?}, after={br_after:?}"
+    );
+
+    // 6. Clicking buttons inside the floating title bar still works (TouchClaim::on_move doesn't steal taps).
+    app.press("id:compose-float").expect("re-dock compose via title bar button");
+    app.wait_for("id:compose-column").expect("compose re-docked");
+    app.press("id:compose-close").expect("close empty compose draft");
+    app.wait_for_gone("id:compose-column", Duration::from_secs(2))
+        .expect("compose closed");
+}
