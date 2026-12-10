@@ -18,7 +18,7 @@ use mailstream_nsh_core::design::{
 use mailstream_nsh_core::engine::{self, Category, Conversation, SettingEntry, SettingValue};
 use mailstream_nsh_core::store::{self, MailListRow, MailboxTarget};
 use mailstream_nsh_core::swipe;
-use mailstream_nsh_core::{avatars, tags};
+use mailstream_nsh_core::{avatars, glass, tags};
 use crate::menu;
 
 const LIST_WIDTH_KEY: &str = "gpui.listWidth";
@@ -800,11 +800,10 @@ fn selection_bar() -> View {
                 ),
         )
         .child(
-            view()
+            glass::capsule(view())
                 .h(px(34.0))
                 .px(px(4.0))
                 .rounded_full()
-                .bg(Colors::capsule())
                 .border_1()
                 .border_color(Colors::card_border())
                 .shadow(card_shadow())
@@ -1127,13 +1126,13 @@ fn list_header() -> View {
                         ),
                 ),
         )
-        // Floating toolbar capsule (`GPUI/src/ui/toolbar.rs`: Refresh + Compose)
+        // Floating toolbar capsule (`GPUI/src/ui/toolbar.rs`: Refresh + Compose), in glass on
+        // macOS 26 (`glass::capsule`).
         .child(
-            view()
+            glass::capsule(view())
                 .h(if touch { px(40.0) } else { px(34.0) })
                 .px(if touch { px(5.0) } else { px(4.0) })
                 .rounded_full()
-                .bg(Colors::capsule())
                 .border_1()
                 .border_color(Colors::card_border())
                 .shadow(card_shadow())

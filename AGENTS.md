@@ -424,8 +424,9 @@ The code agent:
      It builds `mailstream-nsh` with `--features seed` and runs it in the background
      (`NSApplicationActivationPolicy::Prohibited`, `orderBack`) over the synthetic mail, chat and
      calendar fixture of `NSH/src/seed.rs`, once light and once dark, capturing the window
-     server's composited 2x Retina surface (AppKit, CoreText, SVGs, shadows and `WKWebView` HTML
-     bodies) without stealing focus or requiring Screen Recording permission. Omitting `SCRIPT`
+     server's composited 2x Retina surface (AppKit, CoreText, SVGs, shadows, `WKWebView` HTML
+     bodies, and the window's Liquid Glass over a fixed stand-in desktop gradient, MS-488)
+     without stealing focus or requiring Screen Recording permission. Omitting `SCRIPT`
      runs the built-in 7-view core suite (`inbox`, `bundle`, `reader`, `compose`, `chat`,
      `calendar`, `settings`); pass a script file or `-` for custom UI states (`press id:…`,
      `wait-for`, `click`, `scroll`, `key`, `type`, `size`, `shot NAME`; the script's header has

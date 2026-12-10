@@ -4,6 +4,7 @@
 pub mod avatars;
 pub mod design;
 pub mod engine;
+pub mod glass;
 pub mod invitation;
 pub mod layout;
 pub mod notifications;

@@ -20,9 +20,26 @@ pub fn adaptive(light: u32, dark: u32) -> AdaptiveColor {
 pub struct Colors;
 
 impl Colors {
-    /// Window chrome behind islands and sidebar.
+    /// Window chrome behind islands and sidebar, where the window has no material of its own
+    /// (`glass::window_fill`).
     pub fn window() -> AdaptiveColor {
         adaptive(0xFFF1EBE3, 0xFF16120F)
+    }
+    /// The warm tint of the Mac window's Liquid Glass (`glass.rs`), as GPUI's
+    /// (`Palette::glass_tint`): it turns the glass's hue toward the app's linen and cocoa.
+    pub fn glass_tint() -> AdaptiveColor {
+        adaptive(0x73FBEFDF, 0x802A1F17)
+    }
+    /// A wash of [`Colors::window`] over the window's Liquid Glass (`glass.rs`): the tint sets
+    /// only the glass's hue, so a bright desktop would otherwise show through a dark window as
+    /// bright as itself and drown the sidebar's muted text.
+    pub fn glass_wash() -> AdaptiveColor {
+        adaptive(0x40F1EBE3, 0x9916120F)
+    }
+    /// The wash of [`Colors::window`] over an older Mac's sidebar material (`glass.rs`), so the
+    /// window keeps its warmth where there is no glass to tint.
+    pub fn window_wash() -> AdaptiveColor {
+        adaptive(0x99F1EBE3, 0x9916120F)
     }
     /// Main elevated surfaces (reading pane, modals, sheets, inputs).
     pub fn background() -> AdaptiveColor {
@@ -154,6 +171,11 @@ impl Colors {
     /// Floating toolbar capsule surface.
     pub fn capsule() -> AdaptiveColor {
         adaptive(0xFFFFFDF9, 0xFF312A26)
+    }
+    /// The tint of a toolbar capsule's Liquid Glass (`glass::capsule`): the capsule's own color,
+    /// thinned so the glass lens still shows.
+    pub fn capsule_glass_tint() -> AdaptiveColor {
+        adaptive(0x8CFFFDF9, 0x8C312A26)
     }
     /// Scrim behind modals.
     pub fn scrim() -> AdaptiveColor {

@@ -5,7 +5,9 @@
 //! `NSApplicationActivationPolicy::Prohibited` and ordered behind other windows (`orderBack`) so
 //! it never steals keyboard focus, activates, or opens a Dock icon. Captures the window server's
 //! composited surface (`CGWindowListCreateImageFromArray`, falling back to AppKit
-//! `cacheDisplayInRect:toBitmapImageRep:` if the screen is locked) to 2x Retina PNGs.
+//! `cacheDisplayInRect:toBitmapImageRep:` if the screen is locked) to 2x Retina PNGs. The window is
+//! see-through over its Liquid Glass (`glass.rs`), so a fixed stand-in desktop sits behind it and
+//! goes into each capture ([`desktop_stand_in`]).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,18 +19,21 @@ use nsh_platform_macos::{
     objc2::{AnyThread, MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyObject},
     objc2_app_kit::{
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-        NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy,
-        NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey,
-        NSEvent, NSEventModifierFlags, NSEventType, NSScreen, NSView, NSWindow, NSWindowStyleMask,
+        NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
+        NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSEvent,
+        NSEventModifierFlags, NSEventType, NSScreen, NSView, NSWindow, NSWindowOrderingMode,
+        NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{
+        NSArray, NSDate, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    },
 };
 use objc2_core_foundation::{CFArray, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGEvent, CGEventField, CGImage,
+    CGBitmapContextCreate, CGColor, CGColorSpace, CGContext, CGEvent, CGEventField, CGImage,
     CGImageAlphaInfo, CGImageByteOrderInfo, CGScrollEventUnit,
 };
-use objc2_quartz_core::CATransaction;
+use objc2_quartz_core::{CAGradientLayer, CATransaction};
 
 pub struct ShotsConfig {
     pub script: PathBuf,
@@ -144,6 +149,7 @@ fn run_inner(cfg: &ShotsConfig, script_text: &str) -> Result<(), String> {
     let root_view = app_view.view();
     window.setContentView(Some(&root_view));
     window.orderBack(None);
+    let desktop = desktop_stand_in(mtm, frame, cfg.dark);
     app_view.load(Root::of::<ShotsShellApp>().into());
 
     // Wait for initial UI shell to mount before running script commands.
@@ -162,7 +168,7 @@ fn run_inner(cfg: &ShotsConfig, script_text: &str) -> Result<(), String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Err(err) = exec_line(mtm, &app, &window, line, &cfg.out, suffix) {
+        if let Err(err) = exec_line(mtm, &app, &window, &desktop, line, &cfg.out, suffix) {
             step_err = Some(format!("line {} (`{line}`): {err}", line_no + 1));
             break;
         }
@@ -170,6 +176,7 @@ fn run_inner(cfg: &ShotsConfig, script_text: &str) -> Result<(), String> {
 
     app_view.stop();
     window.close();
+    desktop.close();
     pump(30);
 
     match step_err {
@@ -182,6 +189,7 @@ fn exec_line(
     mtm: MainThreadMarker,
     app: &NSApplication,
     window: &NSWindow,
+    desktop: &NSWindow,
     line: &str,
     out_dir: &Path,
     suffix: &str,
@@ -221,7 +229,7 @@ fn exec_line(
             }
             CATransaction::flush();
             pump(70);
-            let bytes = capture_window(window)?;
+            let bytes = capture_window(window, desktop)?;
             let path = out_dir.join(format!("{name}-{suffix}.png"));
             std::fs::write(&path, bytes)
                 .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
@@ -682,14 +690,65 @@ type CreateImageFromArray = unsafe extern "C" fn(
 
 const IMAGE_BEST_RESOLUTION: u32 = 1 << 3;
 
-fn capture_window(window: &NSWindow) -> Result<Vec<u8>, String> {
-    composited(window).or_else(|why| {
+fn capture_window(window: &NSWindow, desktop: &NSWindow) -> Result<Vec<u8>, String> {
+    composited(window, desktop).or_else(|why| {
         eprintln!("nsh-shots: falling back to in-process draw ({why})");
         drawn(window)
     })
 }
 
-fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
+/// A stand-in desktop under the shots window (MS-488). The window is see-through over its Liquid
+/// Glass (`glass.rs`), which shows what lies behind it: captured alone the glass sits over nothing
+/// (flat gray), and over the real desktop it would show the user's wallpaper. A fixed gradient
+/// keeps shots deterministic and private; [`composited`] moves it under the window and captures
+/// the two together.
+fn desktop_stand_in(mtm: MainThreadMarker, frame: NSRect, dark: bool) -> Retained<NSWindow> {
+    // SAFETY: plain borderless background window owned and closed by this runner.
+    let desktop = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { desktop.setReleasedWhenClosed(false) };
+    desktop.setIgnoresMouseEvents(true);
+    desktop.setHasShadow(false);
+    // Sky, lavender and dusk, from the top left to the bottom right, dimmer for dark mode.
+    let stops: [(f64, f64, f64); 3] = if dark {
+        [(0.11, 0.16, 0.32), (0.27, 0.17, 0.33), (0.45, 0.24, 0.18)]
+    } else {
+        [(0.55, 0.71, 0.92), (0.78, 0.66, 0.88), (0.97, 0.75, 0.58)]
+    };
+    let colors: Vec<CFRetained<CGColor>> = stops
+        .iter()
+        .map(|&(r, g, b)| CGColor::new_srgb(r, g, b, 1.0))
+        .collect();
+    // SAFETY: a CGColor is a Core Foundation object, which Objective-C collections hold as ids.
+    let objects: Vec<&AnyObject> = colors
+        .iter()
+        .map(|c| unsafe { &*(&**c as *const CGColor).cast::<AnyObject>() })
+        .collect();
+    let gradient = CAGradientLayer::new();
+    // SAFETY: `colors` takes an array of CGColors.
+    unsafe { gradient.setColors(Some(&NSArray::from_slice(&objects))) };
+    gradient.setStartPoint(CGPoint::new(0.0, 1.0));
+    gradient.setEndPoint(CGPoint::new(1.0, 0.0));
+    if let Some(view) = desktop.contentView() {
+        // A layer-hosting view: the layer first, then `wantsLayer`.
+        view.setLayer(Some(&gradient));
+        view.setWantsLayer(true);
+    }
+    desktop
+}
+
+fn composited(window: &NSWindow, desktop: &NSWindow) -> Result<Vec<u8>, String> {
+    desktop.setFrame_display(window.frame(), true);
+    desktop.orderWindow_relativeTo(NSWindowOrderingMode::Below, window.windowNumber());
+    CATransaction::flush();
+    pump(30);
     // SAFETY: `dlsym` with `RTLD_DEFAULT` and a NUL-terminated symbol name only looks it up.
     let symbol = unsafe {
         libc::dlsym(
@@ -719,6 +778,7 @@ fn composited(window: &NSWindow) -> Result<Vec<u8>, String> {
 
     let mut windows = Vec::new();
     front_to_back(window, &mut windows);
+    windows.push(desktop.retain());
     let mut ids: Vec<u32> = Vec::new();
     for id in windows.iter().map(|w| w.windowNumber() as u32) {
         if !ids.contains(&id) {

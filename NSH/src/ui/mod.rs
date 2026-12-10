@@ -9,7 +9,7 @@
 pub use mailstream_nsh_calendar as calendar;
 pub use mailstream_nsh_chat as chat;
 pub use mailstream_nsh_compose as compose;
-pub use mailstream_nsh_core::{avatars, invitation, layout::*, tags};
+pub use mailstream_nsh_core::{avatars, glass, invitation, layout::*, tags};
 pub use mailstream_nsh_mail::{list, menu, sidebar};
 pub use mailstream_nsh_reader as reader;
 pub use mailstream_nsh_settings as settings;
@@ -92,13 +92,15 @@ pub fn handle_back_action() -> bool {
 pub fn shell() -> impl IntoElement {
     compose::register_hooks();
     let s = store::store();
-    // Native hidden title bar with macOS traffic lights integrated into the sidebar band.
+    // Native hidden title bar with macOS traffic lights integrated into the sidebar band, over the
+    // window's material (Liquid Glass on macOS 26, `glass.rs`).
     if os().is_desktop() {
         let mut bar = TitleBarOptions::default();
         bar.style = TitleBarStyle::Hidden;
         bar.height = Some(px(46.0));
         let mut attrs = WindowAttributes::default();
         attrs.title_bar = Some(bar);
+        glass::configure_window(&mut attrs);
         current_window().set(attrs);
     }
     // Keyboard shortcuts matching GPUI / Gmail conventions (`When::NotEditing` never hijacks
@@ -327,10 +329,12 @@ pub fn shell() -> impl IntoElement {
                     _ => Colors::background(),
                 }
             } else {
-                Colors::window()
+                glass::window_fill()
             }
         })
         .relative()
+        // The window's Liquid Glass under everything else (macOS 26).
+        .when_some(glass::window_glass(), |shell, glass| shell.child(glass))
         // Left navigation: full sidebar or collapsed rail (hidden on compact mobile viewports)
         .child(dynamic(move || {
             if is_compact() {

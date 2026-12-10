@@ -127,7 +127,8 @@ fn role_icon(role: MailboxRole) -> &'static str {
     }
 }
 
-/// Full sidebar (`220pt`), sitting flush on `Colors::window()` beside the rounded islands.
+/// Full sidebar (`220pt`), sitting flush on the window's material (`glass::window_fill`, Liquid
+/// Glass on macOS 26) beside the rounded islands.
 pub fn sidebar() -> View {
     let s = store::store();
 

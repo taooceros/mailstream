@@ -15,7 +15,9 @@ It builds `mailstream-nsh` with `--features seed` through `scripts/capped` (rele
 over isolated synthetic mail, chat and calendar data (`NSH/src/seed.rs`). On macOS the window runs
 under `NSApplicationActivationPolicy::Prohibited` and ordered behind other windows (`orderBack`),
 capturing the window server's composited 2x Retina surface (AppKit views, CoreText, SVGs, shadows,
-and WKWebView HTML bodies) without activating or requiring Screen Recording permission.
+and WKWebView HTML bodies) without activating or requiring Screen Recording permission. The window
+is see-through over its Liquid Glass, so the capture puts a fixed stand-in desktop gradient behind
+it (never the user's wallpaper or windows).
 
 SCRIPT (a file, `-` for stdin, or omitted for the core suite) drives the window, one command per
 line, `#` for comments; X Y are window points from its top left:

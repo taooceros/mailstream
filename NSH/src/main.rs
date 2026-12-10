@@ -114,6 +114,7 @@ fn main() -> impl std::process::Termination {
         options.background = want_background;
         options.notifications = true;
         mailstream_nsh::swipe::install_macos_trackpad_monitor();
+        force_appkit_appearance(appearance);
     }
 
     let result = platform::run_app(
@@ -127,6 +128,28 @@ fn main() -> impl std::process::Termination {
     }
 
     result
+}
+
+/// Gives AppKit the appearance a flag forces, as nsh's views get it: system-drawn parts (the
+/// window's Liquid Glass, its frame, menus) otherwise keep the system's.
+#[cfg(target_os = "macos")]
+fn force_appkit_appearance(appearance: platform::Appearance) {
+    use platform::objc2::MainThreadMarker;
+    use platform::objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    };
+
+    let name = match appearance {
+        // SAFETY: immutable AppKit appearance name constants.
+        platform::Appearance::Light => unsafe { NSAppearanceNameAqua },
+        platform::Appearance::Dark => unsafe { NSAppearanceNameDarkAqua },
+        platform::Appearance::System => return,
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    NSApplication::sharedApplication(mtm)
+        .setAppearance(NSAppearance::appearanceNamed(name).as_deref());
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
