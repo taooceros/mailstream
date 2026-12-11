@@ -18,13 +18,14 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn main() -> impl std::process::Termination {
+fn main() -> std::process::ExitCode {
     env_logger::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bench_mode = mailstream_nsh_core::bench::requested();
     let want_seed = args.iter().any(|a| a == "--seed");
     let want_fps = args.iter().any(|a| a == "--fps") || bench_mode;
+    #[cfg(target_os = "macos")]
     let want_background = args.iter().any(|a| a == "--background") || bench_mode;
 
     let appearance = if args.iter().any(|a| a == "--dark")
@@ -100,6 +101,7 @@ fn main() -> impl std::process::Termination {
         std::process::exit(2);
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut options = platform::AppOptions {
         title: "Mailstream".to_owned(),
         #[cfg(target_os = "macos")]
@@ -130,7 +132,7 @@ fn main() -> impl std::process::Termination {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    result
+    result.into()
 }
 
 /// Gives AppKit the appearance a flag forces, as nsh's views get it: system-drawn parts (the

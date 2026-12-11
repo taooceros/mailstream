@@ -1,8 +1,8 @@
-# Linux build environment for Mailstream Flutter and GPUI (`devenv shell`): Flutter with its GTK
-# desktop toolchain, the native libraries the engine links (fontconfig for Blitz's system fonts,
-# GLib for the main-thread queue), libclang for the Flutter runner's bindgen, and what GPUI links
-# or loads at run time (Wayland, X11/xcb, xkbcommon, the Vulkan loader, GStreamer for Chat's
-# videos). Rust comes from rustup (`rustup default stable`).
+# Linux build environment for Mailstream NSH, GPUI and Flutter (`devenv shell`): GTK 4 for NSH,
+# Flutter with its GTK 3 desktop toolchain, the native libraries the engine links (fontconfig for
+# Blitz's system fonts, GLib for the main-thread queue), libclang for the Flutter runner's bindgen,
+# and what GPUI/NSH link or load at run time (Wayland, X11/xcb, xkbcommon, the Vulkan loader,
+# GStreamer for Chat's videos). Rust comes from rustup (`rustup default stable`).
 { pkgs, lib, ... }:
 let
   # Chat's videos (MS-221, `GPUI/src/video.rs`): GstPlay (in gst-plugins-bad) plays them, with the
@@ -19,7 +19,7 @@ let
 in
 {
   packages = with pkgs; [
-    fontconfig glib gtk3 flutter pkg-config cmake ninja python3 rustPlatform.bindgenHook
+    fontconfig glib gtk3 gtk4 flutter pkg-config cmake ninja python3 rustPlatform.bindgenHook
   ] ++ gpuiLibraries;
   env.LD_LIBRARY_PATH = lib.makeLibraryPath gpuiLibraries;
   # Where GStreamer finds its plugins: NixOS has no global plugin folder, so without this GstPlay
