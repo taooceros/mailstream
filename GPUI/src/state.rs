@@ -1650,6 +1650,7 @@ mod paging_tests {
             category: Some(Category::People),
             waiting: false,
             labels: Vec::new(),
+            categorizing: false,
             started: false,
             tag: String::new(),
             title: id.into(),

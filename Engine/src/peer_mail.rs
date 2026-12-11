@@ -166,6 +166,9 @@ pub struct PeerMail {
     received: OnceCell<Mutex<SyncMail>>,
     /// Called when an admitted peer reports a provider-side change for an account signed in here.
     on_change: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Signaled once startup peer-sync readiness settles (first peer connected, or sync off/empty).
+    startup_ready: std::sync::atomic::AtomicBool,
+    startup_notify: tokio::sync::Notify,
 }
 
 impl PeerMail {
@@ -179,6 +182,8 @@ impl PeerMail {
             removed: Mutex::new(None),
             received: OnceCell::new(),
             on_change: Mutex::new(None),
+            startup_ready: std::sync::atomic::AtomicBool::new(false),
+            startup_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -186,6 +191,27 @@ impl PeerMail {
     /// signed-in account (MS-444).
     pub fn on_change(&self, handler: impl Fn(&str) + Send + Sync + 'static) {
         *self.on_change.lock().expect("peer mail on_change") = Some(Arc::new(handler));
+    }
+    /// Marks startup peer readiness done so `wait_startup` returns immediately.
+    pub(crate) fn mark_startup_ready(&self) {
+        if !self.startup_ready.swap(true, std::sync::atomic::Ordering::Release) {
+            self.startup_notify.notify_waiters();
+        }
+    }
+
+    /// Waits briefly at startup for device sync to connect to at least one admitted peer before
+    /// fetching remote mail, so bodies can come from LAN/sync peers instead of the provider.
+    pub(crate) async fn wait_startup(&self, max_wait: Duration) {
+        if self.startup_ready.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let notified = self.startup_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.startup_ready.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(max_wait, notified).await;
     }
 
     /// Nudges online admitted peers to refresh `account` from the provider, coalesced briefly so
@@ -632,10 +658,20 @@ impl Service for PeerMail {
         // finds them connected.
         client.failed.clear();
         drop(client);
+        let members = link.members();
+        if members.is_empty() {
+            self.mark_startup_ready();
+            return;
+        }
         let Some(this) = self.this.upgrade() else { return };
         tokio::spawn(async move {
-            let dials = link.members().into_iter().map(|id| this.peer(&link, id, true));
-            futures::future::join_all(dials).await;
+            let mut dials: FuturesUnordered<_> = members.into_iter().map(|id| this.peer(&link, id, true)).collect();
+            while let Some(connected) = dials.next().await {
+                if connected.is_some() {
+                    this.mark_startup_ready();
+                }
+            }
+            this.mark_startup_ready();
         });
     }
 }

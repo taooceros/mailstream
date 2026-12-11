@@ -52,6 +52,11 @@ pub struct Conversation {
     /// Waits on the user's reply or action.
     pub waiting: bool,
     pub labels: Vec<String>,
+    /// True while AI tagging is enabled and this conversation has no AI, manual, or server-synced
+    /// tag yet (its `category`, if any, is only a provisional provider hint).
+    #[serde(default)]
+    #[uniffi(default = false)]
+    pub categorizing: bool,
     /// In the inbox only as a conversation the user started that nobody has answered yet (their
     /// sent mail alone): Archive takes it out of the inbox.
     #[serde(default)]

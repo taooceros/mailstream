@@ -584,6 +584,9 @@ impl Engine {
                 device_sync::BACKGROUND_SUSPEND_DELAY,
             )
         });
+        if device_sync.is_none() {
+            mail.peer_mail().mark_startup_ready();
+        }
         let bridge_sync = device_sync.as_ref().map(Arc::downgrade);
         let (reschedule, chat_interval) = (Arc::downgrade(&polling), Arc::downgrade(&chat));
         events.listen(move |event| {

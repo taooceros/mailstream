@@ -354,3 +354,21 @@ fn reports_status() {
     drop(engine);
     cleanup(&config);
 }
+
+#[test]
+fn server_tag_is_recognized_immediately_without_waiting_for_pass() {
+    let counters =
+        Arc::new(GmailCounters { tokens: AtomicUsize::new(0), labels: AtomicUsize::new(0), listings: AtomicUsize::new(0) });
+    let server = gmail_server(counters);
+    let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
+    wait_until("mailboxes", || call(&engine, "status", json!({})).unwrap()["accounts"][0]["mailboxesLoaded"] == json!(true));
+
+    // Default fake Gmail mail has no Mailstream label: while AI tagging is enabled and hasn't
+    // run, it reports `categorizing: true` instead of claiming a final People tag.
+    let list = call(&engine, "mail.list", json!({})).unwrap();
+    let convs = list["conversations"].as_array().unwrap();
+    assert!(!convs.is_empty());
+    assert!(convs.iter().all(|c| c["categorizing"] == json!(true)));
+    drop(engine);
+    cleanup(&config);
+}

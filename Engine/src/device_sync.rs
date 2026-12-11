@@ -470,10 +470,23 @@ impl DeviceSync {
                             self.cloud_wake.notify_one();
                             continue;
                         }
-                        Err(PeerSyncError::Busy) => RETRY_BUSY,
-                        Err(_) => RETRY_FAILED,
+                        Err(PeerSyncError::Busy) => {
+                            if let Some(mail) = &self.mail {
+                                mail.mark_startup_ready();
+                            }
+                            RETRY_BUSY
+                        }
+                        Err(_) => {
+                            if let Some(mail) = &self.mail {
+                                mail.mark_startup_ready();
+                            }
+                            RETRY_FAILED
+                        }
                     }
                 } else {
+                    if let Some(mail) = &self.mail {
+                        mail.mark_startup_ready();
+                    }
                     IDLE_CHECK
                 };
                 tokio::select! {

@@ -232,6 +232,51 @@ fn role_query_name(role: MailboxRole) -> &'static str {
 }
 
 /// Virtualized row in the main conversation list.
+/// Smart Inbox collapsible bundle target: either a service category or newly arrived mail
+/// waiting for AI categorization (MS-497).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SmartBundle {
+    Category(Category),
+    Categorizing,
+}
+
+impl SmartBundle {
+    pub fn key(self) -> String {
+        match self {
+            Self::Category(cat) => format!("bundle:{cat:?}"),
+            Self::Categorizing => "bundle:Categorizing".to_owned(),
+        }
+    }
+
+    pub fn parse_key(key: &str) -> Option<Self> {
+        match key {
+            "bundle:Notification" => Some(Self::Category(Category::Notification)),
+            "bundle:Newsletter" => Some(Self::Category(Category::Newsletter)),
+            "bundle:Invitation" => Some(Self::Category(Category::Invitation)),
+            "bundle:People" => Some(Self::Category(Category::People)),
+            "bundle:Categorizing" => Some(Self::Categorizing),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Category(cat) => engine::category_label(cat),
+            Self::Categorizing => "Categorizing",
+        }
+    }
+
+    pub fn matches(self, c: &Conversation) -> bool {
+        if c.waiting {
+            return false;
+        }
+        match self {
+            Self::Categorizing => c.categorizing,
+            Self::Category(cat) => !c.categorizing && c.bundle() == Some(cat),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MailListRow {
     SectionHeader {
@@ -241,7 +286,7 @@ pub enum MailListRow {
         waiting: bool,
     },
     Bundle {
-        category: Category,
+        bundle: SmartBundle,
         count: usize,
         unread: usize,
         senders: String,
@@ -254,7 +299,7 @@ impl MailListRow {
     pub fn key(&self) -> String {
         match self {
             Self::SectionHeader { key, .. } => format!("hdr:{key}"),
-            Self::Bundle { category, .. } => format!("bundle:{category:?}"),
+            Self::Bundle { bundle, .. } => bundle.key(),
             Self::Conversation(c) => format!("conv:{}", c.id),
         }
     }
@@ -365,7 +410,7 @@ pub struct AppStore {
     pub previous_section: Signal<Section>,
     pub sidebar_open: Signal<bool>,
     pub mailbox: Signal<MailboxTarget>,
-    pub open_bundle: Signal<Option<Category>>,
+    pub open_bundle: Signal<Option<SmartBundle>>,
 
     pub accounts: Signal<Vec<Account>>,
     pub mailboxes: Signal<HashMap<String, Vec<Mailbox>>>,
@@ -792,10 +837,8 @@ pub fn view_row_count(view: PagedView) -> usize {
             build_mail_rows_from(&list, !search_active && target.is_inbox()).len()
         }
         PagedView::Bundle => match s.open_bundle.get_untracked() {
-            Some(cat) => s.conversations.with_untracked(|list| {
-                list.iter()
-                    .filter(|c| !c.waiting && c.bundle() == Some(cat))
-                    .count()
+            Some(bundle) => s.conversations.with_untracked(|list| {
+                list.iter().filter(|c| bundle.matches(c)).count()
             }),
             None => 0,
         },
@@ -931,8 +974,8 @@ pub fn select_mailbox(target: MailboxTarget) {
     });
     load_mail_list(false);
 }
-pub fn open_bundle(category: Category) {
-    store().open_bundle.set(Some(category));
+pub fn open_bundle(bundle: SmartBundle) {
+    store().open_bundle.set(Some(bundle));
 }
 
 pub fn close_bundle() {
@@ -963,6 +1006,7 @@ pub fn build_mail_rows_from(list: &[Conversation], smart_inbox: bool) -> Vec<Mai
 
     if smart_inbox {
         let mut waiting: Vec<Conversation> = Vec::new();
+        let mut categorizing: Vec<&Conversation> = Vec::new();
         let mut bundle_order: Vec<Category> = Vec::new();
         let mut bundle_members: HashMap<Category, Vec<&Conversation>> = HashMap::new();
         let mut people: Vec<Conversation> = Vec::new();
@@ -970,6 +1014,10 @@ pub fn build_mail_rows_from(list: &[Conversation], smart_inbox: bool) -> Vec<Mai
         for c in list {
             if c.waiting {
                 waiting.push(c.clone());
+                continue;
+            }
+            if c.categorizing {
+                categorizing.push(c);
                 continue;
             }
             if let Some(cat) = c.bundle() {
@@ -995,15 +1043,7 @@ pub fn build_mail_rows_from(list: &[Conversation], smart_inbox: bool) -> Vec<Mai
             }
         }
 
-        // Group service categories (Notification, Newsletter, Invitation) newest-bundle-first.
-        let mut bundle_rows = Vec::new();
-        for cat in bundle_order {
-            let Some(matching) = bundle_members.get(&cat) else {
-                continue;
-            };
-            if matching.is_empty() {
-                continue;
-            }
+        let make_bundle_row = |bundle: SmartBundle, matching: &[&Conversation]| -> MailListRow {
             let unread = matching.iter().filter(|c| c.unread).count();
             let mut seen_senders: Vec<String> = Vec::new();
             for c in matching {
@@ -1016,13 +1056,29 @@ pub fn build_mail_rows_from(list: &[Conversation], smart_inbox: bool) -> Vec<Mai
                 .first()
                 .map(|c| c.when.clone())
                 .unwrap_or_default();
-            bundle_rows.push(MailListRow::Bundle {
-                category: cat,
+            MailListRow::Bundle {
+                bundle,
                 count: matching.len(),
                 unread,
                 senders: seen_senders.join(", "),
                 latest_when,
-            });
+            }
+        };
+
+        // Newly arrived untagged mail folds into Categorizing first, then service categories
+        // (Notification, Newsletter, Invitation) newest-bundle-first.
+        let mut bundle_rows = Vec::new();
+        if !categorizing.is_empty() {
+            bundle_rows.push(make_bundle_row(SmartBundle::Categorizing, &categorizing));
+        }
+        for cat in bundle_order {
+            let Some(matching) = bundle_members.get(&cat) else {
+                continue;
+            };
+            if matching.is_empty() {
+                continue;
+            }
+            bundle_rows.push(make_bundle_row(SmartBundle::Category(cat), matching));
         }
 
         if !bundle_rows.is_empty() {
@@ -1079,12 +1135,12 @@ fn append_date_grouped(rows: &mut Vec<MailListRow>, list: &[Conversation]) {
 }
 
 /// Conversations inside the currently open Smart Bundle layer (excludes Waiting items, matching GPUI).
-pub fn bundle_conversations(category: Category) -> Vec<Conversation> {
+pub fn bundle_conversations(bundle: SmartBundle) -> Vec<Conversation> {
     store()
         .conversations
         .get()
         .into_iter()
-        .filter(|c| !c.waiting && c.bundle() == Some(category))
+        .filter(|c| bundle.matches(c))
         .collect()
 }
 
@@ -2806,6 +2862,7 @@ mod tests {
             category,
             waiting,
             labels: Vec::new(),
+            categorizing: false,
             started: false,
             tag: String::new(),
             title: format!("Subject {id}"),
@@ -2897,7 +2954,7 @@ mod tests {
         assert_eq!(conv_ids, vec!["w1", "p1", "u1"]);
         let notif_bundle = rows.iter().find_map(|r| match r {
             MailListRow::Bundle {
-                category: Category::Notification,
+                bundle: SmartBundle::Category(Category::Notification),
                 count,
                 ..
             } => Some(*count),
@@ -2907,6 +2964,43 @@ mod tests {
             notif_bundle,
             Some(1),
             "waiting notification stays in Waiting on you and is not duplicated in bundle"
+        );
+    }
+
+    #[test]
+    fn smart_inbox_folds_categorizing_conversations_into_bundle() {
+        let mut pending_people = fake_conv("c1", "2026-12-09T12:00:00Z", "Today", Some(Category::People), false);
+        pending_people.categorizing = true;
+        let mut pending_none = fake_conv("c2", "2026-12-09T11:30:00Z", "Today", None, false);
+        pending_none.categorizing = true;
+        let tagged_people = fake_conv("p1", "2026-12-09T10:00:00Z", "Today", Some(Category::People), false);
+        let tagged_notif = fake_conv("n1", "2026-12-09T09:00:00Z", "Today", Some(Category::Notification), false);
+
+        let convs = vec![pending_people, pending_none, tagged_people, tagged_notif];
+        let rows = build_mail_rows_from(&convs, true);
+
+        let conv_ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                MailListRow::Conversation(c) => Some(c.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conv_ids, vec!["p1"], "pending mail must not flood the main People list");
+
+        let bundles: Vec<(SmartBundle, usize)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                MailListRow::Bundle { bundle, count, .. } => Some((*bundle, *count)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bundles,
+            vec![
+                (SmartBundle::Categorizing, 2),
+                (SmartBundle::Category(Category::Notification), 1),
+            ]
         );
     }
 

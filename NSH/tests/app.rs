@@ -1490,6 +1490,7 @@ fn mail_list_scroll_bottom_pagination_and_updates_preserve_scroll_position() {
             category,
             waiting: false,
             labels: Vec::new(),
+            categorizing: false,
             started: false,
             tag: String::new(),
             title: format!("Thread {prefix} #{idx:03}"),

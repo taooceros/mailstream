@@ -339,8 +339,9 @@ impl Tagging {
     }
 
     /// The conversation's tag while tagging is on, with `to_respond` false once the ask lapsed:
-    /// the tagger's verdict or the user's (`kept`), never the provisional one, so what acts on
-    /// mail (auto-read) goes by these alone.
+    /// the tagger's verdict, the user's (`kept`), or a Mailstream tag already synced on the
+    /// server (`tagsync`), never the provisional provider guess, so what acts on mail (auto-read,
+    /// Smart Inbox curation) goes by real tags alone.
     pub fn tag_for(&self, conversation: &Conversation) -> Option<ConversationTag> {
         self.lookup(conversation, false)
     }
@@ -356,13 +357,18 @@ impl Tagging {
         if !state.enabled {
             return None;
         }
-        let Some(mut tag) = kept(&state.tags, conversation, &key(conversation)) else {
-            drop(state);
-            return if stand_in { provisional(conversation) } else { None };
-        };
+        let kept = kept(&state.tags, conversation, &key(conversation));
         drop(state);
-        tag.to_respond = tag.is_waiting(now());
-        Some(tag)
+        if let Some(mut tag) = kept {
+            tag.to_respond = tag.is_waiting(now());
+            return Some(tag);
+        }
+        if !self.local_only_accounts().contains(&conversation.account.to_lowercase())
+            && let Step::Adopt(tag) = tagsync::reconcile(None, &conversation.latest().envelope.tags, now(), true)
+        {
+            return Some(tag);
+        }
+        if stand_in { provisional(conversation) } else { None }
     }
 
     // MARK: - Settings

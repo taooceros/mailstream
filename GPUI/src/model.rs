@@ -432,6 +432,7 @@ mod tests {
             category: None,
             waiting: false,
             labels: vec![],
+            categorizing: false,
             started: true,
             tag: String::new(),
             title: String::new(),

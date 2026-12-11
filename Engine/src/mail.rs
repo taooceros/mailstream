@@ -458,6 +458,7 @@ impl Mail {
         let names: Vec<String> = restored.iter().map(|account| account.name.clone()).collect();
         self.load_cached_mailboxes(&names).await;
         let _ = self.cache_loaded.send(true);
+        self.contents.peers().wait_startup(std::time::Duration::from_secs(2)).await;
         let held = Self::default_keys(&self.state());
         self.clone().refresh_keys(held.clone());
         self.connect(names, held.into_iter().collect()).await;
@@ -1965,7 +1966,10 @@ impl Mail {
         let mut roles: Vec<MailboxRole> = conversation.messages.iter().map(|message| message.role).collect();
         roles.sort_by_key(|role| role.as_str());
         roles.dedup();
-        let tag = self.tag(conversation);
+        let real_tag = self.tagging.tag_for(conversation);
+        let tag = real_tag.clone().or_else(|| self.tag(conversation));
+        let started = started::is_started(conversation, primary);
+        let categorizing = self.tagging.is_enabled() && real_tag.is_none() && !started;
         answers::Conversation {
             id: conversation.id.clone(),
             account: conversation.account.clone(),
@@ -1984,7 +1988,8 @@ impl Mail {
             category: tag.as_ref().map(|tag| tag.category),
             waiting: tag.as_ref().is_some_and(|tag| tag.to_respond),
             labels: tag.map(|tag| tag.labels).unwrap_or_default(),
-            started: started::is_started(conversation, primary),
+            categorizing,
+            started,
             tag: String::new(),
             title: String::new(),
             when: String::new(),

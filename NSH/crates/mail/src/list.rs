@@ -15,7 +15,7 @@ use nsh_core::prelude::*;
 use mailstream_nsh_core::design::{
     Colors, account_color, card_shadow, icon, icon_button, icons, island_shadow, tag_chip, tonal,
 };
-use mailstream_nsh_core::engine::{self, Category, Conversation, SettingEntry, SettingValue};
+use mailstream_nsh_core::engine::{self, Conversation, SettingEntry, SettingValue};
 use mailstream_nsh_core::store::{self, MailListRow, MailboxTarget};
 use mailstream_nsh_core::swipe;
 use mailstream_nsh_core::{avatars, glass, tags};
@@ -62,7 +62,7 @@ fn list_width_shares() -> WidthShares {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectionScope {
     mailbox: MailboxTarget,
-    bundle: Option<Category>,
+    bundle: Option<store::SmartBundle>,
     search_active: bool,
 }
 
@@ -179,18 +179,12 @@ fn is_bundle_key(id: &str) -> bool {
     id.starts_with("bundle:")
 }
 
-fn bundle_key(category: Category) -> String {
-    format!("bundle:{category:?}")
+fn bundle_key(bundle: store::SmartBundle) -> String {
+    bundle.key()
 }
 
-fn parse_bundle_key(key: &str) -> Option<Category> {
-    match key {
-        "bundle:Notification" => Some(Category::Notification),
-        "bundle:Newsletter" => Some(Category::Newsletter),
-        "bundle:Invitation" => Some(Category::Invitation),
-        "bundle:People" => Some(Category::People),
-        _ => None,
-    }
+fn parse_bundle_key(key: &str) -> Option<store::SmartBundle> {
+    store::SmartBundle::parse_key(key)
 }
 
 #[derive(Clone)]
@@ -227,10 +221,10 @@ fn ui_state() -> ListUiState {
 /// Visible selectable conversation IDs in order for the active list or open Smart Bundle.
 fn visible_conversation_ids() -> Vec<String> {
     let s = store::store();
-    if let Some(cat) = s.open_bundle.get_untracked() {
+    if let Some(bundle) = s.open_bundle.get_untracked() {
         return s.conversations.with_untracked(|list| {
             list.iter()
-                .filter(|c| !c.waiting && c.bundle() == Some(cat))
+                .filter(|c| bundle.matches(c))
                 .map(|c| c.id.clone())
                 .collect()
         });
@@ -247,10 +241,10 @@ fn visible_conversation_ids() -> Vec<String> {
 /// All navigable row keys in order (bundles + conversations) for `j`/`k` keyboard navigation.
 fn navigable_row_ids() -> Vec<String> {
     let s = store::store();
-    if let Some(cat) = s.open_bundle.get_untracked() {
+    if let Some(bundle) = s.open_bundle.get_untracked() {
         return s.conversations.with_untracked(|list| {
             list.iter()
-                .filter(|c| !c.waiting && c.bundle() == Some(cat))
+                .filter(|c| bundle.matches(c))
                 .map(|c| c.id.clone())
                 .collect()
         });
@@ -258,7 +252,7 @@ fn navigable_row_ids() -> Vec<String> {
     store::build_mail_rows()
         .into_iter()
         .filter_map(|row| match row {
-            MailListRow::Bundle { category, .. } => Some(bundle_key(category)),
+            MailListRow::Bundle { bundle, .. } => Some(bundle_key(bundle)),
             MailListRow::Conversation(c) => Some(c.id),
             MailListRow::SectionHeader { .. } => None,
         })
@@ -309,11 +303,11 @@ pub fn selected_ids() -> Vec<String> {
 fn selected_ids_tracked() -> Vec<String> {
     let scope = current_scope_tracked();
     let s = store::store();
-    let visible: Vec<String> = if let Some(cat) = s.open_bundle.get() {
+    let visible: Vec<String> = if let Some(bundle) = s.open_bundle.get() {
         s.conversations
             .get()
             .into_iter()
-            .filter(|c| !c.waiting && c.bundle() == Some(cat))
+            .filter(|c| bundle.matches(c))
             .map(|c| c.id)
             .collect()
     } else {
@@ -618,12 +612,18 @@ pub fn split_handle(mail_width_fn: impl Fn() -> f32 + Copy + 'static) -> View {
 }
 
 
-fn bundle_icon(category: Category) -> &'static str {
-    tags::category_icon(category)
+fn bundle_icon(bundle: store::SmartBundle) -> &'static str {
+    match bundle {
+        store::SmartBundle::Category(category) => tags::category_icon(category),
+        store::SmartBundle::Categorizing => icons::SCHEDULE,
+    }
 }
 
-fn bundle_accent(category: Category) -> AdaptiveColor {
-    tags::category_accent(category)
+fn bundle_accent(bundle: store::SmartBundle) -> AdaptiveColor {
+    match bundle {
+        store::SmartBundle::Category(category) => tags::category_accent(category),
+        store::SmartBundle::Categorizing => Colors::muted(),
+    }
 }
 
 /// Main mail list island (full window height, with Smart Bundle overlay layer above it).
@@ -1330,12 +1330,12 @@ fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement
                             ..
                         }) => section_header_row(title, count, waiting).into_element(),
                         Some(MailListRow::Bundle {
-                            category,
+                            bundle,
                             count,
                             unread,
                             senders,
                             latest_when,
-                        }) => bundle_row(category, count, unread, senders, latest_when, rule)
+                        }) => bundle_row(bundle, count, unread, senders, latest_when, rule)
                             .into_element(),
                         Some(MailListRow::Conversation(c)) => {
                             if !s.search_active.get() && s.open_bundle.get().is_none() {
@@ -1494,13 +1494,13 @@ fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement
                 let idx = at.index();
                 rows.with(|list| match list.get(idx) {
                     Some(MailListRow::Bundle {
-                        category,
+                        bundle,
                         count,
                         unread,
                         senders,
                         latest_when,
                     }) => Some((
-                        *category,
+                        *bundle,
                         *count,
                         *unread,
                         senders.clone(),
@@ -1513,9 +1513,9 @@ fn mail_row_cell(rows: Memo<Vec<MailListRow>>, at: Position) -> impl IntoElement
                 view()
                     .child(dynamic(move || {
                         data.get().map(
-                            |(category, count, unread, senders, latest_when)| {
+                            |(bundle, count, unread, senders, latest_when)| {
                                 bundle_row(
-                                    category,
+                                    bundle,
                                     count,
                                     unread,
                                     senders,
@@ -2187,7 +2187,7 @@ fn section_header_row(title: String, count: usize, waiting: bool) -> View {
 }
 
 fn bundle_row(
-    category: Category,
+    bundle: store::SmartBundle,
     count: usize,
     unread: usize,
     senders: String,
@@ -2196,9 +2196,9 @@ fn bundle_row(
 ) -> View {
     let st = ui_state();
     let touch = mailstream_nsh_core::layout::is_touch_compact();
-    let accent = bundle_accent(category);
-    let label = engine::category_label(category);
-    let bkey = bundle_key(category);
+    let accent = bundle_accent(bundle);
+    let label = bundle.label();
+    let bkey = bundle_key(bundle);
     let bkey_bg = bkey.clone();
     let bkey_border = bkey.clone();
     let badge_sz = if touch { 42.0 } else { 34.0 };
@@ -2232,7 +2232,7 @@ fn bundle_row(
         .active(|st| st.bg(Colors::pressed()))
         .on_press(move || {
             ui_state().focused_id.set(Some(bkey.clone()));
-            store::open_bundle(category);
+            store::open_bundle(bundle);
         })
         .child(
             view()
@@ -2247,7 +2247,7 @@ fn bundle_row(
                 .justify_center()
                 .flex_shrink_0()
                 .child(icon(
-                    bundle_icon(category),
+                    bundle_icon(bundle),
                     if touch { 20.0 } else { 17.0 },
                     accent,
                 )),
@@ -3043,10 +3043,10 @@ fn mini_action(
 }
 
 /// Layered Smart Bundle view floating directly above the inbox list while preserving the list beneath.
-fn bundle_layer(category: Category) -> View {
-    let items = computed(move || store::bundle_conversations(category));
-    let label = engine::category_label(category);
-    let accent = bundle_accent(category);
+fn bundle_layer(bundle: store::SmartBundle) -> View {
+    let items = computed(move || store::bundle_conversations(bundle));
+    let label = bundle.label();
+    let accent = bundle_accent(bundle);
 
     swipe::swipe_back_page(
         "bundle-swipe",
@@ -3101,7 +3101,7 @@ fn bundle_layer(category: Category) -> View {
                                         ),
                                 )
                                 .child(icon(
-                                    bundle_icon(category),
+                                    bundle_icon(bundle),
                                     if touch { 19.0 } else { 16.0 },
                                     accent,
                                 ))
