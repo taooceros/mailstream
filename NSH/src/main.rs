@@ -1,3 +1,5 @@
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 //! Native desktop runner for `mailstream-nsh` (`cargo run -p mailstream-nsh`).
 //!
 //! Flags:
