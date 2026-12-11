@@ -401,8 +401,178 @@ pub fn shell() -> impl IntoElement {
         .child(compose::compose_overlay())
         // Floating Toast banner with Undo
         .child(toast_banner())
+        // Floating Performance Monitor HUD on Windows (macOS uses nsh-platform-macos native HUD)
+        .child(windows_perf_hud())
 }
 
+
+#[cfg(not(target_os = "windows"))]
+fn windows_perf_hud() -> impl IntoElement {
+    view()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_perf_hud() -> impl IntoElement {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    #[derive(Clone, Default, PartialEq)]
+    struct PerfStats {
+        fps: f32,
+        p50_ms: f32,
+        p99_ms: f32,
+        over_pct: f32,
+        samples: usize,
+    }
+
+    struct Sampler {
+        running: bool,
+        last_frame: Option<Instant>,
+        window_start: Instant,
+        gaps_ms: Vec<f32>,
+    }
+
+    let s = store::store();
+    let stats = signal(PerfStats::default());
+    let expanded = signal(true);
+    let sampler = Rc::new(RefCell::new(Sampler {
+        running: false,
+        last_frame: None,
+        window_start: Instant::now(),
+        gaps_ms: Vec::with_capacity(180),
+    }));
+
+    fn tick(sampler: Rc<RefCell<Sampler>>, stats: Signal<PerfStats>) {
+        request_animation_frame(move |_| {
+            if !store::store().fps_on.get_untracked() {
+                let mut sm = sampler.borrow_mut();
+                sm.running = false;
+                sm.last_frame = None;
+                sm.gaps_ms.clear();
+                return;
+            }
+            let now = Instant::now();
+            let publish = {
+                let mut sm = sampler.borrow_mut();
+                if let Some(prev) = sm.last_frame {
+                    let dt = (now - prev).as_secs_f32() * 1000.0;
+                    if dt > 0.1 && dt < 2000.0 {
+                        sm.gaps_ms.push(dt);
+                    }
+                }
+                sm.last_frame = Some(now);
+                let elapsed = (now - sm.window_start).as_secs_f32();
+                if elapsed >= 0.5 && !sm.gaps_ms.is_empty() {
+                    let mut sorted = sm.gaps_ms.clone();
+                    sorted.sort_by(|a, b| a.total_cmp(b));
+                    let n = sorted.len();
+                    let p50 = sorted[n / 2];
+                    let p99 = sorted[((n - 1) * 99) / 100];
+                    let over = sorted.iter().filter(|&&g| g > 16.7).count();
+                    let out = PerfStats {
+                        fps: n as f32 / elapsed,
+                        p50_ms: p50,
+                        p99_ms: p99,
+                        over_pct: (over as f32 / n as f32) * 100.0,
+                        samples: n,
+                    };
+                    sm.gaps_ms.clear();
+                    sm.window_start = now;
+                    Some(out)
+                } else {
+                    None
+                }
+            };
+            if let Some(out) = publish {
+                stats.set(out);
+            }
+            tick(sampler, stats);
+        });
+    }
+
+    let sampler_eff = sampler.clone();
+    effect(move || {
+        if s.fps_on.get() {
+            let should_start = {
+                let mut sm = sampler_eff.borrow_mut();
+                if !sm.running {
+                    sm.running = true;
+                    sm.last_frame = None;
+                    sm.window_start = Instant::now();
+                    sm.gaps_ms.clear();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_start {
+                tick(sampler_eff.clone(), stats);
+            }
+        }
+    });
+
+    view()
+        .absolute()
+        .top(px(46.0))
+        .right(px(16.0))
+        .child(dynamic(move || {
+            if !s.fps_on.get() {
+                return None;
+            }
+            let st = stats.get();
+            let is_exp = expanded.get();
+            let summary = if st.samples == 0 {
+                "FPS --".to_owned()
+            } else if is_exp {
+                format!(
+                    "{:.0} fps  ·  p50 {:.1}ms  ·  p99 {:.1}ms  ·  >16ms {:.0}%",
+                    st.fps, st.p50_ms, st.p99_ms, st.over_pct
+                )
+            } else {
+                format!("{:.0} fps", st.fps)
+            };
+            let dot_color = if st.samples == 0 {
+                Colors::muted()
+            } else if st.p99_ms <= 12.5 {
+                Colors::success()
+            } else if st.p99_ms <= 20.0 {
+                Colors::waiting()
+            } else {
+                Colors::danger()
+            };
+            Some(
+                view()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(999.0))
+                    .bg(Colors::toast())
+                    .border(px(1.0))
+                    .border_color(Colors::line())
+                    .shadow(popover_shadow())
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor(Cursor::Pointer)
+                    .test_id("windows-perf-hud")
+                    .on_press(move || expanded.update(|v| *v = !*v))
+                    .child(
+                        view()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        text(summary)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Colors::on_toast()),
+                    )
+                    .into_element(),
+            )
+        }))
+}
 fn mail_workspace() -> View {
     let s = store::store();
     let mail_width = move || {
