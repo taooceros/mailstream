@@ -89,6 +89,8 @@ use iroh::endpoint::{AfterHandshakeOutcome, BeforeConnectOutcome, Connection, En
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
 use iroh_blobs::api::Store as BlobStore;
+use iroh_blobs::Hash;
+use iroh_blobs::api::downloader::Shuffled;
 use iroh_blobs::api::blobs::BlobStatus;
 use iroh_blobs::store::GcConfig;
 use iroh_blobs::store::fs::FsStore;
@@ -395,6 +397,10 @@ struct SyncFile {
     /// (MS-380), or admitted the devices its older group listed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     admission: bool,
+    /// The device that admitted this one at its door (`import`), kept on disk until its own
+    /// admission entry is readable so a restart mid-sync does not shut it out (MS-491).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vouched: Option<String>,
 }
 
 impl SyncFile {
@@ -513,6 +519,8 @@ struct Inner {
     services: Vec<Arc<dyn Service>>,
     /// This, for the services' [`Link`]s.
     this: Weak<Inner>,
+    /// Serializes missing-blob recovery passes so rapid realigns don't duplicate downloads.
+    missing_download: tokio::sync::Mutex<()>,
 }
 
 /// The group this device is in, if any.
@@ -634,6 +642,7 @@ impl PeerSync {
                 invites,
                 services,
                 this: this.clone(),
+                missing_download: tokio::sync::Mutex::new(()),
             }
         });
         let sync = Self { watchers: watch_network(&inner, foreground), inner };
@@ -1087,7 +1096,7 @@ impl PeerSync {
         let doc = inner.docs.import_namespace(Capability::Read(namespace)).await.map_err(failed)?;
         let events = doc.subscribe().await.map_err(failed)?;
         doc.start_sync(peers).await.map_err(failed)?;
-        group.events = Some(follow(events, inner.changes.clone(), inner.gate.clone(), doc.clone()));
+        group.events = Some(follow(events, inner.changes.clone(), inner.gate.clone(), doc.clone(), inner.this.clone()));
         group.doc = Some(doc);
         Ok(())
     }
@@ -1118,7 +1127,7 @@ impl Inner {
             return Ok(());
         };
         let events = doc.subscribe().await.map_err(failed)?;
-        group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone()));
+        group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone(), self.this.clone()));
         self.describe(&doc).await?;
         if !group.file.admission && !self.legacy() {
             let me = self.endpoint().id();
@@ -1130,11 +1139,46 @@ impl Inner {
             group.file.write(&self.directory)?;
         }
         self.gate.load(&doc).await;
-        if !group.file.paused {
+        if !self.legacy() {
+            let mut vouched = group.file.vouched.as_deref().and_then(|s| EndpointId::from_str(s).ok());
+            if vouched.is_none() {
+                // Fall back to who admitted this device (`v1/admit/<me>.by`), which `import`
+                // wrote locally, so devices upgraded from before `sync.json` persisted `vouched`
+                // also recover without re-pairing (MS-491).
+                let me = self.endpoint().id();
+                if let Ok(found) = self.collect(&doc, Query::key_exact(format!("{ADMITTED}{me}")).build()).await {
+                    vouched = found
+                        .into_iter()
+                        .filter_map(|f| match f.record {
+                            Some(Record::Admitted(a)) if !a.removed => Some((a.at, a.by)),
+                            _ => None,
+                        })
+                        .max_by_key(|(at, _)| *at)
+                        .and_then(|(_, by)| EndpointId::from_str(&by).ok())
+                        .filter(|by| *by != me);
+                }
+            }
+            if let Some(by) = vouched {
+                if self.gate.allows(&by) {
+                    if group.file.vouched.take().is_some() {
+                        group.file.write(&self.directory).ok();
+                    }
+                } else {
+                    self.gate.vouch(doc.id(), by);
+                }
+            }
+        }
+        let active_doc = if !group.file.paused {
             let peers = self.peers(&doc).await;
             doc.start_sync(peers).await.map_err(failed)?;
-        }
+            Some(doc.clone())
+        } else {
+            None
+        };
         group.doc = Some(doc);
+        if let Some(doc) = active_doc {
+            self.spawn_missing_downloads(doc, Vec::new());
+        }
         Ok(())
     }
 
@@ -1152,9 +1196,10 @@ impl Inner {
             previous.leave().await.ok();
             self.docs.drop_doc(previous.id()).await.map_err(failed)?;
         }
-        group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone()));
+        group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone(), self.this.clone()));
         self.describe(&doc).await?;
         self.gate.load(&doc).await;
+        group.file.vouched = None;
         group.file.namespace = Some(doc.id().to_string());
         group.doc = Some(doc);
         group.file.write(&self.directory)
@@ -1185,14 +1230,18 @@ impl Inner {
 
     async fn realign(&self) {
         self.endpoint().network_change().await;
-        let group = self.group.lock().await;
-        let Some(doc) = group.doc.as_ref().filter(|_| !group.file.paused) else { return };
-        self.services_online();
-        // Failures wait for the next change or wake.
-        let peers = self.peers(doc).await;
-        if doc.start_sync(peers).await.is_ok() {
-            self.describe(doc).await.ok();
-        }
+        let doc = {
+            let group = self.group.lock().await;
+            let Some(doc) = group.doc.as_ref().filter(|_| !group.file.paused) else { return };
+            self.services_online();
+            // Failures wait for the next change or wake.
+            let peers = self.peers(doc).await;
+            if doc.start_sync(peers).await.is_ok() {
+                self.describe(doc).await.ok();
+            }
+            doc.clone()
+        };
+        self.spawn_missing_downloads(doc, Vec::new());
     }
 
     /// Tells the services sync is open, now on the current network.
@@ -1223,18 +1272,83 @@ impl Inner {
             self.gate.vouch(doc.id(), by);
             self.admit(&doc, me, by, false).await?;
             self.gate.add(doc.id(), me);
+            if group.file.vouched.as_deref() != Some(&by.to_string()) {
+                group.file.vouched = Some(by.to_string());
+                group.file.write(&self.directory)?;
+            }
         }
+        let mut extra_peers: Vec<EndpointId> = nodes.iter().map(|n| n.id).collect();
+        extra_peers.push(by);
         doc.start_sync(nodes).await.map_err(failed)?;
         drop(group);
         self.services_online();
+        self.spawn_missing_downloads(doc, extra_peers);
         Ok(())
     }
 
-    /// The other admitted devices of the group, by the descriptions they wrote; iroh-docs adds
-    /// the ones it synced with itself.
+    /// Re-downloads blobs for entries already in `doc` whose content is missing from `blobs`.
+    /// `iroh-docs` only queues downloads on `RemoteInsert` and forgets failures across restarts,
+    /// leaving `docs.redb` synced (`sent=0 recv=0`) while `read()` hides missing keys as pending
+    /// (MS-491). Admissions are fetched first so `gate.load` unlocks the rest of the group.
+    fn spawn_missing_downloads(&self, doc: Doc, extra_peers: Vec<EndpointId>) {
+        let Some(inner) = self.this.upgrade() else { return };
+        tokio::spawn(async move {
+            let Ok(_guard) = inner.missing_download.try_lock() else { return };
+            let (admit_hashes, other_hashes) = collect_missing_hashes(inner.blob_store(), &doc).await;
+            if admit_hashes.is_empty() && other_hashes.is_empty() {
+                return;
+            }
+            let me = inner.endpoint().id();
+            let candidate_peers = |inner: &Inner| {
+                let mut set = inner.gate.members();
+                set.extend(extra_peers.iter().copied());
+                set.remove(&me);
+                set.into_iter().collect::<Vec<_>>()
+            };
+            let downloader = inner.blobs.downloader(inner.endpoint());
+            let download_batch = |hashes: Vec<Hash>, peers: Vec<EndpointId>| {
+                let downloader = downloader.clone();
+                async move {
+                    if hashes.is_empty() || peers.is_empty() {
+                        return false;
+                    }
+                    let mut any = false;
+                    let mut tasks = futures::stream::iter(hashes.into_iter().map(|hash| {
+                        let downloader = downloader.clone();
+                        let peers = peers.clone();
+                        async move {
+                            tokio::time::timeout(
+                                Duration::from_secs(15),
+                                downloader.download(hash, Shuffled::new(peers)),
+                            )
+                            .await
+                            .is_ok_and(|res| res.is_ok())
+                        }
+                    }))
+                    .buffer_unordered(8);
+                    while let Some(ok) = tasks.next().await {
+                        any |= ok;
+                    }
+                    any
+                }
+            };
+            if download_batch(admit_hashes, candidate_peers(&inner)).await {
+                inner.gate.load(&doc).await;
+                inner.changes.send_modify(|count| *count += 1);
+            }
+            if download_batch(other_hashes, candidate_peers(&inner)).await {
+                inner.gate.load(&doc).await;
+                inner.changes.send_modify(|count| *count += 1);
+            }
+        });
+    }
+
+    /// The other admitted devices of the group, by the descriptions they wrote plus vouched/admitted
+    /// gate members; iroh-docs adds the ones it synced with itself.
     async fn peers(&self, doc: &Doc) -> Vec<EndpointAddr> {
         let me = self.endpoint().id();
-        let devices = listed(doc, DEVICE).await;
+        let mut devices = listed(doc, DEVICE).await;
+        devices.extend(self.gate.members());
         devices.into_iter().filter(|id| *id != me && self.gate.allows(id)).map(EndpointAddr::new).collect()
     }
 
@@ -1387,6 +1501,7 @@ fn follow<E: Send + 'static>(
     changes: watch::Sender<u64>,
     gate: Arc<Gate>,
     doc: Doc,
+    inner: Weak<Inner>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut events = pin!(events);
@@ -1404,6 +1519,11 @@ fn follow<E: Send + 'static>(
                 event
             {
                 changes.send_modify(|count| *count += 1);
+            } else if let Ok(LiveEvent::SyncFinished(sync)) = event
+                && sync.result.is_ok()
+                && let Some(inner) = inner.upgrade()
+            {
+                inner.spawn_missing_downloads(doc.clone(), vec![sync.peer]);
             }
         }
     })
@@ -1476,6 +1596,8 @@ struct GateState {
     /// The device that admitted this one at its door ([`Inner::import`]), let in before its own
     /// admission arrives: it dials this one as soon as it admitted it.
     vouched: BTreeSet<EndpointId>,
+    /// Devices explicitly removed from the group; `vouch` will not re-admit them on reopen.
+    removed: BTreeSet<EndpointId>,
     /// Lets every device in, as before MS-380 ([`Network::BeforeAdmission`]).
     #[cfg(test)]
     open: bool,
@@ -1562,6 +1684,7 @@ impl Gate {
         if state.namespace != Some(doc.id()) {
             state.vouched.clear();
             state.admitted.clear();
+            state.removed.clear();
         }
         let admitted = latest
             .iter()
@@ -1574,6 +1697,7 @@ impl Gate {
         state.vouched.retain(|id| !removed.contains(id));
         state.namespace = Some(doc.id());
         state.admitted = admitted;
+        state.removed = removed;
         drop(state);
         self.changed.notify_waiters();
     }
@@ -1591,7 +1715,7 @@ impl Gate {
     /// Lets in `id`, which admitted this device ([`GateState::vouched`]).
     fn vouch(&self, namespace: NamespaceId, id: EndpointId) {
         let mut state = self.state.write().expect("gate lock");
-        if state.namespace == Some(namespace) {
+        if state.namespace == Some(namespace) && !state.removed.contains(&id) {
             state.vouched.insert(id);
         }
         drop(state);
@@ -1795,6 +1919,31 @@ async fn collect(blobs: &BlobStore, doc: &Doc, query: impl Into<Query>) -> Resul
     }
     Ok(found)
 }
+/// Content hashes of `v1/` entries in `doc` that are not complete in `blobs`, split into
+/// `v1/admit/` hashes (fetched first to unlock the gate) and everything else.
+async fn collect_missing_hashes(blobs: &BlobStore, doc: &Doc) -> (Vec<Hash>, Vec<Hash>) {
+    let blobs = blobs.blobs();
+    let Ok(entries) = doc.get_many(Query::key_prefix(PREFIX).build()).await else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut entries = pin!(entries);
+    let mut admit = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    while let Some(Ok(entry)) = entries.next().await {
+        let hash = entry.content_hash();
+        if matches!(blobs.status(hash).await, Ok(BlobStatus::Complete { .. })) {
+            continue;
+        }
+        if entry.key().starts_with(ADMITTED.as_bytes()) {
+            admit.insert(hash);
+        } else {
+            other.insert(hash);
+        }
+    }
+    other.retain(|hash| !admit.contains(hash));
+    (admit.into_iter().collect(), other.into_iter().collect())
+}
+
 
 /// The latest time among `found`'s readable values; 0 for none.
 fn latest_at(found: &[Found]) -> u64 {

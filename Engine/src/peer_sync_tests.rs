@@ -409,3 +409,43 @@ fn sockets() -> usize {
         })
         .count()
 }
+
+/// Reopening a replica whose `docs.redb` already has remote entries while `blobs/` lost them
+/// (including `v1/admit/<issuer>`) must keep the issuer vouched and re-download the missing blobs
+/// instead of stalling forever with `sent=0 recv=0` (MS-491).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopen_recovers_missing_blobs_and_persists_vouched_issuer() {
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup = MemoryLookup::new();
+    let a = open(&folder_a, &lookup).await;
+    let b = open(&folder_b, &lookup).await;
+
+    a.create_group().await.unwrap();
+    assert!(a.set_trusted("alice@example.com", true, 1_000).await.unwrap());
+    assert!(a.set_setting("autoRead.days", json!(4), 1_000).await.unwrap());
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+    let id_a = a.status().await.endpoint_id;
+    until("B to get A's entries", &b, |snapshot| {
+        trusted(snapshot, "alice@example.com").is_some()
+            && snapshot.settings.contains_key("autoRead.days")
+            && snapshot.devices.contains_key(&id_a)
+    })
+    .await;
+    b.shutdown().await;
+
+    // Wipe B's blob store while keeping docs.redb and sync.json: every remote entry is now in
+    // docs.redb with a missing blob, including A's admission and device description.
+    std::fs::remove_dir_all(folder_b.support_directory.join("peer-sync").join("blobs")).unwrap();
+
+    let b = open(&folder_b, &lookup).await;
+    let recovered = until("B to recover missing blobs from A after reopen", &b, |snapshot| {
+        trusted(snapshot, "alice@example.com") == Some(Stamped { value: true, at: 1_000 })
+            && snapshot.settings.get("autoRead.days") == Some(&Stamped { value: json!(4), at: 1_000 })
+            && snapshot.devices.contains_key(&id_a)
+            && snapshot.admitted.contains_key(&id_a)
+    })
+    .await;
+    assert!(recovered.pending.is_empty(), "all missing blobs recovered: {recovered:#?}");
+    a.shutdown().await;
+    b.shutdown().await;
+}
