@@ -523,3 +523,69 @@ async fn tags_and_retag_epoch_sync_with_special_keys_and_reset_carryover() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// MS-505: `watch_network`'s foreground periodic reconcile automatically reconnects to a peer that
+/// became reachable later (without `realign()` or the peer pushing), and pauses while backgrounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreground_periodic_reconcile_reconnects_and_pauses_in_background() {
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup_a = MemoryLookup::new();
+    let (fg_tx, fg_rx) = tokio::sync::watch::channel(true);
+
+    let a = PeerSync::open_with_reconcile_interval(
+        &folder_a.support_directory,
+        Network::Loopback(lookup_a.clone()),
+        Some(fg_rx),
+        Duration::from_millis(250),
+    )
+    .await
+    .unwrap();
+    let b = open(&folder_b, &lookup_a).await;
+
+    a.create_group().await.unwrap();
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+    let b_id = b.loopback_addr().id;
+    let id_b = b.status().await.endpoint_id;
+    until("A sees B in group", &a, |snapshot| snapshot.devices.contains_key(&id_b)).await;
+    // Background A, restart B on an isolated lookup (so B cannot dial A on its own), and write
+    // a new entry on B. While A is backgrounded, periodic reconcile must stay paused.
+    let _ = fg_tx.send(false);
+    lookup_a.remove_endpoint_info(b_id);
+    b.shutdown().await;
+    let b = PeerSync::open_with_reconcile_interval(
+        &folder_b.support_directory,
+        Network::Loopback(MemoryLookup::new()),
+        None,
+        Duration::from_secs(3600),
+    )
+    .await
+    .unwrap();
+    lookup_a.set_endpoint_info(b.loopback_addr());
+    assert!(b.set_trusted("while-bg@example.com", true, 5_000).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        trusted(&a.snapshot().await.unwrap(), "while-bg@example.com"),
+        None,
+        "periodic reconcile must stay paused while backgrounded"
+    );
+
+    // Returning A to foreground resumes periodic reconcile and pulls B's entry automatically.
+    let _ = fg_tx.send(true);
+    until("A's periodic foreground reconcile pulls B's update after foreground return", &a, |snapshot| {
+        trusted(snapshot, "while-bg@example.com") == Some(Stamped { value: true, at: 5_000 })
+    })
+    .await;
+
+    // While A stays in foreground, B pauses (dropping gossip), writes a new entry, and resumes on
+    // its isolated lookup (unable to dial A): A's steady-state periodic tick pulls it on its own.
+    b.pause().await.unwrap();
+    assert!(b.set_trusted("steady-fg@example.com", true, 6_000).await.unwrap());
+    b.resume().await.unwrap();
+    until("A's steady-state periodic foreground tick pulls B's update", &a, |snapshot| {
+        trusted(snapshot, "steady-fg@example.com") == Some(Stamped { value: true, at: 6_000 })
+    })
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+}

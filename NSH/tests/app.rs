@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use nsh_core::element::px;
 use nsh_core::geometry::point;
-use nsh_core::platform::Os;
+use nsh_core::platform::{Lifecycle, Network, NetworkKind, Os};
 use nsh_core::prelude::Size;
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::{DragOptions, Headless};
@@ -2118,4 +2118,122 @@ fn compose_drag_reposition_and_resize() {
     app.press("id:compose-close").expect("close empty compose draft");
     app.wait_for_gone("id:compose-column", Duration::from_secs(2))
         .expect("compose closed");
+}
+
+#[test]
+fn mobile_and_desktop_lifecycle_bridge_updates_engine_foreground() {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_seed();
+
+    // Mobile (Android): Background pauses the engine, Active resumes it.
+    {
+        let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
+        cfg.viewport = Size {
+            width: px(412.0),
+            height: px(892.0),
+        };
+        cfg.environment.os = Os::Android;
+        cfg.environment.network = Network::new(NetworkKind::Wifi);
+        let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
+            .expect("mobile headless app starts");
+        app.wait_for("Waiting on you").expect("mobile inbox loads");
+        assert!(
+            mailstream_nsh::engine::engine().is_foreground(),
+            "engine starts in foreground"
+        );
+
+        app.set_environment("android-background", |e| {
+            e.lifecycle = Lifecycle::Background;
+        })
+        .expect("move mobile app to background");
+        assert!(
+            !mailstream_nsh::engine::engine().is_foreground(),
+            "mobile Background must call Engine::set_foreground(false)"
+        );
+
+        app.set_environment("android-active", |e| {
+            e.lifecycle = Lifecycle::Active;
+        })
+        .expect("resume mobile app to active");
+        assert!(
+            mailstream_nsh::engine::engine().is_foreground(),
+            "mobile Active return must call Engine::set_foreground(true)"
+        );
+
+        app.set_environment("android-cellular", |e| {
+            e.network = Network::new(NetworkKind::Cellular);
+        })
+        .expect("switch network Wifi -> Cellular");
+        app.set_environment("android-offline", |e| {
+            e.network = Network::new(NetworkKind::None);
+        })
+        .expect("drop offline");
+        app.set_environment("android-back-online", |e| {
+            e.network = Network::new(NetworkKind::Wifi);
+        })
+        .expect("recover network None -> Wifi");
+    }
+
+    // Desktop (macOS): occluded/hidden Background keeps the desktop engine foregrounded so Push,
+    // notifications, and iroh sync with mobile peers keep running; returning Active & wake succeed.
+    {
+        let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
+        cfg.viewport = Size {
+            width: px(1240.0),
+            height: px(800.0),
+        };
+        cfg.environment.os = Os::MacOs;
+        let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
+            .expect("desktop headless app starts");
+        app.wait_for("Waiting on you").expect("desktop inbox loads");
+
+        app.set_environment("macos-occluded", |e| {
+            e.lifecycle = Lifecycle::Background;
+        })
+        .expect("occlude desktop app");
+        assert!(
+            mailstream_nsh::engine::engine().is_foreground(),
+            "desktop occlusion must not pause the engine"
+        );
+
+        app.set_environment("macos-active", |e| {
+            e.lifecycle = Lifecycle::Active;
+        })
+        .expect("reactivate desktop app");
+        app.set_environment("macos-wake", |e| {
+            e.wake_count = e.wake_count.wrapping_add(1);
+        })
+        .expect("desktop wake from sleep");
+        assert!(mailstream_nsh::engine::engine().is_foreground());
+    }
+
+    drop(guard);
+}
+
+#[test]
+fn active_search_refreshes_after_engine_conversation_events() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("inbox loads");
+    app.type_text("id:search-input", "prototype")
+        .expect("enter search query");
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("search results show matching conversation");
+
+    // Archive the search hit via context menu (removes it optimistically), then Undo so the engine
+    // emits Event::Conversations: active search must silently refresh and show the restored hit.
+    app.right_click("Native Shell prototype review & Friday demo")
+        .expect("right-click search result");
+    app.choose_menu_item("Archive")
+        .expect("archive search result from context menu");
+    app.wait_for("Undo").expect("archive shows Undo toast");
+    app.wait_for_gone(
+        "Native Shell prototype review & Friday demo",
+        Duration::from_secs(2),
+    )
+    .expect("archived hit removed from active search results");
+    app.press("Undo").expect("press Undo");
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("Event::Conversations must refresh active search results after Undo");
 }

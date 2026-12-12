@@ -949,8 +949,9 @@ impl Mail {
         futures::future::join_all(reads).await;
     }
 
-    /// The default list's mailboxes fetched afresh, each account's on its own, and accounts whose
-    /// mailboxes never loaded tried again (`connect_account`).
+    /// The default list's mailboxes (plus any non-default mailbox currently viewed via
+    /// `active_keys`) fetched afresh, each account's on its own, and accounts whose mailboxes
+    /// never loaded tried again (`connect_account`).
     pub fn refresh(self: Arc<Self>) {
         let (keys, unloaded) = {
             let mut state = self.state();
@@ -963,7 +964,13 @@ impl Mail {
                 .map(|account| account.name.clone())
                 .filter(|name| state.mailboxes.get(name).is_none_or(Vec::is_empty) && !state.connecting.contains(name))
                 .collect();
-            (Self::default_keys(&state), unloaded)
+            let mut keys = Self::default_keys(&state);
+            for key in &state.active_keys {
+                if state.accounts.iter().any(|known| known.name == key.account) && !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+            (keys, unloaded)
         };
         for name in unloaded {
             let mail = self.clone();

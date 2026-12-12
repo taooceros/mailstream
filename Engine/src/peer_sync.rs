@@ -151,6 +151,9 @@ const DEVICE_KEY_CONTEXT: &[u8] = b"mailstream device sync credential key v1";
 const GC_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often to look whether the machine slept.
 const WAKE_CHECK: Duration = Duration::from_secs(10);
+/// How often a foreground device in an active multi-device group retries `start_sync` and
+/// missing-blob recovery so peers that slept or hit a transient drop catch up automatically (MS-505).
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a ticket waits for the relay, whose address it then carries.
 const ONLINE_WAIT: Duration = Duration::from_secs(5);
 
@@ -611,6 +614,26 @@ impl PeerSync {
         services: Vec<Arc<dyn Service>>,
         foreground: Option<watch::Receiver<bool>>,
     ) -> Result<Self> {
+        Self::open_with_options(support_directory, network, services, foreground, RECONCILE_INTERVAL).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_with_reconcile_interval(
+        support_directory: &Path,
+        network: Network,
+        foreground: Option<watch::Receiver<bool>>,
+        reconcile_interval: Duration,
+    ) -> Result<Self> {
+        Self::open_with_options(support_directory, network, Vec::new(), foreground, reconcile_interval).await
+    }
+
+    async fn open_with_options(
+        support_directory: &Path,
+        network: Network,
+        services: Vec<Arc<dyn Service>>,
+        foreground: Option<watch::Receiver<bool>>,
+        reconcile_interval: Duration,
+    ) -> Result<Self> {
         let directory = support_directory.join(FOLDER);
         std::fs::create_dir_all(directory.join("docs")).map_err(failed)?;
         std::fs::create_dir_all(directory.join("blobs")).map_err(failed)?;
@@ -696,7 +719,7 @@ impl PeerSync {
                 parsed_tags: StdMutex::new(HashMap::new()),
             }
         });
-        let sync = Self { watchers: watch_network(&inner, foreground), inner };
+        let sync = Self { watchers: watch_network(&inner, foreground, reconcile_interval), inner };
         #[cfg(test)]
         if let Network::Loopback(lookup) | Network::BeforeAdmission(lookup) = network {
             lookup.add_endpoint_info(sync.loopback_addr());
@@ -1385,6 +1408,23 @@ impl Inner {
         self.spawn_missing_downloads(doc, Vec::new());
     }
 
+    /// Lightweight foreground catch-up (MS-505): reconciles with admitted peers and fetches any
+    /// missing blobs without resetting active QUIC/relay sockets (`network_change`) or rewriting
+    /// `v1/meta/device/`. Skips work when not in a group, paused, or alone in the group.
+    async fn reconcile_peers(&self) {
+        let doc = {
+            let group = self.group.lock().await;
+            let Some(doc) = group.doc.as_ref().filter(|_| !group.file.paused) else { return };
+            let peers = self.peers(doc).await;
+            if peers.is_empty() {
+                return;
+            }
+            let _ = doc.start_sync(peers).await;
+            doc.clone()
+        };
+        self.spawn_missing_downloads(doc, Vec::new());
+    }
+
     /// Tells the services sync is open, now on the current network.
     fn services_online(&self) {
         for service in &self.services {
@@ -1791,8 +1831,14 @@ fn follow<E: Send + 'static>(
     })
 }
 
-/// Realigns after each network change and wake while `inner` lives.
-fn watch_network(inner: &Arc<Inner>, foreground: Option<watch::Receiver<bool>>) -> Vec<JoinHandle<()>> {
+/// Realigns after each network change and wake while `inner` lives, and runs a low-frequency
+/// foreground peer-sync catch-up (`reconcile_interval`) so peers that slept or hit transient
+/// network drops automatically reconnect without spinning in the background (MS-505).
+fn watch_network(
+    inner: &Arc<Inner>,
+    foreground: Option<watch::Receiver<bool>>,
+    reconcile_interval: Duration,
+) -> Vec<JoinHandle<()>> {
     let weak: Weak<Inner> = Arc::downgrade(inner);
     let fg_changes = foreground.clone();
     let changes = tokio::spawn(async move {
@@ -1806,7 +1852,7 @@ fn watch_network(inner: &Arc<Inner>, foreground: Option<watch::Receiver<bool>>) 
         }
     });
     let weak = Arc::downgrade(inner);
-    let mut fg_wakes = foreground;
+    let mut fg_wakes = foreground.clone();
     let wakes = tokio::spawn(async move {
         loop {
             if let Some(fg) = fg_wakes.as_mut()
@@ -1835,7 +1881,37 @@ fn watch_network(inner: &Arc<Inner>, foreground: Option<watch::Receiver<bool>>) 
             }
         }
     });
-    vec![changes, wakes]
+    let weak = Arc::downgrade(inner);
+    let mut fg_reconcile = foreground;
+    let reconcile = tokio::spawn(async move {
+        loop {
+            if let Some(fg) = fg_reconcile.as_mut()
+                && !crate::polling::wait_foreground(fg).await
+            {
+                return;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(reconcile_interval) => {
+                    if fg_reconcile.as_ref().is_some_and(|fg| !*fg.borrow()) {
+                        continue;
+                    }
+                    let Some(inner) = weak.upgrade() else { return };
+                    inner.reconcile_peers().await;
+                }
+                res = async {
+                    match fg_reconcile.as_mut() {
+                        Some(fg) => fg.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    vec![changes, wakes, reconcile]
 }
 
 /// Who may sync the group (MS-380): the devices it admitted and didn't remove since (MS-396).

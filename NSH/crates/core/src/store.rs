@@ -4,12 +4,13 @@
 //! All reads are tracked at signal granularity; mutations update signals optimistically and
 //! synchronize asynchronously with `mailstream::Mailstream`.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use nsh_core::file_dialog::SaveDialog;
+use nsh_core::platform::{Lifecycle, Network, NetworkKind};
 use nsh_core::prelude::*;
-
 use crate::engine::{
     self, Account, CalendarAgenda, CalendarItem, Category, ChatSpaces, ChatThread, ChatUser,
     Conversation, DeviceSyncStatus, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole,
@@ -25,8 +26,10 @@ pub enum Section {
 
 /// Conversations requested per page (matching `GPUI/src/state.rs::PAGE`).
 pub const PAGE_SIZE: u32 = 100;
-/// Maximum cached first-page re-read size (engine's max `limit` is 200).
+/// Maximum per-request cached listing chunk size (engine clamps `limit` to 200).
 const MAX_REFRESH_LIMIT: usize = 200;
+/// Upper bound on total loaded conversations re-read in chunks from local engine cache on refresh.
+const MAX_CACHED_REFRESH_ITEMS: usize = 5_000;
 /// A mailbox fetched within this window is served from memory on navigation without refetching.
 const LIST_FRESH: Duration = Duration::from_secs(90);
 /// Consecutive older-mail pages that add no visible rows (e.g. all folded into Smart Bundles)
@@ -109,11 +112,11 @@ pub struct CachedMailboxList {
     pub stale: bool,
     pub fetching: bool,
     pub loading_more: bool,
+    pub more_generation: u64,
     pub empty_pages: Option<(PagedView, usize, u8)>,
     pub more_error: Option<String>,
     pub error: Option<String>,
 }
-
 impl CachedMailboxList {
     /// Whether `view` (currently `shown` rows) may ask for the next older page automatically
     /// (`manual = false`) or on explicit footer click (`manual = true`).
@@ -190,6 +193,9 @@ impl CachedMailboxList {
         self.conversations
             .extend(conversations.into_iter().filter(|c| !known.contains(&c.id)));
         let added = self.conversations.len() > before;
+        if added {
+            self.more_generation = self.more_generation.wrapping_add(1);
+        }
         self.next = next;
         self.more_error = (!added && !failures.is_empty()).then(|| failures.join("; "));
         added
@@ -426,7 +432,8 @@ pub struct AppStore {
     pub search_query: Signal<String>,
     pub search_active: Signal<bool>,
     pub search_results: Signal<Vec<Conversation>>,
-
+    pub search_refreshing: Signal<bool>,
+    pub search_refresh_stale: Signal<bool>,
     pub selected_id: Signal<Option<String>>,
     pub hovered_id: Signal<Option<String>>,
     pub active_thread: Signal<Option<Thread>>,
@@ -491,7 +498,8 @@ impl Default for AppStore {
             search_query: signal(String::new()),
             search_active: signal(false),
             search_results: signal(Vec::new()),
-
+            search_refreshing: signal(false),
+            search_refresh_stale: signal(false),
             selected_id: signal(None),
             hovered_id: signal(None),
             active_thread: signal(None),
@@ -543,6 +551,110 @@ pub fn spawn_app(fut: impl Future<Output = ()> + 'static) {
     });
 }
 
+/// Action produced by [`LifecycleTracker::update`] when the host app's visibility changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleAction {
+    None,
+    /// Mobile host moved to the background: pause engine polling/Push/iroh and checkpoint DB.
+    EnterBackground,
+    /// Host returned from background to active: ensure engine foreground and catch up UI state.
+    ResumeFromBackground,
+}
+
+/// Tracks `nsh_core::prelude::lifecycle()` transitions without firing redundant startup loads.
+///
+/// On desktop (`is_desktop == true`), macOS/Linux/Windows report `Lifecycle::Background` whenever
+/// the window is hidden, minimized, or covered by another app; the desktop engine stays in
+/// foreground mode so Push, OS notifications, Dock badges, and iroh sync with mobile peers keep
+/// working, while returning to `Active` still invalidates stale folder caches and refreshes the UI.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LifecycleTracker {
+    initialized: bool,
+    was_background: bool,
+    is_desktop: bool,
+}
+
+impl LifecycleTracker {
+    pub(crate) fn new(is_desktop: bool) -> Self {
+        Self {
+            initialized: false,
+            was_background: false,
+            is_desktop,
+        }
+    }
+
+    pub(crate) fn update(&mut self, current: Lifecycle) -> LifecycleAction {
+        if !self.initialized {
+            self.initialized = true;
+            if current == Lifecycle::Background {
+                self.was_background = true;
+                return if self.is_desktop {
+                    LifecycleAction::None
+                } else {
+                    LifecycleAction::EnterBackground
+                };
+            }
+            return LifecycleAction::None;
+        }
+        match current {
+            Lifecycle::Background => {
+                let entering = !self.was_background;
+                self.was_background = true;
+                if entering && !self.is_desktop {
+                    LifecycleAction::EnterBackground
+                } else {
+                    LifecycleAction::None
+                }
+            }
+            Lifecycle::Active => {
+                if self.was_background {
+                    self.was_background = false;
+                    LifecycleAction::ResumeFromBackground
+                } else {
+                    LifecycleAction::None
+                }
+            }
+            Lifecycle::Inactive => LifecycleAction::None,
+        }
+    }
+}
+
+/// Tracks `nsh_core::prelude::network()` transitions to detect real route changes and offline →
+/// online recoveries while ignoring startup's initial `Unknown -> <kind>` path-monitor answer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NetworkTracker {
+    previous: Option<Network>,
+}
+
+impl NetworkTracker {
+    pub(crate) fn update(&mut self, current: Network) -> bool {
+        let Some(prev) = self.previous.replace(current) else {
+            return false;
+        };
+        let became_online = !prev.online() && current.online();
+        let route_changed = current.online()
+            && prev.kind != NetworkKind::Unknown
+            && current.kind != NetworkKind::Unknown
+            && (prev.kind != current.kind || prev.expensive != current.expensive);
+        became_online || route_changed
+    }
+}
+
+/// Tracks desktop sleep/wake increments from `nsh_core::prelude::wake_count()`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WakeTracker {
+    previous: Option<u32>,
+}
+
+impl WakeTracker {
+    pub(crate) fn update(&mut self, current: u32) -> bool {
+        match self.previous.replace(current) {
+            Some(prev) => current != prev,
+            None => false,
+        }
+    }
+}
+
 /// Starts the engine bridge and triggers initial cached loads (called once on App mount).
 pub fn bootstrap() {
     let s = store();
@@ -551,22 +663,87 @@ pub fn bootstrap() {
     }
     s.booted.set(true);
 
+    // Bridge platform lifecycle, network route switches, and desktop sleep/wake into the engine.
+    let is_desktop = try_os().map_or(true, |o| o.is_desktop());
+    s.root_owner.run(|| {
+        let lifecycle_tracker = Cell::new(LifecycleTracker::new(is_desktop));
+        effect(move || {
+            let current = lifecycle();
+            untracked(|| {
+                let mut tracker = lifecycle_tracker.get();
+                let action = tracker.update(current);
+                lifecycle_tracker.set(tracker);
+                match action {
+                    LifecycleAction::None => {}
+                    LifecycleAction::EnterBackground => {
+                        engine::engine().set_foreground(false);
+                    }
+                    LifecycleAction::ResumeFromBackground => {
+                        engine::engine().set_foreground(true);
+                        invalidate_other_list_caches();
+                        reload_mail_list(false);
+                        load_mailboxes();
+                        load_device_sync();
+                        refresh_active_search();
+                    }
+                }
+            });
+        });
+
+        let network_tracker = Cell::new(NetworkTracker::default());
+        effect(move || {
+            let current = network();
+            untracked(|| {
+                let mut tracker = network_tracker.get();
+                let changed = tracker.update(current);
+                network_tracker.set(tracker);
+                if changed {
+                    invalidate_other_list_caches();
+                    if !is_shots_mode() {
+                        engine::engine().notify_network_change();
+                    }
+                }
+            });
+        });
+
+        let wake_tracker = Cell::new(WakeTracker::default());
+        effect(move || {
+            let current = wake_count();
+            untracked(|| {
+                let mut tracker = wake_tracker.get();
+                let woke = tracker.update(current);
+                wake_tracker.set(tracker);
+                if woke {
+                    invalidate_other_list_caches();
+                    if !is_shots_mode() {
+                        engine::engine().notify_network_change();
+                    }
+                    load_device_sync();
+                }
+            });
+        });
+    });
+
     // Subscribe to live engine change events.
     let mut rx = engine::subscribe_events();
     spawn_app(async move {
         while let Some(change) = rx.recv().await {
             match change.event {
                 Event::Conversations | Event::Mailboxes | Event::Previews | Event::Tags => {
+                    invalidate_other_list_caches();
                     reload_mail_list(true);
                     load_mailboxes();
+                    refresh_active_search();
                     if let Some(id) = store().selected_id.get_untracked() {
                         load_thread_silent(id);
                     }
                 }
                 Event::Sync => {
+                    invalidate_other_list_caches();
                     load_status();
                     reload_mail_list(true);
                     load_mailboxes();
+                    refresh_active_search();
                     if let Some(id) = store().selected_id.get_untracked() {
                         load_thread_silent(id);
                     }
@@ -575,10 +752,12 @@ pub fn bootstrap() {
                     load_status();
                 }
                 Event::Accounts => {
+                    invalidate_other_list_caches();
                     load_accounts();
                     load_mailboxes();
                     load_status();
                     reload_mail_list(true);
+                    refresh_active_search();
                     load_calendar();
                 }
                 Event::Chat => {
@@ -594,7 +773,7 @@ pub fn bootstrap() {
                     refresh_invitations();
                 }
                 Event::Settings => {
-                    load_settings();
+                    load_settings_inner(true);
                     if let Some(id) = store().selected_id.get_untracked() {
                         check_remote(id);
                     }
@@ -616,7 +795,6 @@ pub fn bootstrap() {
     load_calendar();
     load_settings();
 }
-
 pub fn load_accounts() {
     spawn_app(async move {
         if let Ok(accounts) = engine::engine().accounts().await {
@@ -686,6 +864,77 @@ fn is_shots_mode() -> bool {
     }
 }
 
+/// Clears `fetched` freshness timestamps on cached mailboxes other than `keep` (or all when
+/// `keep` is `None`), retaining their in-memory conversation rows for instant display when
+/// switching folders while ensuring `load_mail_list(false)` immediately refreshes from the engine.
+pub(crate) fn invalidate_list_cache_freshness(
+    map: &mut HashMap<MailboxTarget, CachedMailboxList>,
+    keep: Option<&MailboxTarget>,
+) {
+    for (target, entry) in map.iter_mut() {
+        if keep.is_none_or(|active| target != active) {
+            entry.fetched = None;
+        }
+    }
+}
+
+fn invalidate_other_list_caches() {
+    let s = store();
+    let active = s.mailbox.get_untracked();
+    s.list_cache.update(|map| {
+        invalidate_list_cache_freshness(map, Some(&active));
+    });
+}
+
+/// Walks local engine cache in chunks of up to [`MAX_REFRESH_LIMIT`] (the engine's per-call cap)
+/// until `wanted` conversations are collected or the cache ends, so deep scroll tails beyond
+/// 100/200 rows refresh cleanly instead of remaining frozen in memory.
+pub(crate) async fn collect_cached_pages<F, Fut>(
+    wanted: usize,
+    mut fetch_page: F,
+) -> Result<crate::engine::Listing, crate::engine::MailError>
+where
+    F: FnMut(u32, Option<String>) -> Fut,
+    Fut: Future<Output = Result<crate::engine::Listing, crate::engine::MailError>>,
+{
+    let target_count = wanted.max(1);
+    let mut collected = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor: Option<String> = None;
+    let mut last_next: Option<String> = None;
+    let mut failures = Vec::new();
+
+    while collected.len() < target_count {
+        let chunk_limit = (target_count - collected.len()).min(MAX_REFRESH_LIMIT) as u32;
+        let listing = fetch_page(chunk_limit, cursor.clone()).await?;
+        let raw_len = listing.conversations.len();
+        last_next = listing.next.clone();
+        failures.extend(listing.failures);
+
+        let mut added = 0usize;
+        for conv in listing.conversations {
+            if seen.insert(conv.id.clone()) {
+                collected.push(conv);
+                added += 1;
+            }
+        }
+
+        let Some(next_cursor) = listing.next else {
+            break;
+        };
+        if raw_len < chunk_limit as usize || added == 0 || cursor.as_deref() == Some(next_cursor.as_str()) {
+            break;
+        }
+        cursor = Some(next_cursor);
+    }
+
+    Ok(crate::engine::Listing {
+        conversations: collected,
+        next: last_next,
+        failures,
+    })
+}
+
 /// Loads the active mailbox: serves cached memory immediately, reads what the engine holds
 /// (`cached: true`), and fetches live provider updates (`cached: false`) unless freshly fetched.
 pub fn load_mail_list(force: bool) {
@@ -720,7 +969,8 @@ pub fn reload_mail_list(cached: bool) {
 
 fn read_mail_list(target: MailboxTarget) {
     let s = store();
-    let mut limit = PAGE_SIZE;
+    let mut wanted = PAGE_SIZE as usize;
+    let mut more_gen = 0u64;
     let mut should_start = true;
     s.list_cache.update(|map| {
         let entry = map.entry(target.clone()).or_default();
@@ -729,11 +979,12 @@ fn read_mail_list(target: MailboxTarget) {
             should_start = false;
             return;
         }
-        limit = entry
+        wanted = entry
             .conversations
             .len()
             .max(PAGE_SIZE as usize)
-            .min(MAX_REFRESH_LIMIT) as u32;
+            .min(MAX_CACHED_REFRESH_ITEMS);
+        more_gen = entry.more_generation;
         entry.loading = true;
         entry.stale = false;
     });
@@ -746,9 +997,12 @@ fn read_mail_list(target: MailboxTarget) {
         s.loading_list.set(true);
     }
     spawn_app(async move {
-        let query = target.to_query(limit, None, true);
-        let result = engine::engine().list(query).await;
-        apply_first_page_result(target, result, limit, false);
+        let result = collect_cached_pages(wanted, |chunk_limit, cursor| {
+            let query = target.to_query(chunk_limit, cursor, true);
+            async move { engine::engine().list(query).await }
+        })
+        .await;
+        apply_first_page_result(target, result, wanted, false, Some(more_gen));
     });
 }
 
@@ -769,18 +1023,20 @@ fn fetch_mail_list(target: MailboxTarget) {
     spawn_app(async move {
         let query = target.to_query(PAGE_SIZE, None, false);
         let result = engine::engine().list(query).await;
-        apply_first_page_result(target, result, PAGE_SIZE, true);
+        apply_first_page_result(target, result, PAGE_SIZE as usize, true, None);
     });
 }
 
 fn apply_first_page_result(
     target: MailboxTarget,
     result: Result<crate::engine::Listing, crate::engine::MailError>,
-    limit: u32,
+    wanted: usize,
     asked: bool,
+    more_gen: Option<u64>,
 ) {
     let s = store();
     let mut rerun_read = false;
+    let mut refresh_tail = false;
     s.list_cache.update(|map| {
         let entry = map.entry(target.clone()).or_default();
         if asked {
@@ -792,9 +1048,17 @@ fn apply_first_page_result(
         match result {
             Ok(listing) => {
                 let raw_len = listing.conversations.len();
-                let keep_tail = listing.next.is_some() && raw_len >= limit as usize;
+                let covered_loaded = !asked
+                    && more_gen.is_some_and(|g| entry.more_generation == g)
+                    && entry.conversations.len() <= wanted;
+                let keep_tail = !covered_loaded && listing.next.is_some() && raw_len >= wanted;
                 entry.apply_first_page(listing.conversations, listing.next, asked, keep_tail);
                 entry.error = None;
+                // When a live page-1 fetch preserved loaded older pages (> PAGE_SIZE), refresh
+                // the full loaded range from the newly reconciled local engine cache.
+                if asked && keep_tail && entry.conversations.len() > raw_len {
+                    refresh_tail = true;
+                }
             }
             Err(err) => {
                 if asked || entry.conversations.is_empty() {
@@ -804,11 +1068,9 @@ fn apply_first_page_result(
         }
     });
     sync_active_list_signals(&target);
-    if rerun_read {
+    if rerun_read || refresh_tail {
         read_mail_list(target.clone());
     }
-    // In Smart Inbox, if bundling collapsed most of page 1 so fewer than a screenful of rows are
-    // visible while older pages remain, automatically fetch the next page (bounded by AUTO_EMPTY_PAGES).
     if s.mailbox.get_untracked() == target
         && target.is_inbox()
         && !s.search_active.get_untracked()
@@ -1763,6 +2025,7 @@ fn remove_conversation_preserving_reader(id: &str) {
         if let Some(cached) = map.get_mut(&active_target) {
             cached.conversations.retain(|c| c.id != id);
         }
+        invalidate_list_cache_freshness(map, Some(&active_target));
     });
     s.search_results.update(|list| list.retain(|c| c.id != id));
 
@@ -2049,18 +2312,58 @@ pub fn clear_search() {
         s.search_query.set(String::new());
         s.search_active.set(false);
         s.search_results.set(Vec::new());
+        s.search_refresh_stale.set(false);
+    });
+}
+
+/// Silently re-runs the active local cached search (`search_active == true`) when mail/tag/sync
+/// state changes, coalescing rapid bursts so search rows never stay stale.
+pub fn refresh_active_search() {
+    let s = store();
+    if !s.search_active.get_untracked() {
+        return;
+    }
+    let trimmed = s.search_query.get_untracked().trim().to_owned();
+    if trimmed.is_empty() {
+        return;
+    }
+    if s.search_refreshing.get_untracked() {
+        s.search_refresh_stale.set(true);
+        return;
+    }
+    s.search_refreshing.set(true);
+    s.search_refresh_stale.set(false);
+    spawn_app(async move {
+        let res = engine::engine()
+            .search(trimmed.clone(), None, 50, true, true)
+            .await;
+        let st = store();
+        st.search_refreshing.set(false);
+        let rerun = st.search_refresh_stale.get_untracked();
+        st.search_refresh_stale.set(false);
+        if let Ok(listing) = res
+            && st.search_active.get_untracked()
+            && st.search_query.get_untracked().trim() == trimmed
+            && st.search_results.with_untracked(|cur| *cur != listing.conversations)
+        {
+            st.search_results.set(listing.conversations);
+        }
+        if rerun {
+            refresh_active_search();
+        }
     });
 }
 
 pub fn refresh_all() {
     show_toast("Syncing mail…", None, false);
+    invalidate_other_list_caches();
     spawn_app(async move {
         let _ = engine::engine().refresh().await;
         reload_mail_list(false);
         load_mailboxes();
+        refresh_active_search();
     });
 }
-
 /// Callbacks registered once by `mailstream-nsh-compose` so `store` and other UI crates can
 /// trigger compose actions without depending on the compose crate.
 #[derive(Clone, Copy)]
@@ -2567,11 +2870,34 @@ pub fn connect_calendar_account(
 }
 
 // MARK: - Settings
+/// Whether any setting that alters how mail list rows or Smart Bundles render changed between
+/// `prev` and `next` (e.g. toggling `aiTagging.enabled` remotely via Sync Group).
+pub(crate) fn list_affecting_settings_changed(prev: &Settings, next: &Settings) -> bool {
+    const KEYS: [&str; 4] = [
+        "aiTagging.enabled",
+        "aiTagging.devicesMode",
+        "aiTagging.devices",
+        "aiTagging.localOnlyAccounts",
+    ];
+    fn lookup<'a>(settings: &'a Settings, key: &str) -> Option<&'a SettingValue> {
+        settings
+            .settings
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| &e.value)
+    }
+    KEYS.iter().any(|key| lookup(prev, key) != lookup(next, key))
+}
 
 pub fn load_settings() {
+    load_settings_inner(false);
+}
+
+fn load_settings_inner(from_event: bool) {
     let seq_before = READER_RENDERER_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
     spawn_app(async move {
         if let Ok(settings) = engine::engine().settings().await {
+            let prev_settings = store().settings.get_untracked();
             if let Some(SettingValue::Flag { enabled }) = settings
                 .settings
                 .iter()
@@ -2595,7 +2921,16 @@ pub fn load_settings() {
                     set_reader_renderer(next);
                 }
             }
+            let should_reload_list = match prev_settings.as_ref() {
+                Some(prev) => list_affecting_settings_changed(prev, &settings),
+                None => from_event,
+            };
             store().settings.set(Some(settings));
+            if should_reload_list {
+                invalidate_other_list_caches();
+                reload_mail_list(true);
+                refresh_active_search();
+            }
         }
     });
 }
@@ -2620,15 +2955,16 @@ pub fn load_device_sync() {
 /// Reloads settings, accounts, mailboxes, mail list, chat, calendar, and status after a sync
 /// group change that may have delivered synced accounts or preferences from peers.
 pub fn refresh_after_sync_change() {
+    invalidate_other_list_caches();
     load_settings();
     load_accounts();
     load_mailboxes();
     load_status();
     reload_mail_list(true);
+    refresh_active_search();
     load_chat_spaces();
     load_calendar();
 }
-
 pub fn set_bool_setting(key: String, enabled: bool) {
     spawn_app(async move {
         match engine::engine()
@@ -3009,5 +3345,192 @@ mod tests {
         let q = MailboxTarget::Unified(MailboxRole::Starred).to_query(PAGE_SIZE, None, true);
         assert_eq!(q.mailboxes, vec!["starred"]);
         assert_eq!(q.limit, PAGE_SIZE);
+    }
+
+    #[test]
+    fn invalidate_list_cache_clears_other_folders_fetched_while_keeping_rows() {
+        let inbox = MailboxTarget::Unified(MailboxRole::Inbox);
+        let archive = MailboxTarget::Unified(MailboxRole::Archive);
+        let trash = MailboxTarget::Unified(MailboxRole::Trash);
+        let now = Instant::now();
+        let mut map = HashMap::new();
+        map.insert(
+            inbox.clone(),
+            CachedMailboxList {
+                conversations: vec![fake_conv("i1", "2026-12-09T12:00:00Z", "Today", None, false)],
+                fetched: Some(now),
+                ..Default::default()
+            },
+        );
+        map.insert(
+            archive.clone(),
+            CachedMailboxList {
+                conversations: vec![fake_conv("a1", "2026-12-09T11:00:00Z", "Today", None, false)],
+                fetched: Some(now),
+                ..Default::default()
+            },
+        );
+        map.insert(
+            trash.clone(),
+            CachedMailboxList {
+                conversations: vec![fake_conv("t1", "2026-12-09T10:00:00Z", "Today", None, false)],
+                fetched: Some(now),
+                ..Default::default()
+            },
+        );
+
+        invalidate_list_cache_freshness(&mut map, Some(&inbox));
+
+        assert!(map[&inbox].fetched.is_some(), "active mailbox keeps fetched timestamp");
+        assert!(map[&archive].fetched.is_none(), "archive cache must be invalidated");
+        assert!(map[&trash].fetched.is_none(), "trash cache must be invalidated");
+        assert_eq!(map[&archive].conversations.len(), 1, "archive rows stay cached for instant navigation display");
+        assert_eq!(map[&trash].conversations.len(), 1, "trash rows stay cached for instant navigation display");
+    }
+
+    #[test]
+    fn collect_cached_pages_refreshes_deep_tail_beyond_200_and_drops_deleted_rows() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut list = CachedMailboxList::default();
+        // Simulate 350 loaded conversations across 4 pages.
+        let initial: Vec<Conversation> = (0..350)
+            .map(|i| {
+                let mut c = fake_conv(
+                    &format!("c-{i:03}"),
+                    &format!("2026-12-{:02}T{:02}:{:02}:00Z", 20 - (i / 144), 23 - ((i % 144) / 6), 59 - (i % 6)),
+                    "Earlier",
+                    Some(Category::People),
+                    false,
+                );
+                c.unread = true;
+                c
+            })
+            .collect();
+        list.apply_first_page(initial[0..100].to_vec(), Some("cur-100".into()), true, false);
+        list.apply_more_page(initial[100..200].to_vec(), Some("cur-200".into()), &[]);
+        list.apply_more_page(initial[200..300].to_vec(), Some("cur-300".into()), &[]);
+        list.apply_more_page(initial[300..350].to_vec(), Some("cur-350".into()), &[]);
+        assert_eq!(list.conversations.len(), 350);
+
+        // On remote sync: c-250 was marked read, c-320 was starred, and c-340 was archived/removed.
+        let mut engine_cache = initial.clone();
+        engine_cache[250].unread = false;
+        engine_cache[320].starred = true;
+        engine_cache.remove(340); // 349 items left in cache, with older pages still on server.
+
+        let calls = std::cell::RefCell::new(Vec::<(u32, Option<String>)>::new());
+        let listing = rt
+            .block_on(collect_cached_pages(350, |limit, cursor| {
+                calls.borrow_mut().push((limit, cursor.clone()));
+                let start = cursor
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix("idx:"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let end = (start + limit as usize).min(engine_cache.len());
+                let page = engine_cache[start..end].to_vec();
+                let next = Some(format!("idx:{end}"));
+                async move {
+                    Ok(crate::engine::Listing {
+                        conversations: page,
+                        next,
+                        failures: Vec::new(),
+                    })
+                }
+            }))
+            .unwrap();
+
+        assert_eq!(calls.borrow().len(), 2, "350 items read in 2 chunks (200 + 150)");
+        assert_eq!(calls.borrow()[0].0, 200);
+        assert_eq!(calls.borrow()[1].0, 150);
+        assert_eq!(listing.conversations.len(), 349);
+
+        // Applying full cached refresh (keep_tail = false) updates deep rows and drops removed c-340.
+        list.apply_first_page(listing.conversations, listing.next, false, false);
+        assert_eq!(list.conversations.len(), 349);
+        assert!(
+            !list.conversations.iter().find(|c| c.id == "c-250").unwrap().unread,
+            "conversation beyond 200 must pick up read status change"
+        );
+        assert!(
+            list.conversations.iter().find(|c| c.id == "c-320").unwrap().starred,
+            "conversation beyond 300 must pick up starred status change"
+        );
+        assert!(
+            !list.conversations.iter().any(|c| c.id == "c-340"),
+            "archived/deleted conversation in deep tail must be removed"
+        );
+        assert_eq!(list.next.as_deref(), Some("idx:349"));
+    }
+
+    #[test]
+    fn lifecycle_network_and_wake_trackers_avoid_startup_noise_and_trigger_on_transitions() {
+        // Mobile lifecycle: Active startup is no-op; Background pauses; Background -> Active resumes.
+        let mut mobile = LifecycleTracker::new(false);
+        assert_eq!(mobile.update(Lifecycle::Active), LifecycleAction::None);
+        assert_eq!(mobile.update(Lifecycle::Inactive), LifecycleAction::None);
+        assert_eq!(mobile.update(Lifecycle::Active), LifecycleAction::None);
+        assert_eq!(mobile.update(Lifecycle::Background), LifecycleAction::EnterBackground);
+        assert_eq!(mobile.update(Lifecycle::Background), LifecycleAction::None);
+        assert_eq!(mobile.update(Lifecycle::Inactive), LifecycleAction::None);
+        assert_eq!(mobile.update(Lifecycle::Active), LifecycleAction::ResumeFromBackground);
+        assert_eq!(mobile.update(Lifecycle::Active), LifecycleAction::None);
+
+        // Desktop lifecycle: hidden/occluded Background keeps engine foreground, but returning to Active refreshes.
+        let mut desktop = LifecycleTracker::new(true);
+        assert_eq!(desktop.update(Lifecycle::Active), LifecycleAction::None);
+        assert_eq!(desktop.update(Lifecycle::Background), LifecycleAction::None);
+        assert_eq!(desktop.update(Lifecycle::Active), LifecycleAction::ResumeFromBackground);
+
+        // Network tracker: ignores initial report and startup Unknown -> Wifi; triggers on route switch & recovery.
+        let mut net = NetworkTracker::default();
+        assert!(!net.update(Network::new(NetworkKind::Unknown)));
+        assert!(!net.update(Network::new(NetworkKind::Wifi)));
+        assert!(net.update(Network::new(NetworkKind::Cellular)));
+        assert!(net.update(Network::new(NetworkKind::Wifi)));
+        assert!(!net.update(Network::new(NetworkKind::None)));
+        assert!(net.update(Network::new(NetworkKind::Wifi)));
+        assert!(!net.update(Network::new(NetworkKind::Wifi).constrained(true)));
+        assert!(net.update(Network::new(NetworkKind::Wifi).expensive(true)));
+
+        // Wake tracker: ignores initial 0, triggers on every increment.
+        let mut wake = WakeTracker::default();
+        assert!(!wake.update(0));
+        assert!(!wake.update(0));
+        assert!(wake.update(1));
+        assert!(!wake.update(1));
+        assert!(wake.update(2));
+    }
+
+    #[test]
+    fn list_affecting_settings_changed_detects_ai_tagging_toggle_only() {
+        let make = |ai_enabled: bool, fps: bool| Settings {
+            file: String::new(),
+            settings: vec![
+                SettingEntry {
+                    key: "aiTagging.enabled".into(),
+                    value: SettingValue::Flag { enabled: ai_enabled },
+                    default_value: SettingValue::Flag { enabled: true },
+                    changed: !ai_enabled,
+                    summary: String::new(),
+                    minimum: None,
+                    maximum: None,
+                    choices: Vec::new(),
+                },
+                SettingEntry {
+                    key: "gpui.showFrameRate".into(),
+                    value: SettingValue::Flag { enabled: fps },
+                    default_value: SettingValue::Flag { enabled: false },
+                    changed: fps,
+                    summary: String::new(),
+                    minimum: None,
+                    maximum: None,
+                    choices: Vec::new(),
+                },
+            ],
+            issues: Vec::new(),
+        };
+        assert!(!list_affecting_settings_changed(&make(true, false), &make(true, true)));
+        assert!(list_affecting_settings_changed(&make(true, false), &make(false, false)));
     }
 }

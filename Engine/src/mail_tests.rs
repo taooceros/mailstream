@@ -1712,3 +1712,93 @@ fn watch_over_control_socket_streams_events_and_validates_account() {
     drop(engine);
     cleanup(&config);
 }
+
+/// MS-505: `Mail::refresh()` (used by polling, foreground resume, push reconnect and the
+/// `refresh` command) refreshes both default mailboxes (Inbox + Sent) and any non-default
+/// folder currently viewed (`active_keys`), matching `refresh_account_now`.
+#[test]
+fn refresh_includes_active_non_default_mailbox() {
+    let metadata = Arc::new(Mutex::new(gmail_metadata()));
+    let trash_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let trash_requests = Arc::new(AtomicUsize::new(0));
+    let (metadata_s, trash_ids_s, trash_requests_s) = (metadata.clone(), trash_ids.clone(), trash_requests.clone());
+    let tokens = Arc::new(AtomicUsize::new(0));
+    let server = FakeServer::start(move |request| {
+        if request.path == "/token" {
+            return token_reply(&tokens);
+        }
+        if request.path == "/batch/gmail/v1" {
+            return gmail_batch(request, &metadata_s.lock().unwrap());
+        }
+        match request.path.strip_prefix("/gmail/v1/users/me/") {
+            Some("profile") => Reply::json(json!({ "emailAddress": "me@gmail.com", "historyId": "100" })),
+            Some("settings/sendAs") => {
+                Reply::json(json!({ "sendAs": [{ "sendAsEmail": "me@gmail.com", "isPrimary": true }] }))
+            }
+            Some("labels") => Reply::json(json!({ "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "SENT", "name": "SENT", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" },
+            ]})),
+            Some("history") => Reply::json(json!({ "historyId": "100" })),
+            Some("messages") => {
+                let ids: Vec<String> = match request.param("labelIds") {
+                    Some("INBOX") => vec!["i00".into()],
+                    Some("SENT") => vec!["s0".into()],
+                    Some("TRASH") => {
+                        trash_requests_s.fetch_add(1, Ordering::SeqCst);
+                        trash_ids_s.lock().unwrap().clone()
+                    }
+                    _ => Vec::new(),
+                };
+                let items: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+                Reply::json(json!({ "messages": items, "resultSizeEstimate": ids.len() }))
+            }
+            _ => Reply::status(404, json!({})),
+        }
+    });
+
+    let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
+    wait_until("initial inbox loaded", || {
+        call(&engine, "mail.list", json!({ "cached": true })).ok().is_some_and(|v| !ids(&v).is_empty())
+    });
+
+    // Viewing Trash records TRASH in `active_keys` (initially empty).
+    let listed = call(&engine, "mail.list", json!({ "mailbox": "trash" })).unwrap();
+    assert!(ids(&listed).is_empty());
+    let requests_before = trash_requests.load(Ordering::SeqCst);
+
+    // Deliver a new message into Trash on the server, then invoke `refresh` (which calls `Mail::refresh`).
+    metadata.lock().unwrap().insert(
+        "tr1".into(),
+        json!({
+            "id": "tr1",
+            "threadId": "t-tr1",
+            "labelIds": ["TRASH"],
+            "internalDate": (BASE_MS + 120_000).to_string(),
+            "sizeEstimate": 100,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "Trasher <tr@x.com>"),
+                header("To", "me@gmail.com"),
+                header("Subject", "Deleted elsewhere"),
+                header("Message-ID", "<tr1@x>"),
+            ]},
+        }),
+    );
+    trash_ids.lock().unwrap().push("tr1".into());
+
+    call(&engine, "refresh", json!({})).unwrap();
+    wait_until("refresh fetches active non-default Trash mailbox", || {
+        trash_requests.load(Ordering::SeqCst) > requests_before
+            && call(&engine, "mail.list", json!({ "mailbox": "trash", "cached": true }))
+                .ok()
+                .is_some_and(|v| {
+                    v["conversations"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|c| c["subject"] == json!("Deleted elsewhere")))
+                })
+    });
+
+    drop(engine);
+    cleanup(&config);
+}
