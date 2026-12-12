@@ -43,6 +43,7 @@ use crate::peer_sync::{
     CloudConfig, Device, DeviceKey, PeerSync, PeerSyncError, PushRegistration, SealedCredential, SealedPushConfig,
     Snapshot, Stamped,
 };
+use crate::tagging::SyncedTag;
 use crate::{EngineError, api, files, model};
 
 const FILE: &str = "cloud.json";
@@ -52,6 +53,9 @@ const NONCE: usize = 12;
 pub(crate) const POLL: Duration = Duration::from_secs(300);
 /// How soon a failed exchange is tried again.
 pub(crate) const RETRY: Duration = Duration::from_secs(60);
+/// Plaintext ceiling below `SyncDrop/worker.js`'s 256 KiB `MAX_BODY` (leaves headroom for the
+/// 32-byte `msd1` + nonce + AES-GCM tag envelope).
+const MAX_PLAIN_BYTES: usize = 240 * 1024;
 
 /// `cloud.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -157,6 +161,10 @@ struct Contents {
     push_configs: BTreeMap<String, SealedPushConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     push_registrations: BTreeMap<String, PushRegistration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tags: BTreeMap<String, TagEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag_epoch: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -177,8 +185,16 @@ struct SettingEntry {
     at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TagEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<SyncedTag>,
+    at: u64,
+}
+
 impl Contents {
     fn of(snapshot: Snapshot) -> Self {
+        let epoch = snapshot.tag_epoch.unwrap_or(0);
         Self {
             trusted: snapshot
                 .trusted
@@ -201,7 +217,39 @@ impl Contents {
             cloud: snapshot.cloud,
             push_configs: snapshot.push_configs,
             push_registrations: snapshot.push_registrations,
+            tags: snapshot
+                .tags
+                .into_iter()
+                .filter(|(_, stamped)| stamped.at > epoch)
+                .map(|(key, stamped)| (key, TagEntry { tag: stamped.value, at: stamped.at }))
+                .collect(),
+            tag_epoch: snapshot.tag_epoch,
         }
+    }
+
+    /// Serializes `self`, trimming the oldest `tags` entries if needed so the payload stays
+    /// within `SyncDrop/worker.js`'s 256 KiB slot cap without dropping core settings or accounts.
+    fn encode_bounded(mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let plain = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
+        if plain.len() <= max_bytes || self.tags.is_empty() {
+            return Ok(plain);
+        }
+        let mut ranked: Vec<(String, TagEntry)> = std::mem::take(&mut self.tags).into_iter().collect();
+        ranked.sort_by(|(ka, a), (kb, b)| b.at.cmp(&a.at).then_with(|| kb.cmp(ka)));
+        let mut best = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
+        let (mut lo, mut hi) = (0usize, ranked.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            self.tags = ranked[..mid].iter().cloned().collect();
+            let candidate = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
+            if candidate.len() <= max_bytes {
+                best = candidate;
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(best)
     }
 
     fn into_snapshot(self) -> Snapshot {
@@ -233,6 +281,12 @@ impl Contents {
             cloud: self.cloud,
             push_configs: self.push_configs,
             push_registrations: self.push_registrations,
+            tags: self
+                .tags
+                .into_iter()
+                .map(|(key, entry)| (key, Stamped { value: entry.tag, at: entry.at }))
+                .collect(),
+            tag_epoch: self.tag_epoch,
             pending: Default::default(),
         }
     }
@@ -514,7 +568,7 @@ impl CloudDrop {
         }
 
         let snapshot = sync.snapshot().await.map_err(peer_error)?;
-        let plain = serde_json::to_vec(&Contents::of(snapshot)).map_err(|error| error.to_string())?;
+        let plain = Contents::of(snapshot).encode_bounded(MAX_PLAIN_BYTES)?;
         let digest = blake3::hash(&plain).to_hex().to_string();
         let current = previous.filter(|upload| upload.url == url && upload.group == keys.group && upload.slot == own);
         let uploaded = if own_present && current.is_some_and(|upload| upload.digest == digest) {
@@ -636,5 +690,42 @@ mod tests {
         let status = drop.status(None);
         assert!(!status.enabled);
         assert_eq!(status.url.as_deref(), Some(DEFAULT_WORKER_URL));
+    }
+
+    #[test]
+    fn encode_bounded_trims_oldest_tags_within_worker_cap() {
+        use crate::tagging::Category;
+
+        let mut contents = Contents {
+            tag_epoch: Some(500),
+            ..Contents::default()
+        };
+        contents.trusted.insert("alice@example.com".into(), TrustedEntry { trusted: true, at: 100 });
+        for i in 1..=200u64 {
+            contents.tags.insert(
+                format!("<msg-{i:04}@example.com>"),
+                TagEntry {
+                    tag: Some(SyncedTag {
+                        category: Category::People,
+                        to_respond: true,
+                        labels: vec!["Finance".into()],
+                        waiting_until: Some(850_000_000.0),
+                        manual: true,
+                    }),
+                    at: 1_000 + i,
+                },
+            );
+        }
+        let full = contents.tags.len();
+        let cap = 4096;
+        let encoded = contents.encode_bounded(cap).unwrap();
+        assert!(encoded.len() <= cap, "encoded {} > cap {cap}", encoded.len());
+        let decoded: Contents = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.tag_epoch, Some(500));
+        assert_eq!(decoded.trusted.len(), 1);
+        assert!(decoded.tags.len() > 0 && decoded.tags.len() < full);
+        // Newest tags are kept; oldest tags are trimmed first.
+        assert!(decoded.tags.contains_key("<msg-0200@example.com>"));
+        assert!(!decoded.tags.contains_key("<msg-0001@example.com>"));
     }
 }

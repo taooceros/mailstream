@@ -780,3 +780,402 @@ fn background_suspends_iroh_endpoint_and_foreground_reopens_and_syncs() {
     drop(engine_a);
     drop(engine_b);
 }
+
+/// MS-503: paired engines sync AI verdicts (`waitingUntil`, `toRespond`, topic `labels`), manual
+/// `mail.tag` edits (including non-Inbox archived conversations and `manual: true`), `mail.undo`
+/// reversals, `localOnlyAccounts` tags, and emit `"tags"` when `aiTagging.enabled` turns off.
+#[test]
+fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event() {
+    use crate::tagging::{Category, ConversationTag};
+    use crate::tagging_tests::fake_omp;
+
+    let lookup = MemoryLookup::new();
+    let counters = Arc::new(GmailCounters {
+        tokens: AtomicUsize::new(0),
+        labels: AtomicUsize::new(0),
+        listings: AtomicUsize::new(0),
+    });
+    let server = gmail_server(counters);
+    let make_cfg = || {
+        let mut cfg = crate::testkit::server_config(&server);
+        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
+        sign_in_all(&cfg, &[mail_account("me@gmail.com", "google")]);
+        cfg
+    };
+    let (cfg_a, cfg_b) = (make_cfg(), make_cfg());
+    let omp_dir = cfg_a.support_directory.parent().unwrap().join("omp");
+    std::fs::create_dir_all(&omp_dir).unwrap();
+    let omp = fake_omp(&omp_dir);
+
+    let engine_a = Engine::start(cfg_a.clone());
+    let engine_b = Engine::start(cfg_b.clone());
+    let (b_tx, b_events) = mpsc::channel();
+    engine_b.subscribe(move |event| {
+        let _ = b_tx.send(event);
+    });
+
+    // Pair A and B; put me@gmail.com in localOnlyAccounts so Gmail tagsync never touches the server,
+    // and restrict AI tagging to A alone.
+    let enabled_a = call(&engine_a, "sync.enable", json!({})).unwrap();
+    let id_a = enabled_a["endpointId"].as_str().unwrap().to_string();
+    let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    until("both engines see 2 devices", || {
+        call(&engine_a, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+            && call(&engine_b, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+    });
+
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "false" })).unwrap();
+    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devices", "value": id_a })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.ompPath", "value": omp.display().to_string() })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.batchSize", "value": "10" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.passLimit", "value": "10" })).unwrap();
+
+    until("both engines load inbox and B receives settings", || {
+        call(&engine_a, "mail.list", json!({ "limit": 15 }))
+            .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 10)
+            && call(&engine_b, "mail.list", json!({ "limit": 15 }))
+                .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 10)
+            && setting_value(&engine_b, "aiTagging.localOnlyAccounts") == json!(["me@gmail.com"])
+    });
+    while b_events.try_recv().is_ok() {}
+
+    // 1. AI tagging on A syncs over iroh to B (even for localOnlyAccounts!), emitting `"tags"` on B.
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    until("B receives AI tags from A over iroh", || {
+        let list = call(&engine_b, "mail.list", json!({ "limit": 15, "cached": true })).unwrap();
+        let convs = list["conversations"].as_array().unwrap();
+        convs[0]["category"] == json!("people")
+            && convs[0]["labels"] == json!(["Work"])
+            && convs[1]["category"] == json!("people")
+            && convs[1]["waiting"] == json!(false)
+            && convs[3]["category"] == json!("notification")
+    });
+    let mut saw_tags = false;
+    while let Ok(ev) = b_events.try_recv() {
+        if ev == "tags" {
+            saw_tags = true;
+        }
+    }
+    assert!(saw_tags, "B must emit \"tags\" when iroh tag updates arrive");
+
+    // 2. `waitingUntil` (both future and past lapsed) syncs verbatim to B's mail.db.
+    let list_a = call(&engine_a, "mail.list", json!({ "limit": 15, "cached": true })).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id1 = list_a[1]["id"].as_str().unwrap().to_string();
+    let key1 = crate::tagging::key(&engine_a.core.mail.lookup(&id1).unwrap());
+    let id4 = list_a[4]["id"].as_str().unwrap().to_string();
+    let key4 = crate::tagging::key(&engine_a.core.mail.lookup(&id4).unwrap());
+    let past_deadline = crate::model::now() - 60.0;
+    let future_deadline = crate::model::now() + 7200.0;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    engine_a.runtime.block_on(async {
+        let c = crate::cache::MailCache::new(cfg_a.support_directory.join("mail.db"), cfg_a.cache_directory.clone());
+        let lapsed = ConversationTag {
+            category: Category::People,
+            to_respond: true,
+            labels: vec!["Lapsed".into()],
+            waiting_until: Some(past_deadline),
+            synced: false,
+            manual: false,
+        };
+        let active = ConversationTag {
+            category: Category::People,
+            to_respond: true,
+            labels: vec!["Urgent".into()],
+            waiting_until: Some(future_deadline),
+            synced: false,
+            manual: false,
+        };
+        c.apply_tag_changes(
+            false,
+            std::collections::HashMap::from([
+                (key1.clone(), (lapsed, Some(now_ms + 50))),
+                (key4.clone(), (active, Some(now_ms + 50))),
+            ]),
+            vec![],
+            None,
+        );
+        c.flush().await;
+    });
+    until("B receives both lapsed and future waitingUntil from A", || {
+        let convs = call(&engine_b, "mail.list", json!({ "limit": 15, "cached": true })).unwrap()["conversations"]
+            .as_array()
+            .unwrap()
+            .clone();
+        convs[1]["labels"] == json!(["Lapsed"])
+            && convs[1]["waiting"] == json!(false)
+            && convs[4]["labels"] == json!(["Urgent"])
+            && convs[4]["waiting"] == json!(true)
+    });
+    let saved_b = engine_b.runtime.block_on(async {
+        engine_b.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    assert_eq!(saved_b[&key1].waiting_until, Some(past_deadline));
+    assert_eq!(saved_b[&key4].waiting_until, Some(future_deadline));
+
+    // 3. Manual `mail.tag` on a NON-INBOX archived conversation (`a0` via search "invoice") syncs
+    //    to B with `manual: true`, and `mail.undo` reverts it on B too.
+    let search_a = call(&engine_a, "mail.search", json!({ "query": "invoice" })).unwrap();
+    let archived_id = search_a["conversations"][0]["id"].as_str().unwrap().to_string();
+    let search_b = call(&engine_b, "mail.search", json!({ "query": "invoice" })).unwrap();
+    assert_eq!(search_b["conversations"][0]["id"].as_str().unwrap(), archived_id);
+    let archived_key = crate::tagging::key(&engine_a.core.mail.lookup(&archived_id).unwrap());
+
+    call(
+        &engine_a,
+        "mail.tag",
+        json!({ "ids": [archived_id.clone()], "category": "invitation", "waiting": true, "labels": ["Finance", "Tax"] }),
+    )
+    .unwrap();
+    until("B receives non-Inbox manual tag with manual=true", || {
+        let conv = engine_b.core.mail.lookup(&archived_id).unwrap();
+        engine_b.core.mail.tagging().tag_for(&conv).is_some_and(|t| {
+            t.category == Category::Invitation
+                && t.to_respond
+                && t.labels == vec!["Finance", "Tax"]
+                && t.manual
+        })
+    });
+
+    // Edit again then undo on A -> B reverts to the Invitation/Finance/Tax tag.
+    call(
+        &engine_a,
+        "mail.tag",
+        json!({ "ids": [archived_id.clone()], "category": "newsletter", "labels": ["Promo"] }),
+    )
+    .unwrap();
+    until("B receives second manual edit on archived conv", || {
+        let conv = engine_b.core.mail.lookup(&archived_id).unwrap();
+        engine_b.core.mail.tagging().tag_for(&conv).is_some_and(|t| t.category == Category::Newsletter)
+    });
+    call(&engine_a, "mail.undo", json!({})).unwrap();
+    until("B reverts archived conv tag after mail.undo on A", || {
+        let conv = engine_b.core.mail.lookup(&archived_id).unwrap();
+        engine_b.core.mail.tagging().tag_for(&conv).is_some_and(|t| {
+            t.category == Category::Invitation
+                && t.to_respond
+                && t.labels == vec!["Finance", "Tax"]
+                && t.manual
+        })
+    });
+    let saved_b = engine_b.runtime.block_on(async {
+        engine_b.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    assert!(saved_b[&archived_key].manual);
+
+    // 4. Disabling `aiTagging.enabled` on A emits `"tags"` on B (not just `"settings"`).
+    while b_events.try_recv().is_ok() {}
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "false" })).unwrap();
+    until("B turns tagging off", || {
+        setting_value(&engine_b, "aiTagging.enabled") == json!(false)
+            && call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0]["category"]
+                == Value::Null
+    });
+    until("B emits \"tags\" when aiTagging.enabled turns off", || {
+        let mut found = false;
+        while let Ok(ev) = b_events.try_recv() {
+            if ev == "tags" {
+                found = true;
+            }
+        }
+        found
+    });
+
+    drop(engine_b);
+    drop(engine_a);
+}
+
+/// MS-503: offline tag edits resolve via causal LWW (older offline edits never clobber newer ones),
+/// and `mail.retag` broadcasts a clear epoch that prevents offline devices from resurrecting old
+/// tags while still keeping genuine post-retag edits.
+#[test]
+fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
+    use crate::tagging::{Category, ConversationTag};
+    use std::collections::HashMap;
+
+    let lookup = MemoryLookup::new();
+    let counters = Arc::new(GmailCounters {
+        tokens: AtomicUsize::new(0),
+        labels: AtomicUsize::new(0),
+        listings: AtomicUsize::new(0),
+    });
+    let server = gmail_server(counters);
+    let make_cfg = || {
+        let mut cfg = crate::testkit::server_config(&server);
+        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
+        sign_in_all(&cfg, &[mail_account("me@gmail.com", "google")]);
+        cfg
+    };
+    let (cfg_a, cfg_b) = (make_cfg(), make_cfg());
+
+    let engine_a = Engine::start(cfg_a.clone());
+    let engine_b = Engine::start(cfg_b.clone());
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    until("both engines load inbox and settings", || {
+        call(&engine_a, "mail.list", json!({ "limit": 5 }))
+            .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 3)
+            && call(&engine_b, "mail.list", json!({ "limit": 5 }))
+                .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 3)
+            && setting_value(&engine_b, "aiTagging.enabled") == json!(true)
+    });
+    let convs = call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id0 = convs[0]["id"].as_str().unwrap().to_string();
+    let id1 = convs[1]["id"].as_str().unwrap().to_string();
+    let id2 = convs[2]["id"].as_str().unwrap().to_string();
+    let key0 = crate::tagging::key(&engine_a.core.mail.lookup(&id0).unwrap());
+    let key1 = crate::tagging::key(&engine_a.core.mail.lookup(&id1).unwrap());
+    let key2 = crate::tagging::key(&engine_a.core.mail.lookup(&id2).unwrap());
+
+    // Establish synced baseline on conv 0 and conv 1.
+    call(&engine_a, "mail.tag", json!({ "ids": [id0.clone()], "category": "people", "labels": ["Base"] })).unwrap();
+    call(&engine_a, "mail.tag", json!({ "ids": [id1.clone()], "category": "notification", "labels": ["Old"] })).unwrap();
+    until("B holds baseline tags", || {
+        let list = call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap();
+        list["conversations"][0]["labels"] == json!(["Base"])
+            && list["conversations"][1]["labels"] == json!(["Old"])
+    });
+
+    // 1. Offline LWW: A goes offline and edits conv 0 at T - 60s; B edits conv 0 at now -> B wins.
+    drop(engine_a);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let stale_tag = ConversationTag {
+        category: Category::Newsletter,
+        to_respond: false,
+        labels: vec!["StaleA".into()],
+        waiting_until: None,
+        synced: false,
+        manual: true,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let c = crate::cache::MailCache::new(cfg_a.support_directory.join("mail.db"), cfg_a.cache_directory.clone());
+        c.apply_tag_changes(false, HashMap::from([(key0.clone(), (stale_tag, Some(now_ms - 60_000)))]), vec![], None);
+        c.flush().await;
+    });
+    call(&engine_b, "mail.tag", json!({ "ids": [id0.clone()], "category": "invitation", "labels": ["FreshB"] })).unwrap();
+
+    let engine_a = Engine::start(cfg_a.clone());
+    until("A adopts B's newer FreshB over A's older offline edit", || {
+        let Ok(list) = call(&engine_a, "mail.list", json!({ "limit": 5 })) else { return false };
+        let convs = list["conversations"].as_array().unwrap();
+        !convs.is_empty() && convs[0]["category"] == json!("invitation") && convs[0]["labels"] == json!(["FreshB"])
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0]["labels"],
+        json!(["FreshB"]),
+        "A's older offline edit must never overwrite B"
+    );
+
+    // 2. Offline LWW reverse: A goes offline and edits conv 0 at T + 5s (newer than B) -> A wins.
+    drop(engine_a);
+    call(&engine_b, "mail.tag", json!({ "ids": [id0.clone()], "category": "people", "labels": ["MidB"] })).unwrap();
+    let newer_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 5_000;
+    let newer_tag = ConversationTag {
+        category: Category::Notification,
+        to_respond: true,
+        labels: vec!["NewerA".into()],
+        waiting_until: None,
+        synced: false,
+        manual: true,
+    };
+    rt.block_on(async {
+        let c = crate::cache::MailCache::new(cfg_a.support_directory.join("mail.db"), cfg_a.cache_directory.clone());
+        c.apply_tag_changes(false, HashMap::from([(key0.clone(), (newer_tag, Some(newer_at)))]), vec![], None);
+        c.flush().await;
+    });
+    let engine_a = Engine::start(cfg_a.clone());
+    until("A loads inbox and B adopts A's newer offline tag NewerA", || {
+        call(&engine_a, "mail.list", json!({ "limit": 5 })).is_ok()
+            && call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0]["labels"]
+                == json!(["NewerA"])
+    });
+
+    // 3. `mail.retag` epoch: B goes offline holding old tags on conv 0 & conv 1.
+    //    A runs `mail.retag`, tags ONLY conv 0 post-retag (leaving conv 1 untagged).
+    //    B also makes a genuine post-retag edit on conv 2 while offline.
+    //    When B comes back online: conv 1 is cleared (never resurrected!), conv 0 adopts A's
+    //    post-retag tag, and conv 2's post-retag edit syncs to A!
+    drop(engine_b);
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "all" })).unwrap();
+    call(&engine_a, "mail.retag", json!({})).unwrap();
+    call(&engine_a, "mail.tag", json!({ "ids": [id0.clone()], "category": "people", "labels": ["AfterRetag"] })).unwrap();
+
+    let post_epoch_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 10_000;
+    let post_b_tag = ConversationTag {
+        category: Category::Invitation,
+        to_respond: false,
+        labels: vec!["PostEpochB".into()],
+        waiting_until: None,
+        synced: false,
+        manual: true,
+    };
+    rt.block_on(async {
+        let c = crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone());
+        c.apply_tag_changes(false, HashMap::from([(key2.clone(), (post_b_tag, Some(post_epoch_at)))]), vec![], None);
+        c.flush().await;
+    });
+
+    let engine_b = Engine::start(cfg_b.clone());
+    until("B adopts A's retag epoch and post-retag tag, and A receives B's post-retag edit", || {
+        let Ok(list_b) = call(&engine_b, "mail.list", json!({ "limit": 5 })) else { return false };
+        let convs_b = list_b["conversations"].as_array().unwrap();
+        let list_a = call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).unwrap();
+        let convs_a = list_a["conversations"].as_array().unwrap();
+        convs_b.len() >= 3
+            && convs_b[0]["labels"] == json!(["AfterRetag"])
+            && convs_b[1]["labels"] == json!([])
+            && convs_a[2]["labels"] == json!(["PostEpochB"])
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let saved_a = engine_a.runtime.block_on(async {
+        engine_a.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_a.support_directory.join("mail.db"), cfg_a.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    let saved_b = engine_b.runtime.block_on(async {
+        engine_b.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    assert!(!saved_a.contains_key(&key1), "old pre-retag tag on conv 1 must not resurrect on A");
+    assert!(!saved_b.contains_key(&key1), "old pre-retag tag on conv 1 must be cleared on B");
+
+    drop(engine_b);
+    drop(engine_a);
+}

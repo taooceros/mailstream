@@ -36,6 +36,11 @@
 //!   to that device's credential key like a credential ([`SealedDropKey`], `account_sync.rs`).
 //! - `v1/cloud` (MS-419): `{"enabled": true|false, "url"?: …, "at": …}`, the group's optional
 //!   Cloudflare fallback setting (`CloudConfig`). Latest `at` wins.
+//! - `v1/tag/<blake3-32-hex>` (MS-503): `{"key": <tagging::key>, "tag": <SyncedTag>|null, "at": …}`,
+//!   cross-device conversation tags (category, waiting + deadline, topic labels, manual flag);
+//!   `tag: null` is a tombstone.
+//! - `v1/tag-epoch` (MS-503): `{"at": …}`, latest `mail.retag` clear timestamp; tag entries with
+//!   `at <= epoch` are superseded.
 //!
 //! Each device writes with its own author, so a key holds one entry per device that wrote it.
 //! Readers take the entry with the latest `at` (`lastSeen` for devices), on a tie the one of the
@@ -74,13 +79,14 @@
 //! module knows nothing of either. It also serves the engine's own protocols between admitted
 //! devices behind the same gate ([`Service`], MS-394: mail bodies), without knowing what they
 //! carry.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::str::FromStr;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
@@ -110,6 +116,7 @@ use tokio::task::JoinHandle;
 use crate::files;
 use crate::signal::{ProcessSignal, next_wake};
 use crate::sync_invite::{Code, Invites};
+use crate::tagging::SyncedTag;
 
 /// The folder in the support folder.
 const FOLDER: &str = "peer-sync";
@@ -134,6 +141,8 @@ const DROP_KEY: &str = "v1/drop/";
 const CLOUD: &str = "v1/cloud";
 const PUSH_CONFIG: &str = "v1/push/";
 const PUSH_REG: &str = "v1/pushreg/";
+pub(crate) const TAG: &str = "v1/tag/";
+pub(crate) const TAG_EPOCH: &str = "v1/tag-epoch";
 /// What the cloud drop's secret is derived from besides the group's write key and the drop key.
 const DROP_SECRET_CONTEXT: &str = "mailstream device sync drop secret v2";
 /// What a device signs to announce its credential key: this, its endpoint id, the key and when.
@@ -216,9 +225,32 @@ pub struct Snapshot {
     pub push_configs: BTreeMap<String, SealedPushConfig>,
     /// Shared push registration metadata (Gmail watch / Graph subscription), by account (MS-444).
     pub push_registrations: BTreeMap<String, PushRegistration>,
+    /// Conversation tags by `tagging::key(conversation)`; `None` is a tombstone (MS-503).
+    pub tags: BTreeMap<String, Stamped<Option<SyncedTag>>>,
+    /// Latest group-wide `mail.retag` clear timestamp (Unix ms); tag entries with `at <= epoch`
+    /// are superseded (MS-503).
+    pub tag_epoch: Option<u64>,
     /// Keys left out above because a value is still downloading: what they hold is unknown,
     /// not absent.
     pub pending: BTreeSet<String>,
+}
+
+/// Only the tag subset of [`Snapshot`], read without touching other prefixes (MS-503).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagsSnapshot {
+    pub tags: BTreeMap<String, Stamped<Option<SyncedTag>>>,
+    pub tag_epoch: Option<u64>,
+    /// Tag or tag-epoch doc keys whose blobs are still downloading.
+    pub pending: BTreeSet<String>,
+}
+
+/// Stable ASCII key in the sync group document for a conversation tag key (`tagging::key`).
+pub fn tag_entry_key(tag_key: &str) -> String {
+    format!("{TAG}{}", tag_key_hash(tag_key))
+}
+
+fn tag_key_hash(tag_key: &str) -> String {
+    blake3::hash(tag_key.as_bytes()).to_hex()[..32].to_string()
 }
 
 /// How a device came into the group, or left it.
@@ -383,6 +415,19 @@ struct AccountValue {
     at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TagValue {
+    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<SyncedTag>,
+    at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TagEpochValue {
+    at: u64,
+}
+
 /// `sync.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -486,7 +531,7 @@ impl Link {
         let inner = self.inner.upgrade().ok_or(PeerSyncError::NoGroup)?;
         let group = inner.group.lock().await;
         let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
-        inner.read(doc).await
+        inner.read_core(doc).await
     }
 }
 
@@ -521,6 +566,10 @@ struct Inner {
     this: Weak<Inner>,
     /// Serializes missing-blob recovery passes so rapid realigns don't duplicate downloads.
     missing_download: tokio::sync::Mutex<()>,
+    /// Monotonic counter bumped whenever remote tag / tag-epoch entries may have arrived.
+    tag_changes: AtomicU64,
+    /// Content-addressed cache of parsed `TagValue` blobs (BLAKE3 hashes are immutable).
+    parsed_tags: StdMutex<HashMap<Hash, TagValue>>,
 }
 
 /// The group this device is in, if any.
@@ -643,6 +692,8 @@ impl PeerSync {
                 services,
                 this: this.clone(),
                 missing_download: tokio::sync::Mutex::new(()),
+                tag_changes: AtomicU64::new(1),
+                parsed_tags: StdMutex::new(HashMap::new()),
             }
         });
         let sync = Self { watchers: watch_network(&inner, foreground), inner };
@@ -697,6 +748,11 @@ impl PeerSync {
         self.inner.changes.subscribe()
     }
 
+    /// Monotonic counter bumped whenever remote tag / tag-epoch entries may have changed.
+    pub fn tag_changes(&self) -> u64 {
+        self.inner.tag_changes.load(Ordering::Acquire)
+    }
+
     /// Starts a new group with this device in it, carrying over what the current group holds
     /// (trusted senders, settings and account records, at their times; no credential keys or
     /// sealed credentials, which belong to the old group's devices), and leaves the current one:
@@ -722,6 +778,16 @@ impl PeerSync {
             for (id, account) in carried.accounts {
                 let value = AccountValue { record: account.value, at: account.at };
                 inner.put(&doc, format!("{ACCOUNT}{id}"), &value).await?;
+            }
+            let tag_epoch = carried.tag_epoch.unwrap_or(0);
+            if let Some(epoch) = carried.tag_epoch {
+                inner.put(&doc, TAG_EPOCH.to_string(), &TagEpochValue { at: epoch }).await?;
+            }
+            for (key, tag) in carried.tags {
+                if tag.at > tag_epoch {
+                    let value = TagValue { key: key.clone(), tag: tag.value, at: tag.at };
+                    inner.put(&doc, tag_entry_key(&key), &value).await?;
+                }
             }
         }
         if !inner.legacy() {
@@ -864,6 +930,21 @@ impl PeerSync {
         self.inner.read(doc).await
     }
 
+    /// The group's non-tag state (settings, accounts, devices, admissions, push, cloud),
+    /// skipping `v1/tag/*` blobs so status and settings/account reconciles stay O(1) in tag count.
+    pub async fn core_snapshot(&self) -> Result<Snapshot> {
+        let group = self.inner.group.lock().await;
+        let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
+        self.inner.read_core(doc).await
+    }
+
+    /// Only the group's tags and retag epoch (`v1/tag/*` and `v1/tag-epoch`).
+    pub async fn tags_snapshot(&self) -> Result<TagsSnapshot> {
+        let group = self.inner.group.lock().await;
+        let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
+        self.inner.read_tags(doc).await
+    }
+
     /// Records `address` (any case) as trusted or not at `at` (Unix ms); `false` when the group
     /// already holds a value from `at` or later, which stays.
     pub async fn set_trusted(&self, address: &str, trusted: bool, at: u64) -> Result<bool> {
@@ -948,6 +1029,40 @@ impl PeerSync {
         self.set(format!("{PUSH_REG}{account}"), registration, registration.at).await
     }
 
+    /// Records conversation tag `key` (`None`: tombstone) at `at` (Unix ms); `false` when the
+    /// group already holds an entry from `at` or later, which stays (MS-503).
+    pub async fn set_tag(&self, key: &str, tag: Option<SyncedTag>, at: u64) -> Result<bool> {
+        let doc_key = tag_entry_key(key);
+        self.set(doc_key, &TagValue { key: key.to_string(), tag, at }, at).await
+    }
+
+    /// Batch-records multiple conversation tags under one group lock; returns keys written.
+    pub async fn set_tags(&self, writes: Vec<(String, Option<SyncedTag>, u64)>) -> Result<Vec<String>> {
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = &self.inner;
+        let group = inner.group.lock().await;
+        let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
+        let mut written = Vec::new();
+        for (key, tag, at) in writes {
+            let doc_key = tag_entry_key(&key);
+            let current = inner.collect(doc, Query::key_exact(&doc_key).build()).await?;
+            if current.iter().any(|found| found.record.as_ref().is_some_and(|record| record.at() >= at)) {
+                continue;
+            }
+            inner.put(doc, doc_key, &TagValue { key: key.clone(), tag, at }).await?;
+            written.push(key);
+        }
+        Ok(written)
+    }
+
+    /// Records the group-wide `mail.retag` clear epoch `at` (Unix ms); `false` when the group
+    /// already holds an epoch from `at` or later (MS-503).
+    pub async fn set_tag_epoch(&self, at: u64) -> Result<bool> {
+        self.set(TAG_EPOCH.to_string(), &TagEpochValue { at }, at).await
+    }
+
     /// Removes device `id` (an endpoint id) from the group (MS-396): records its removal, so
     /// every device that reads it lets it in no more and ends its connections. The engine then
     /// withdraws the credentials sealed to it and makes the cloud drop a new key it never gets
@@ -957,7 +1072,7 @@ impl PeerSync {
         let me = inner.endpoint().id();
         let group = inner.group.lock().await;
         let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
-        let snapshot = inner.read(doc).await?;
+        let snapshot = inner.read_core(doc).await?;
         let device = EndpointId::from_str(id.trim())
             .ok()
             .filter(|device| snapshot.admitted.contains_key(&device.to_string()) || snapshot.devices.contains_key(&device.to_string()))
@@ -1060,6 +1175,26 @@ impl PeerSync {
                 inner.put(doc, format!("{PUSH_REG}{account}"), registration).await?;
                 wrote = true;
             }
+        }
+        let mut tag_wrote = false;
+        if let Some(epoch) = incoming.tag_epoch
+            && newer(epoch, current.tag_epoch)
+        {
+            inner.put(doc, TAG_EPOCH.to_string(), &TagEpochValue { at: epoch }).await?;
+            wrote = true;
+            tag_wrote = true;
+        }
+        let effective_epoch = current.tag_epoch.max(incoming.tag_epoch).unwrap_or(0);
+        for (key, tag) in &incoming.tags {
+            if tag.at > effective_epoch && newer(tag.at, current.tags.get(key).map(|have| have.at)) {
+                let value = TagValue { key: key.clone(), tag: tag.value.clone(), at: tag.at };
+                inner.put(doc, tag_entry_key(key), &value).await?;
+                wrote = true;
+                tag_wrote = true;
+            }
+        }
+        if tag_wrote {
+            inner.tag_changes.fetch_add(1, Ordering::Release);
         }
         Ok(wrote)
     }
@@ -1176,6 +1311,7 @@ impl Inner {
             None
         };
         group.doc = Some(doc);
+        self.tag_changes.fetch_add(1, Ordering::Release);
         if let Some(doc) = active_doc {
             self.spawn_missing_downloads(doc, Vec::new());
         }
@@ -1191,10 +1327,14 @@ impl Inner {
     ) -> Result<()> {
         if let Some(events) = group.events.take() {
             events.abort();
+            let _ = events.await;
         }
         if let Some(previous) = group.doc.take() {
             previous.leave().await.ok();
-            self.docs.drop_doc(previous.id()).await.map_err(failed)?;
+            let id = previous.id();
+            let _ = previous.close().await;
+            let _ = self.missing_download.lock().await;
+            self.docs.drop_doc(id).await.map_err(failed)?;
         }
         group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone(), self.this.clone()));
         self.describe(&doc).await?;
@@ -1202,6 +1342,7 @@ impl Inner {
         group.file.vouched = None;
         group.file.namespace = Some(doc.id().to_string());
         group.doc = Some(doc);
+        self.tag_changes.fetch_add(1, Ordering::Release);
         group.file.write(&self.directory)
     }
 
@@ -1281,6 +1422,7 @@ impl Inner {
         extra_peers.push(by);
         doc.start_sync(nodes).await.map_err(failed)?;
         drop(group);
+        self.tag_changes.fetch_add(1, Ordering::Release);
         self.services_online();
         self.spawn_missing_downloads(doc, extra_peers);
         Ok(())
@@ -1338,6 +1480,7 @@ impl Inner {
             }
             if download_batch(other_hashes, candidate_peers(&inner)).await {
                 inner.gate.load(&doc).await;
+                inner.tag_changes.fetch_add(1, Ordering::Release);
                 inner.changes.send_modify(|count| *count += 1);
             }
         });
@@ -1358,16 +1501,44 @@ impl Inner {
     }
 
     async fn read(&self, doc: &Doc) -> Result<Snapshot> {
+        let mut snapshot = self.read_core(doc).await?;
+        let tags = self.read_tags(doc).await?;
+        snapshot.tags = tags.tags;
+        snapshot.tag_epoch = tags.tag_epoch;
+        snapshot.pending.extend(tags.pending);
+        Ok(snapshot)
+    }
+
+    async fn read_core(&self, doc: &Doc) -> Result<Snapshot> {
         let mut snapshot = Snapshot::default();
         let mut newest: BTreeMap<String, ((u64, [u8; 32]), Record)> = BTreeMap::new();
-        for Found { key, author, record } in self.collect(doc, Query::key_prefix(PREFIX).build()).await? {
+        let blobs = self.blob_store().blobs();
+        let mut entries = pin!(doc.get_many(Query::key_prefix(PREFIX).build()).await.map_err(failed)?);
+        while let Some(entry) = entries.next().await {
+            let entry = entry.map_err(failed)?;
+            let Ok(key) = std::str::from_utf8(entry.key()) else { continue };
+            if key.starts_with(TAG) || key == TAG_EPOCH {
+                continue;
+            }
+            let hash = entry.content_hash();
+            let data = match blobs.status(hash).await {
+                Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
+                _ => None,
+            };
+            let record = match data {
+                Some(data) => match Record::parse(key, &data) {
+                    Some(record) => Some(record),
+                    None => continue,
+                },
+                None => None,
+            };
             let Some(record) = record else {
-                snapshot.pending.insert(key);
+                snapshot.pending.insert(key.to_string());
                 continue;
             };
-            let rank = (record.at(), author);
-            if newest.get(&key).is_none_or(|(kept, _)| rank > *kept) {
-                newest.insert(key, (rank, record));
+            let rank = (record.at(), *entry.author().as_bytes());
+            if newest.get(key).is_none_or(|(kept, _)| rank > *kept) {
+                newest.insert(key.to_string(), (rank, record));
             }
         }
         for (key, (_, record)) in newest {
@@ -1415,9 +1586,79 @@ impl Inner {
                 Record::PushReg(registration) => {
                     snapshot.push_registrations.insert(key[PUSH_REG.len()..].to_string(), registration);
                 }
+                Record::Tag(_) | Record::TagEpoch(_) => {}
             }
         }
         Ok(snapshot)
+    }
+
+    async fn read_tags(&self, doc: &Doc) -> Result<TagsSnapshot> {
+        let mut out = TagsSnapshot::default();
+        let mut best_epoch: Option<(u64, [u8; 32])> = None;
+        for Found { key, author, record } in self.collect(doc, Query::key_exact(TAG_EPOCH).build()).await? {
+            let Some(Record::TagEpoch(epoch)) = record else {
+                out.pending.insert(key);
+                continue;
+            };
+            let rank = (epoch.at, author);
+            if best_epoch.is_none_or(|kept| rank > kept) {
+                best_epoch = Some(rank);
+            }
+        }
+        if !out.pending.contains(TAG_EPOCH)
+            && let Some((at, _)) = best_epoch
+        {
+            out.tag_epoch = Some(at);
+        }
+
+        let blobs = self.blob_store().blobs();
+        let mut entries = pin!(doc.get_many(Query::key_prefix(TAG).build()).await.map_err(failed)?);
+        let mut newest: BTreeMap<String, ((u64, [u8; 32]), TagValue)> = BTreeMap::new();
+        let mut seen_hashes = HashSet::new();
+        while let Some(entry) = entries.next().await {
+            let entry = entry.map_err(failed)?;
+            let Ok(doc_key) = std::str::from_utf8(entry.key()) else { continue };
+            let Some(suffix) = doc_key.strip_prefix(TAG) else { continue };
+            let hash = entry.content_hash();
+            seen_hashes.insert(hash);
+            let cached = self.parsed_tags.lock().expect("tag cache lock").get(&hash).cloned();
+            let value = match cached {
+                Some(val) => {
+                    if tag_key_hash(&val.key) != suffix {
+                        continue;
+                    }
+                    val
+                }
+                None => {
+                    let data = match blobs.status(hash).await {
+                        Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
+                        _ => None,
+                    };
+                    let Some(data) = data else {
+                        out.pending.insert(doc_key.to_string());
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_slice::<TagValue>(&data) else { continue };
+                    if tag_key_hash(&val.key) != suffix {
+                        continue;
+                    }
+                    self.parsed_tags.lock().expect("tag cache lock").insert(hash, val.clone());
+                    val
+                }
+            };
+            let rank = (value.at, *entry.author().as_bytes());
+            if newest.get(doc_key).is_none_or(|(kept, _)| rank > *kept) {
+                newest.insert(doc_key.to_string(), (rank, value));
+            }
+        }
+        self.parsed_tags.lock().expect("tag cache lock").retain(|hash, _| seen_hashes.contains(hash));
+        for (doc_key, (_, value)) in newest {
+            if out.pending.contains(&doc_key) {
+                continue;
+            }
+            out.tags.insert(value.key, Stamped { value: value.tag, at: value.at });
+        }
+        Ok(out)
     }
 }
 
@@ -1441,6 +1682,8 @@ enum Record {
     Cloud(CloudConfig),
     PushConfig(SealedPushConfig),
     PushReg(PushRegistration),
+    Tag(TagValue),
+    TagEpoch(TagEpochValue),
 }
 
 impl Record {
@@ -1471,6 +1714,11 @@ impl Record {
             serde_json::from_slice(data).ok().map(Self::PushConfig)
         } else if key.starts_with(PUSH_REG) {
             serde_json::from_slice(data).ok().map(Self::PushReg)
+        } else if let Some(hash) = key.strip_prefix(TAG) {
+            let value: TagValue = serde_json::from_slice(data).ok()?;
+            (tag_key_hash(&value.key) == hash).then_some(Self::Tag(value))
+        } else if key == TAG_EPOCH {
+            serde_json::from_slice(data).ok().map(Self::TagEpoch)
         } else {
             None
         }
@@ -1490,6 +1738,8 @@ impl Record {
             Self::Cloud(config) => config.at,
             Self::PushConfig(config) => config.at,
             Self::PushReg(registration) => registration.at,
+            Self::Tag(value) => value.at,
+            Self::TagEpoch(epoch) => epoch.at,
         }
     }
 }
@@ -1515,9 +1765,21 @@ fn follow<E: Send + 'static>(
             if admission || matches!(event, Ok(LiveEvent::ContentReady { .. })) {
                 gate.load(&doc).await;
             }
-            if let Ok(LiveEvent::InsertRemote { content_status: ContentStatus::Complete, .. } | LiveEvent::ContentReady { .. }) =
-                event
+            if let Ok(
+                LiveEvent::InsertRemote { ref entry, content_status: ContentStatus::Complete, .. },
+            ) = event
             {
+                let key = entry.key();
+                if (key.starts_with(TAG.as_bytes()) || key == TAG_EPOCH.as_bytes())
+                    && let Some(inner) = inner.upgrade()
+                {
+                    inner.tag_changes.fetch_add(1, Ordering::Release);
+                }
+                changes.send_modify(|count| *count += 1);
+            } else if let Ok(LiveEvent::ContentReady { .. }) = event {
+                if let Some(inner) = inner.upgrade() {
+                    inner.tag_changes.fetch_add(1, Ordering::Release);
+                }
                 changes.send_modify(|count| *count += 1);
             } else if let Ok(LiveEvent::SyncFinished(sync)) = event
                 && sync.result.is_ok()

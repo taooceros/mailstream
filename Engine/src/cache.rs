@@ -8,12 +8,12 @@
 //!
 //! Writes are queued in call order to one writer task, which also encodes, so the last write
 //! for a row wins and callers never wait. Reads go to their own connection.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OnceCell, mpsc, oneshot};
@@ -23,8 +23,9 @@ use crate::calendar::CalendarCopy;
 use crate::calendar_api::CalendarPart;
 use crate::chat_model::{ChatAccount, ChatMessagePage, ChatSpaceKey, ChatSpaceList};
 use crate::model::{Account, Envelope, Mailbox, MailboxKey, MessageContent, MessageRef};
+use crate::peer_sync::Stamped;
 use crate::signal::ProcessSignal;
-use crate::tagging::ConversationTag;
+use crate::tagging::{ConversationTag, SyncedTag};
 
 pub const CONTENT_VERSION: u32 = 3;
 pub const SCHEME: &str = "mscid";
@@ -37,6 +38,8 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS chat_messages (key TEXT PRIMARY KEY, value BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS calendars (key TEXT PRIMARY KEY, value BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS tags (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS tag_meta (key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS tag_bridged (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value BLOB);
     CREATE TABLE IF NOT EXISTS listings (key TEXT PRIMARY KEY, next TEXT);
     CREATE TABLE IF NOT EXISTS envelopes (
         listing TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, value BLOB NOT NULL,
@@ -83,6 +86,12 @@ pub struct CachedListing {
     pub next: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct TagBridgedMeta {
+    namespace: String,
+    epoch: u64,
+}
+
 enum Write {
     Value { table: Table, key: String, value: Vec<u8> },
     Remove { table: Table, key: String },
@@ -90,6 +99,19 @@ enum Write {
     /// AI tags, encoded, written over the same keys.
     Tags(Vec<(String, Vec<u8>)>),
     ClearTags,
+    TagBatch {
+        clear_all: bool,
+        upsert: Vec<(String, Vec<u8>, Option<u64>)>,
+        remove: Vec<String>,
+        epoch: Option<u64>,
+    },
+    TagBridged {
+        namespace: String,
+        epoch: u64,
+        clear_existing: bool,
+        upsert: Vec<(String, u64, Option<Vec<u8>>)>,
+        remove: Vec<String>,
+    },
     Flush(oneshot::Sender<()>),
     Checkpoint(oneshot::Sender<()>),
 }
@@ -229,7 +251,7 @@ impl MailCache {
             }
             // Tag writes tell every Mailstream process to read the tags again, landed or not,
             // as the Swift engine's `MailCache.saveTags` does.
-            let signals = matches!(write, Write::Tags(_) | Write::ClearTags);
+            let signals = matches!(write, Write::Tags(_) | Write::ClearTags | Write::TagBatch { .. });
             if connection.is_none() {
                 connection = database.connection().await;
             }
@@ -256,7 +278,13 @@ impl MailCache {
                     .map(drop),
                 Write::Listing { key, listing } => Self::replace_listing(db, key, listing).await,
                 Write::Tags(tags) => Self::set_tags(db, tags).await,
-                Write::ClearTags => db.execute("DELETE FROM tags", ()).await.map(drop),
+                Write::ClearTags => Self::clear_tags_tx(db, None).await,
+                Write::TagBatch { clear_all, upsert, remove, epoch } => {
+                    Self::apply_tag_batch(db, clear_all, upsert, remove, epoch).await
+                }
+                Write::TagBridged { namespace, epoch, clear_existing, upsert, remove } => {
+                    Self::write_tag_bridged(db, namespace, epoch, clear_existing, upsert, remove).await
+                }
                 Write::Flush(_) | Write::Checkpoint(_) => unreachable!("answered above"),
             };
             if let Err(error) = result {
@@ -277,6 +305,98 @@ impl MailCache {
             for (key, value) in tags {
                 insert.execute(vec![SqlValue::Text(key), SqlValue::Blob(value)]).await?;
             }
+            db.execute("COMMIT", ()).await.map(drop)
+        }
+        .await;
+        if result.is_err() {
+            let _ = db.execute("ROLLBACK", ()).await;
+        }
+        result
+    }
+
+    async fn clear_tags_tx(db: &turso::Connection, epoch: Option<u64>) -> turso::Result<()> {
+        Self::apply_tag_batch(db, true, Vec::new(), Vec::new(), epoch).await
+    }
+
+    async fn apply_tag_batch(
+        db: &turso::Connection,
+        clear_all: bool,
+        upsert: Vec<(String, Vec<u8>, Option<u64>)>,
+        remove: Vec<String>,
+        epoch: Option<u64>,
+    ) -> turso::Result<()> {
+        db.execute("BEGIN", ()).await?;
+        let result = async {
+            if clear_all {
+                db.execute("DELETE FROM tags", ()).await?;
+                db.execute("DELETE FROM tag_meta", ()).await?;
+            }
+            if !remove.is_empty() {
+                let mut del_tag = db.prepare("DELETE FROM tags WHERE key = ?").await?;
+                let mut del_meta = db.prepare("DELETE FROM tag_meta WHERE key = ?").await?;
+                for key in remove {
+                    del_tag.execute(vec![SqlValue::Text(key.clone())]).await?;
+                    del_meta.execute(vec![SqlValue::Text(key)]).await?;
+                }
+            }
+            if !upsert.is_empty() {
+                let mut ins_tag = db.prepare("INSERT OR REPLACE INTO tags (key, value) VALUES (?, ?)").await?;
+                let mut ins_meta = db.prepare("INSERT OR REPLACE INTO tag_meta (key, updated_at) VALUES (?, ?)").await?;
+                for (key, value, updated_at) in upsert {
+                    ins_tag.execute(vec![SqlValue::Text(key.clone()), SqlValue::Blob(value)]).await?;
+                    if let Some(at) = updated_at {
+                        ins_meta.execute(vec![SqlValue::Text(key), SqlValue::Integer(at as i64)]).await?;
+                    }
+                }
+            }
+            if let Some(epoch) = epoch {
+                db.execute(
+                    "INSERT INTO state (key, value) VALUES ('tagEpoch', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    vec![SqlValue::Blob(encode(&epoch))],
+                )
+                .await?;
+            }
+            db.execute("COMMIT", ()).await.map(drop)
+        }
+        .await;
+        if result.is_err() {
+            let _ = db.execute("ROLLBACK", ()).await;
+        }
+        result
+    }
+
+    async fn write_tag_bridged(
+        db: &turso::Connection,
+        namespace: String,
+        epoch: u64,
+        clear_existing: bool,
+        upsert: Vec<(String, u64, Option<Vec<u8>>)>,
+        remove: Vec<String>,
+    ) -> turso::Result<()> {
+        db.execute("BEGIN", ()).await?;
+        let result = async {
+            if clear_existing {
+                db.execute("DELETE FROM tag_bridged", ()).await?;
+            }
+            if !remove.is_empty() {
+                let mut del = db.prepare("DELETE FROM tag_bridged WHERE key = ?").await?;
+                for key in remove {
+                    del.execute(vec![SqlValue::Text(key)]).await?;
+                }
+            }
+            if !upsert.is_empty() {
+                let mut ins = db.prepare("INSERT OR REPLACE INTO tag_bridged (key, at, value) VALUES (?, ?, ?)").await?;
+                for (key, at, value) in upsert {
+                    let val = value.map_or(SqlValue::Null, SqlValue::Blob);
+                    ins.execute(vec![SqlValue::Text(key), SqlValue::Integer(at as i64), val]).await?;
+                }
+            }
+            let meta = TagBridgedMeta { namespace, epoch };
+            db.execute(
+                "INSERT INTO state (key, value) VALUES ('tagBridgedMeta', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                vec![SqlValue::Blob(encode(&meta))],
+            )
+            .await?;
             db.execute("COMMIT", ()).await.map(drop)
         }
         .await;
@@ -434,6 +554,113 @@ impl MailCache {
     /// Forgets every tag, then tells every Mailstream process.
     pub fn clear_tags(&self) {
         let _ = self.writes.send(Write::ClearTags);
+    }
+
+    /// Loads all tags alongside their local edit timestamps (`tag_meta`) and latest retag epoch.
+    pub async fn load_tags_full(&self) -> (HashMap<String, ConversationTag>, HashMap<String, u64>, u64) {
+        self.database
+            .read(async |db| {
+                let mut tags = HashMap::new();
+                let mut rows = db.query("SELECT key, value FROM tags", ()).await?;
+                while let Some(row) = rows.next().await? {
+                    if let (Some(key), Some(value)) = (text(row.get_value(0)?), blob(row.get_value(1)?))
+                        && let Ok(tag) = serde_json::from_slice(&value)
+                    {
+                        tags.insert(key, tag);
+                    }
+                }
+                drop(rows);
+
+                let mut meta = HashMap::new();
+                let mut rows = db.query("SELECT key, updated_at FROM tag_meta", ()).await?;
+                while let Some(row) = rows.next().await? {
+                    if let (Some(key), SqlValue::Integer(at)) = (text(row.get_value(0)?), row.get_value(1)?)
+                        && at > 0
+                    {
+                        meta.insert(key, at as u64);
+                    }
+                }
+                drop(rows);
+
+                let mut epoch = 0u64;
+                let mut rows = db.query("SELECT value FROM state WHERE key = 'tagEpoch'", ()).await?;
+                if let Some(row) = rows.next().await?
+                    && let Some(data) = blob(row.get_value(0)?)
+                    && let Ok(parsed) = serde_json::from_slice::<u64>(&data)
+                {
+                    epoch = parsed;
+                }
+                Ok((tags, meta, epoch))
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Atomically writes tag updates (with optional per-key edit timestamps), removals, and/or
+    /// a new retag epoch, then signals other Mailstream processes.
+    pub fn apply_tag_changes(
+        &self,
+        clear_all: bool,
+        upsert: HashMap<String, (ConversationTag, Option<u64>)>,
+        remove: Vec<String>,
+        epoch: Option<u64>,
+    ) {
+        let rows = upsert.into_iter().map(|(key, (tag, at))| (key, encode(&tag), at)).collect();
+        let _ = self.writes.send(Write::TagBatch { clear_all, upsert: rows, remove, epoch });
+    }
+
+    /// Forgets every tag and records the retag epoch `epoch`, then signals every Mailstream process.
+    pub fn clear_tags_at(&self, epoch: u64) {
+        self.apply_tag_changes(true, HashMap::new(), Vec::new(), Some(epoch));
+    }
+
+    /// Loads the persisted per-sync-group bridged tag baseline from `mail.db`.
+    pub async fn load_tag_bridged(&self) -> (Option<String>, u64, BTreeMap<String, Stamped<Option<SyncedTag>>>) {
+        self.database
+            .read(async |db| {
+                let mut namespace = None;
+                let mut epoch = 0u64;
+                let mut rows = db.query("SELECT value FROM state WHERE key = 'tagBridgedMeta'", ()).await?;
+                if let Some(row) = rows.next().await?
+                    && let Some(data) = blob(row.get_value(0)?)
+                    && let Ok(meta) = serde_json::from_slice::<TagBridgedMeta>(&data)
+                {
+                    namespace = Some(meta.namespace);
+                    epoch = meta.epoch;
+                }
+                drop(rows);
+
+                let mut entries = BTreeMap::new();
+                let mut rows = db.query("SELECT key, at, value FROM tag_bridged", ()).await?;
+                while let Some(row) = rows.next().await? {
+                    let Some(key) = text(row.get_value(0)?) else { continue };
+                    let SqlValue::Integer(at) = row.get_value(1)? else { continue };
+                    let value = match row.get_value(2)? {
+                        SqlValue::Null => None,
+                        other => match blob(other).and_then(|bytes| serde_json::from_slice::<SyncedTag>(&bytes).ok()) {
+                            Some(tag) => Some(tag),
+                            None => continue,
+                        },
+                    };
+                    entries.insert(key, Stamped { value, at: at.max(0) as u64 });
+                }
+                Ok((namespace, epoch, entries))
+            })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Persists an incremental delta of bridged tag baseline rows for `namespace`.
+    pub fn save_tag_bridged_delta(
+        &self,
+        namespace: String,
+        epoch: u64,
+        clear_existing: bool,
+        upsert: Vec<(String, u64, Option<SyncedTag>)>,
+        remove: Vec<String>,
+    ) {
+        let rows = upsert.into_iter().map(|(k, at, v)| (k, at, v.map(|t| encode(&t)))).collect();
+        let _ = self.writes.send(Write::TagBridged { namespace, epoch, clear_existing, upsert: rows, remove });
     }
 
     // MARK: Listings

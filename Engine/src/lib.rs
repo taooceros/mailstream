@@ -625,6 +625,13 @@ impl Engine {
         if let Some(sync) = &core.device_sync {
             let host: std::sync::Weak<dyn account_sync::AccountHost> = Arc::downgrade(&core) as _;
             sync.attach_accounts(host);
+            sync.attach_tags(Arc::downgrade(core.mail.tagging()));
+            let sync_weak = Arc::downgrade(sync);
+            core.mail.tagging().on_sync_change(move || {
+                if let Some(sync) = sync_weak.upgrade() {
+                    sync.tags_changed();
+                }
+            });
             let sync_weak = Arc::downgrade(sync);
             push.on_registrations(move || {
                 if let Some(sync) = sync_weak.upgrade() {

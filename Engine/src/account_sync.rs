@@ -284,7 +284,7 @@ pub(crate) async fn reconcile(
 ) -> Result<Reconciled, EngineError> {
     let key = CredentialKey::load_or_create(pass.host.keychain()).map_err(EngineError::failed)?;
     let sync = pass.sync;
-    let mut snapshot = sync.snapshot().await.map_err(map_error)?;
+    let mut snapshot = sync.core_snapshot().await.map_err(map_error)?;
     let mut wrote = sync.announce_device_key(&key.public()).await.map_err(map_error)?;
     let mut issued = Issued::read(pass.support_directory);
     let local = local_records(pass.host);
@@ -322,7 +322,7 @@ pub(crate) async fn reconcile(
         }
     }
     if wrote {
-        snapshot = sync.snapshot().await.map_err(map_error)?;
+        snapshot = sync.core_snapshot().await.map_err(map_error)?;
     }
 
     // The group's records, and credentials sealed to this device.

@@ -25,9 +25,9 @@
 //! topics (`carry`), and only whether it waits on the user is judged again, by the tagger or by
 //! another device's tag on the server; until then lists show the user's tag, not waiting.
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,7 @@ use crate::commands::Arguments;
 use crate::content::Contents;
 use crate::model::{Conversation, Date, MailMessage, MailboxRole, ProviderCategory, now};
 use crate::omp::{self, Backend, Item, Options, Tagger, Tools};
+use crate::peer_sync::Stamped;
 use crate::settings::{Setting, Settings};
 use crate::signal::ProcessSignal;
 use crate::tagsync::{self, Push, Step};
@@ -105,6 +106,44 @@ impl ConversationTag {
     /// `to_respond`, unless the ask has lapsed by `now`.
     pub fn is_waiting(&self, now: Date) -> bool {
         self.to_respond && self.waiting_until.is_none_or(|until| now < until)
+    }
+}
+
+/// The cross-device state of a conversation's tag synced over iroh (`v1/tag/*`, MS-503):
+/// everything in [`ConversationTag`] except the purely local provider-sync flag `synced`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedTag {
+    pub category: Category,
+    pub to_respond: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_until: Option<Date>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+}
+
+impl SyncedTag {
+    pub fn from_tag(tag: &ConversationTag) -> Self {
+        Self {
+            category: tag.category,
+            to_respond: tag.to_respond,
+            labels: tag.labels.clone(),
+            waiting_until: tag.waiting_until,
+            manual: tag.manual,
+        }
+    }
+
+    pub fn into_tag(self, synced: bool) -> ConversationTag {
+        ConversationTag {
+            category: self.category,
+            to_respond: self.to_respond,
+            labels: self.labels,
+            waiting_until: self.waiting_until,
+            synced,
+            manual: self.manual,
+        }
     }
 }
 
@@ -180,6 +219,60 @@ struct State {
     /// `retag_all` cleared the tags and the tagger has not caught up: the server's tags are
     /// not taken meanwhile, so the new ones replace them.
     retagging: bool,
+    /// Per-key Unix ms timestamp of the last local or synced change to `tags` (`tag_meta` table).
+    /// Keys loaded from a pre-MS-503 `mail.db` without `tag_meta` are absent (0).
+    tag_updated_at: HashMap<String, u64>,
+    /// Latest `mail.retag` clear epoch (Unix ms); 0 if never retagged.
+    tag_epoch: u64,
+    /// Keys changed locally since the last `DeviceSync` reconcile.
+    dirty_tags: HashSet<String>,
+    /// `tag_epoch` advanced locally since the last `DeviceSync` reconcile.
+    dirty_epoch: bool,
+    /// Full diff against `tag_bridged` is needed (startup, reload from another process, or race).
+    full_sync_needed: bool,
+    /// Conversations manually edited/undone via `edit`/`put_back` so provider `tagsync` also
+    /// uploads non-Inbox manual edits.
+    pending_pushes: HashMap<String, Conversation>,
+    /// Grace deadline after adopting a remote `tag_epoch` via iroh, preventing `tagsync` from
+    /// resurrecting stale pre-retag provider labels before the retagging device updates the server.
+    remote_retag_until: Option<Instant>,
+}
+
+impl State {
+    fn next_edit_at(&self, key: &str) -> u64 {
+        let prev = self.tag_updated_at.get(key).copied().unwrap_or(0);
+        now_ms().max(self.tag_epoch + 1).max(prev + 1)
+    }
+
+    fn next_epoch(&self) -> u64 {
+        let max_tag = self.tag_updated_at.values().copied().max().unwrap_or(0);
+        now_ms().max(self.tag_epoch + 1).max(max_tag + 1)
+    }
+
+    fn in_remote_retag_grace(&self) -> bool {
+        self.remote_retag_until.is_some_and(|until| Instant::now() < until)
+    }
+}
+
+/// Lightweight probe of whether `Tagging` has unsynced local changes.
+pub(crate) struct TagSyncProbe {
+    pub full_sync_needed: bool,
+    pub dirty_epoch: bool,
+    pub has_dirty_tags: bool,
+}
+
+/// Incremental local tag changes for the fast sync path.
+pub(crate) struct DirtyTagSnapshot {
+    pub dirty_epoch: bool,
+    pub tag_epoch: u64,
+    pub keys: Vec<(String, Option<SyncedTag>, u64)>,
+}
+
+/// Full local tag state for a full sync reconcile.
+pub(crate) struct LocalTagSnapshot {
+    pub tags: HashMap<String, SyncedTag>,
+    pub updated_at: HashMap<String, u64>,
+    pub tag_epoch: u64,
 }
 
 pub struct Tagging {
@@ -197,6 +290,11 @@ pub struct Tagging {
     /// Held by the pass running. A pass aborted between awaits finishes that stretch before it
     /// stops; the next one waits for it, so passes never overlap (`CoalescedTask`).
     running: tokio::sync::Mutex<()>,
+    /// Ensures `mail.db` tags/meta/epoch are loaded once before either `Mail::start` or
+    /// `DeviceSync::reconcile` inspects them.
+    restored: tokio::sync::OnceCell<()>,
+    /// Notifies `DeviceSync` when local tags or `tag_epoch` change (MS-503).
+    on_sync: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Tagging {
@@ -233,6 +331,8 @@ impl Tagging {
             source: OnceLock::new(),
             pusher: OnceLock::new(),
             running: tokio::sync::Mutex::new(()),
+            restored: tokio::sync::OnceCell::new(),
+            on_sync: OnceLock::new(),
         });
         let weak: Weak<Self> = Arc::downgrade(&tagging);
         events.listen(move |event| {
@@ -247,6 +347,17 @@ impl Tagging {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("tagging lock")
+    }
+
+    /// Registers a callback invoked whenever local tags or the retag epoch change (`DeviceSync`).
+    pub(crate) fn on_sync_change(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_sync.set(Box::new(notify));
+    }
+
+    fn notify_sync(&self) {
+        if let Some(notify) = self.on_sync.get() {
+            notify();
+        }
     }
 
     /// Starts offering `source`'s conversations, putting the sync accounts' tags on the server
@@ -273,41 +384,304 @@ impl Tagging {
         });
     }
 
-    /// Adds the tags saved in mail.db, keeping any already made.
+    /// Adds the tags, edit timestamps and retag epoch saved in mail.db, keeping any already made.
+    /// Idempotent so both `Mail::start` and `DeviceSync` can await it safely without racing.
     pub async fn restore(&self) {
-        let saved = self.cache.load_tags().await;
-        if saved.is_empty() {
-            return;
-        }
-        let mut state = self.state();
-        for (key, tag) in saved {
-            state.tags.entry(key).or_insert(tag);
-        }
-        drop(state);
-        self.events.emit_soon("tags");
+        self.restored
+            .get_or_init(|| async {
+                let (saved, meta, epoch) = self.cache.load_tags_full().await;
+                let had_tags = !saved.is_empty();
+                {
+                    let mut state = self.state();
+                    if epoch > state.tag_epoch {
+                        state.tag_epoch = epoch;
+                    }
+                    for (key, tag) in saved {
+                        if state.tags.contains_key(&key) {
+                            continue;
+                        }
+                        let at = meta.get(&key).copied().unwrap_or(0);
+                        if state.tag_epoch > 0 && at <= state.tag_epoch {
+                            continue;
+                        }
+                        state.tags.insert(key.clone(), tag);
+                        if at > 0 {
+                            state.tag_updated_at.insert(key, at);
+                        }
+                    }
+                    state.full_sync_needed = true;
+                }
+                if had_tags {
+                    self.events.emit_soon("tags");
+                }
+                self.notify_sync();
+            })
+            .await;
     }
 
     /// Reads the tags again from mail.db, where every process saves its changes as it makes them.
     async fn reload(&self) {
         self.cache.flush().await;
         let edits = self.state().edits;
-        let saved = self.cache.load_tags().await;
+        let (saved, meta, epoch) = self.cache.load_tags_full().await;
         let mut state = self.state();
         // A change made meanwhile is still on its way to disk; its save signals another reload.
-        if edits != state.edits || saved == state.tags {
+        if edits != state.edits
+            || (saved == state.tags && meta == state.tag_updated_at && epoch == state.tag_epoch)
+        {
             return;
         }
         state.tags = saved;
+        state.tag_updated_at = meta;
+        state.tag_epoch = epoch;
+        state.full_sync_needed = true;
         drop(state);
         self.events.emit_soon("tags");
+        self.notify_sync();
     }
 
-    /// Writes `changed` to mail.db; the cache then tells every process.
-    fn save(&self, state: &mut State, changed: HashMap<String, ConversationTag>) {
+    /// Writes `changed` with their edit timestamps to mail.db; the cache then tells every process.
+    fn save_with_meta(&self, state: &mut State, changed: HashMap<String, (ConversationTag, Option<u64>)>) {
+        state.edits += 1;
+        self.cache.apply_tag_changes(false, changed, Vec::new(), None);
+    }
+
+    /// Writes `synced = true` flag updates without altering `tag_meta` or waking `DeviceSync`.
+    fn save_synced(&self, state: &mut State, changed: HashMap<String, ConversationTag>) {
         state.edits += 1;
         self.cache.save_tags(changed);
     }
 
+    // MARK: - DeviceSync bridge helpers (MS-503)
+
+    pub(crate) async fn load_tag_bridged(&self) -> (Option<String>, u64, BTreeMap<String, Stamped<Option<SyncedTag>>>) {
+        self.cache.load_tag_bridged().await
+    }
+
+    pub(crate) fn save_tag_bridged_delta(
+        &self,
+        namespace: String,
+        epoch: u64,
+        clear_existing: bool,
+        upsert: Vec<(String, u64, Option<SyncedTag>)>,
+        remove: Vec<String>,
+    ) {
+        self.cache.save_tag_bridged_delta(namespace, epoch, clear_existing, upsert, remove);
+    }
+
+    pub(crate) async fn flush_cache(&self) {
+        self.cache.flush().await;
+    }
+
+    pub(crate) fn sync_probe(&self) -> TagSyncProbe {
+        let state = self.state();
+        TagSyncProbe {
+            full_sync_needed: state.full_sync_needed,
+            dirty_epoch: state.dirty_epoch,
+            has_dirty_tags: !state.dirty_tags.is_empty(),
+        }
+    }
+
+    pub(crate) fn sync_take_dirty(&self) -> DirtyTagSnapshot {
+        let state = self.state();
+        let keys = state
+            .dirty_tags
+            .iter()
+            .map(|key| {
+                let tag = state.tags.get(key).map(SyncedTag::from_tag);
+                let at = state.tag_updated_at.get(key).copied().unwrap_or(0);
+                (key.clone(), tag, at)
+            })
+            .collect();
+        DirtyTagSnapshot { dirty_epoch: state.dirty_epoch, tag_epoch: state.tag_epoch, keys }
+    }
+
+    pub(crate) fn sync_snapshot_local(&self) -> LocalTagSnapshot {
+        let state = self.state();
+        let tags = state.tags.iter().map(|(k, v)| (k.clone(), SyncedTag::from_tag(v))).collect();
+        LocalTagSnapshot {
+            tags,
+            updated_at: state.tag_updated_at.clone(),
+            tag_epoch: state.tag_epoch,
+        }
+    }
+
+    /// Marks incrementally pushed keys/epoch clean when no concurrent local edit superseded them.
+    pub(crate) fn sync_mark_pushed(
+        &self,
+        observed_epoch: u64,
+        published_epoch: Option<u64>,
+        pushed: &[(String, Option<SyncedTag>, u64, u64)],
+    ) -> bool {
+        let mut state = self.state();
+        let mut raced = false;
+        let mut db_upsert = HashMap::new();
+        let mut db_epoch = None;
+        if let Some(epoch) = published_epoch {
+            if state.tag_epoch == observed_epoch {
+                if epoch > state.tag_epoch {
+                    state.tag_epoch = epoch;
+                    db_epoch = Some(epoch);
+                }
+                state.dirty_epoch = false;
+            } else {
+                raced = true;
+            }
+        }
+        for (key, expected_tag, observed_at, published_at) in pushed {
+            let current_tag = state.tags.get(key).map(SyncedTag::from_tag);
+            let current_at = state.tag_updated_at.get(key).copied().unwrap_or(0);
+            if current_tag == *expected_tag && current_at == *observed_at {
+                state.dirty_tags.remove(key);
+                if expected_tag.is_some() && *published_at > current_at {
+                    state.tag_updated_at.insert(key.clone(), *published_at);
+                    if let Some(tag) = state.tags.get(key).cloned() {
+                        db_upsert.insert(key.clone(), (tag, Some(*published_at)));
+                    }
+                }
+            } else {
+                raced = true;
+            }
+        }
+        let wrote_db = !db_upsert.is_empty() || db_epoch.is_some();
+        if wrote_db {
+            state.edits += 1;
+            self.cache.apply_tag_changes(false, db_upsert, Vec::new(), db_epoch);
+        }
+        drop(state);
+        if raced {
+            self.notify_sync();
+        }
+        wrote_db
+    }
+
+    /// Applies remote tag sync outcomes atomically while preserving any concurrent local edits.
+    /// Returns `true` if `mail.db` was written.
+    pub(crate) fn sync_apply_remote(
+        &self,
+        adopt_epoch: Option<u64>,
+        upsert: HashMap<String, (SyncedTag, u64)>,
+        timestamp_only: HashMap<String, u64>,
+        remove: Vec<String>,
+        observed_tags: &HashMap<String, SyncedTag>,
+        observed_updated: &HashMap<String, u64>,
+        observed_epoch: u64,
+    ) -> bool {
+        let mut state = self.state();
+        let mut db_upsert: HashMap<String, (ConversationTag, Option<u64>)> = HashMap::new();
+        let mut db_remove: Vec<String> = Vec::new();
+        let mut db_epoch: Option<u64> = None;
+        let mut visible_changed = false;
+        let mut raced = false;
+
+        if let Some(epoch) = adopt_epoch {
+            if state.tag_epoch == observed_epoch && epoch > state.tag_epoch {
+                state.tag_epoch = epoch;
+                state.remote_retag_until = Some(Instant::now() + PUSH_GRACE);
+                db_epoch = Some(epoch);
+                visible_changed = true;
+            } else if state.tag_epoch > epoch {
+                raced = true;
+            }
+        }
+
+        for key in remove {
+            let observed_at = observed_updated.get(&key).copied().unwrap_or(0);
+            let current_at = state.tag_updated_at.get(&key).copied().unwrap_or(0);
+            let current_tag = state.tags.get(&key).map(SyncedTag::from_tag);
+            if current_at != observed_at || current_tag != observed_tags.get(&key).cloned() {
+                raced = true;
+                continue;
+            }
+            if state.tags.remove(&key).is_some() {
+                visible_changed = true;
+            }
+            state.tag_updated_at.remove(&key);
+            state.dirty_tags.remove(&key);
+            state.pending_pushes.remove(&key);
+            state.attempted.remove(&key);
+            db_remove.push(key);
+        }
+
+        let now_inst = Instant::now();
+        for (key, (synced_tag, remote_at)) in upsert {
+            let observed_at = observed_updated.get(&key).copied().unwrap_or(0);
+            let current_at = state.tag_updated_at.get(&key).copied().unwrap_or(0);
+            if current_at != observed_at && current_at > remote_at {
+                raced = true;
+                continue;
+            }
+            if state.tag_epoch > remote_at {
+                raced = true;
+                continue;
+            }
+            let tag = synced_tag.into_tag(true);
+            let changed_value = state.tags.get(&key).map(SyncedTag::from_tag) != Some(SyncedTag::from_tag(&tag));
+            state.tags.insert(key.clone(), tag.clone());
+            state.tag_updated_at.insert(key.clone(), remote_at);
+            state.pushed.insert(key.clone(), now_inst);
+            state.attempted.insert(key.clone());
+            state.pending_pushes.remove(&key);
+            state.dirty_tags.remove(&key);
+            db_upsert.insert(key, (tag, Some(remote_at)));
+            if changed_value {
+                visible_changed = true;
+            }
+        }
+
+        for (key, remote_at) in timestamp_only {
+            let observed_at = observed_updated.get(&key).copied().unwrap_or(0);
+            let current_at = state.tag_updated_at.get(&key).copied().unwrap_or(0);
+            if current_at != observed_at {
+                raced = true;
+                continue;
+            }
+            if state.tag_epoch > remote_at {
+                raced = true;
+                continue;
+            }
+            if let Some(existing) = state.tags.get(&key).cloned() {
+                if current_at != remote_at {
+                    state.tag_updated_at.insert(key.clone(), remote_at);
+                    db_upsert.insert(key.clone(), (existing, Some(remote_at)));
+                }
+                state.dirty_tags.remove(&key);
+            }
+        }
+
+        let mut remaining_dirty = HashSet::new();
+        for key in std::mem::take(&mut state.dirty_tags) {
+            let observed_present = observed_tags.contains_key(&key);
+            let observed_at = observed_updated.get(&key).copied().unwrap_or(0);
+            let current_present = state.tags.contains_key(&key);
+            let current_at = state.tag_updated_at.get(&key).copied().unwrap_or(0);
+            if current_present != observed_present || current_at != observed_at {
+                raced = true;
+                remaining_dirty.insert(key);
+            }
+        }
+        state.dirty_tags = remaining_dirty;
+        if state.tag_epoch == observed_epoch || Some(state.tag_epoch) == adopt_epoch {
+            state.dirty_epoch = false;
+        } else {
+            raced = true;
+        }
+        state.full_sync_needed = raced;
+
+        let wrote_db = !db_upsert.is_empty() || !db_remove.is_empty() || db_epoch.is_some();
+        if wrote_db {
+            state.edits += 1;
+            self.cache.apply_tag_changes(false, db_upsert, db_remove, db_epoch);
+        }
+        drop(state);
+        if visible_changed {
+            self.events.emit_soon("tags");
+        }
+        if raced {
+            self.notify_sync();
+        }
+        wrote_db
+    }
     /// The `aiTagging.enabled` setting as last read.
     pub fn is_enabled(&self) -> bool {
         self.state().enabled
@@ -357,13 +731,15 @@ impl Tagging {
         if !state.enabled {
             return None;
         }
+        let adopt_untagged = !state.retagging && !state.in_remote_retag_grace();
         let kept = kept(&state.tags, conversation, &key(conversation));
         drop(state);
         if let Some(mut tag) = kept {
             tag.to_respond = tag.is_waiting(now());
             return Some(tag);
         }
-        if !self.local_only_accounts().contains(&conversation.account.to_lowercase())
+        if adopt_untagged
+            && !self.local_only_accounts().contains(&conversation.account.to_lowercase())
             && let Step::Adopt(tag) = tagsync::reconcile(None, &conversation.latest().envelope.tags, now(), true)
         {
             return Some(tag);
@@ -419,6 +795,10 @@ impl Tagging {
             state.retagging = false;
             Self::cancel(&mut state);
             self.set_status(&mut state, None, false);
+            drop(state);
+            if was_enabled {
+                self.events.emit_soon("tags");
+            }
             return;
         }
         if was_active && !active_here {
@@ -426,10 +806,16 @@ impl Tagging {
             Self::cancel(&mut state);
             self.set_status(&mut state, None, false);
             drop(state);
+            if !was_enabled {
+                self.events.emit_soon("tags");
+            }
             self.request();
             return;
         }
         drop(state);
+        if !was_enabled {
+            self.events.emit_soon("tags");
+        }
         if active_here && (!was_enabled || !was_active) {
             self.tools.start();
         }
@@ -541,23 +927,34 @@ impl Tagging {
             match self.tagger.tag(batch, &options).await {
                 Ok(verdicts) => {
                     let mut state = self.state();
+                    let batch_at = now_ms().max(state.tag_epoch + 1);
                     // A tag the user set or another device synced meanwhile stays as it is.
-                    let result: HashMap<String, ConversationTag> = verdicts
-                        .into_iter()
-                        .filter(|(key, _)| !state.tags.contains_key(key))
-                        .map(|(key, verdict)| {
-                            let tag = match carried.get(&key) {
-                                Some(previous) => carry(previous, verdict),
-                                None => verdict,
-                            };
-                            (key, tag)
-                        })
-                        .collect();
-                    state.tags.extend(result.clone());
+                    let mut changed = HashMap::new();
+                    for (key, verdict) in verdicts {
+                        if state.tags.contains_key(&key) {
+                            continue;
+                        }
+                        let tag = match carried.get(&key) {
+                            Some(previous) => carry(previous, verdict),
+                            None => verdict,
+                        };
+                        let prev = state.tag_updated_at.get(&key).copied().unwrap_or(0);
+                        let at = batch_at.max(prev + 1);
+                        state.tags.insert(key.clone(), tag.clone());
+                        state.tag_updated_at.insert(key.clone(), at);
+                        state.dirty_tags.insert(key.clone());
+                        changed.insert(key, (tag, Some(at)));
+                    }
                     state.attempted.extend(batch.iter().map(|item| item.id.clone()));
-                    self.save(&mut state, result);
+                    let has_changes = !changed.is_empty();
+                    if has_changes {
+                        self.save_with_meta(&mut state, changed);
+                    }
                     drop(state);
-                    self.events.emit_soon("tags");
+                    if has_changes {
+                        self.events.emit_soon("tags");
+                        self.notify_sync();
+                    }
                     remaining -= batch.len();
                 }
                 Err(message) => {
@@ -630,11 +1027,12 @@ impl Tagging {
         let local_only = self.local_only_accounts();
         let candidates = self.candidates();
         let at = now();
-        let pushes = {
+        let (pushes, adopted_any) = {
             let mut guard = self.state();
             let state = &mut *guard;
             state.pushed.retain(|_, pushed| pushed.elapsed() < PUSH_GRACE);
             state.refused.retain(|_, (_, refused)| refused.elapsed() < PUSH_RETRY);
+            let adopt_untagged = !state.retagging && !state.in_remote_retag_grace();
             let mut adopted = HashMap::new();
             let mut pushes = Vec::new();
             let mut keys = HashSet::new();
@@ -650,7 +1048,7 @@ impl Tagging {
                 if local.as_ref().is_some_and(|tag| tag.synced) && state.pushed.contains_key(&key) {
                     continue;
                 }
-                let tag = match tagsync::reconcile(local.as_ref(), &conversation.latest().envelope.tags, at, !state.retagging) {
+                let tag = match tagsync::reconcile(local.as_ref(), &conversation.latest().envelope.tags, at, adopt_untagged) {
                     Step::Keep => continue,
                     Step::Adopt(tag) => {
                         // Another device tagged a new message in a conversation the user tagged
@@ -661,8 +1059,11 @@ impl Tagging {
                             Some(previous) => carry(previous, tag),
                             None => tag,
                         };
+                        let updated_at = state.next_edit_at(&key);
                         state.tags.insert(key.clone(), tag.clone());
-                        adopted.insert(key.clone(), tag.clone());
+                        state.tag_updated_at.insert(key.clone(), updated_at);
+                        state.dirty_tags.insert(key.clone());
+                        adopted.insert(key.clone(), (tag.clone(), Some(updated_at)));
                         if tag.synced {
                             continue;
                         }
@@ -679,12 +1080,46 @@ impl Tagging {
                 let names = tagsync::names(&tag, at);
                 pushes.push(Push { key, tag, conversation: conversation.clone(), names });
             }
-            if !adopted.is_empty() {
-                self.save(state, adopted);
+            // Also push manual edits/undos on non-Inbox conversations (Archive, Search, Sent, etc.).
+            let extra: Vec<(String, Conversation)> = state
+                .pending_pushes
+                .iter()
+                .filter(|(key, _)| !keys.contains(*key))
+                .map(|(k, c)| (k.clone(), c.clone()))
+                .collect();
+            let mut drop_pending = Vec::new();
+            for (key, conversation) in extra {
+                if local_only.contains(&conversation.account.to_lowercase()) {
+                    drop_pending.push(key);
+                    continue;
+                }
+                let Some(tag) = state.tags.get(&key).cloned() else {
+                    drop_pending.push(key);
+                    continue;
+                };
+                if tag.synced {
+                    drop_pending.push(key);
+                    continue;
+                }
+                if state.refused.get(&key).is_some_and(|(refused, _)| *refused == tag) {
+                    continue;
+                }
+                let names = tagsync::names(&tag, at);
+                pushes.push(Push { key, tag, conversation, names });
+            }
+            for key in drop_pending {
+                state.pending_pushes.remove(&key);
+            }
+            let adopted_any = !adopted.is_empty();
+            if adopted_any {
+                self.save_with_meta(state, adopted);
                 self.events.emit_soon("tags");
             }
-            pushes
+            (pushes, adopted_any)
         };
+        if adopted_any {
+            self.notify_sync();
+        }
         let Some(pusher) = self.pusher.get() else { return };
         if pushes.is_empty() {
             return;
@@ -699,6 +1134,7 @@ impl Tagging {
                 continue;
             }
             state.refused.remove(&key);
+            state.pending_pushes.remove(&key);
             state.pushed.insert(key.clone(), Instant::now());
             // A correction made meanwhile is still to go.
             if let Some(current) = state.tags.get_mut(&key)
@@ -712,7 +1148,7 @@ impl Tagging {
         // The listed envelopes now carry the pushed tags.
         state.fresh = false;
         if !synced.is_empty() {
-            self.save(&mut state, synced);
+            self.save_synced(&mut state, synced);
         }
     }
 
@@ -751,6 +1187,7 @@ impl Tagging {
         waiting: Option<bool>,
         labels: Option<&[String]>,
     ) -> Result<ConversationTag, String> {
+        let local_only = self.local_only_accounts().contains(&conversation.account.to_lowercase());
         let state = self.state();
         if !state.enabled {
             return Err(OFF_MESSAGE.into());
@@ -785,6 +1222,7 @@ impl Tagging {
         if let Some(labels) = labels {
             tag.labels = labels.iter().filter_map(|label| label_text(label)).take(2).collect();
         }
+        let before_synced = existing.as_ref().map(SyncedTag::from_tag);
         if existing.as_ref() != Some(&tag) {
             tag.synced = false;
         }
@@ -792,7 +1230,9 @@ impl Tagging {
         if category.is_some() || labels.is_some() {
             tag.manual = true;
         }
-        self.store(state, conversation, key, tag.clone());
+        let changed_for_sync = before_synced.as_ref() != Some(&SyncedTag::from_tag(&tag))
+            || !state.tags.contains_key(&key);
+        self.store(state, conversation, key, tag.clone(), changed_for_sync, local_only);
         tag.to_respond = tag.is_waiting(now());
         Ok(tag)
     }
@@ -805,6 +1245,7 @@ impl Tagging {
     /// Puts back `before`, a tag a correction replaced (`mail.undo`, MS-280); for an account that
     /// syncs, it goes to the server again in a pass that follows.
     pub fn put_back(self: &Arc<Self>, conversation: &Conversation, mut before: ConversationTag) -> Result<(), String> {
+        let local_only = self.local_only_accounts().contains(&conversation.account.to_lowercase());
         let state = self.state();
         if !state.enabled {
             return Err(OFF_MESSAGE.into());
@@ -814,19 +1255,41 @@ impl Tagging {
             return Ok(());
         }
         before.synced = false;
-        self.store(state, conversation, key, before);
+        self.store(state, conversation, key, before, true, local_only);
         Ok(())
     }
 
-    /// Keeps a tag made here (a correction or its undo), tells the front ends, and sends it to
-    /// the server when the account syncs and it is not there yet.
-    fn store(self: &Arc<Self>, mut state: MutexGuard<'_, State>, conversation: &Conversation, key: String, tag: ConversationTag) {
+    /// Keeps a tag made here (a correction or its undo), tells the front ends, notifies device
+    /// sync, and sends it to the server when the account syncs and it is not there yet.
+    fn store(
+        self: &Arc<Self>,
+        mut state: MutexGuard<'_, State>,
+        conversation: &Conversation,
+        key: String,
+        tag: ConversationTag,
+        changed_for_sync: bool,
+        local_only: bool,
+    ) {
+        let updated_at = if changed_for_sync {
+            let at = state.next_edit_at(&key);
+            state.tag_updated_at.insert(key.clone(), at);
+            state.dirty_tags.insert(key.clone());
+            Some(at)
+        } else {
+            None
+        };
+        if !tag.synced && !local_only {
+            state.pending_pushes.insert(key.clone(), conversation.clone());
+        }
         state.tags.insert(key.clone(), tag.clone());
         state.attempted.insert(key.clone());
-        self.save(&mut state, HashMap::from([(key, tag.clone())]));
+        self.save_with_meta(&mut state, HashMap::from([(key, (tag.clone(), updated_at))]));
         drop(state);
         self.events.emit_soon("tags");
-        if !tag.synced && !self.local_only_accounts().contains(&conversation.account.to_lowercase()) {
+        if changed_for_sync {
+            self.notify_sync();
+        }
+        if !tag.synced && !local_only {
             self.request();
         }
     }
@@ -835,12 +1298,18 @@ impl Tagging {
     pub fn retag_all(self: &Arc<Self>) {
         {
             let mut state = self.state();
+            let epoch = state.next_epoch();
             state.tags.clear();
+            state.tag_updated_at.clear();
+            state.dirty_tags.clear();
+            state.pending_pushes.clear();
+            state.tag_epoch = epoch;
+            state.dirty_epoch = true;
             state.attempted.clear();
             state.backoff_until = None;
             state.edits += 1;
             state.retagging = true;
-            self.cache.clear_tags();
+            self.cache.clear_tags_at(epoch);
             if let Some(debounce) = state.debounce.take() {
                 debounce.abort();
             }
@@ -851,6 +1320,7 @@ impl Tagging {
             self.set_status(&mut state, None, false);
         }
         self.events.emit_soon("tags");
+        self.notify_sync();
         self.request();
     }
 
@@ -928,6 +1398,10 @@ impl Tagging {
             _ => unreachable!("{command} is a tagging command"),
         }
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 fn local_device_id(settings: &Settings) -> Option<String> {

@@ -434,3 +434,162 @@ fn offline_cloud_drop_respects_newer_edit_over_stale_local_startup_push() {
     });
     drop(engine_a);
 }
+
+/// MS-503: conversation tags (including `waitingUntil` and `manual`) and `mail.retag` clear
+/// epochs exchange through the encrypted CloudDrop Worker between devices never online together.
+#[test]
+fn tags_and_retag_epoch_sync_through_the_drop() {
+    use crate::mail_tests::{GmailCounters, gmail_server};
+    use crate::tagging::{Category, ConversationTag};
+    use crate::testkit::{mail_account, server_config, sign_in_all};
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    let (drop_server, groups) = worker();
+    let counters = Arc::new(GmailCounters {
+        tokens: AtomicUsize::new(0),
+        labels: AtomicUsize::new(0),
+        listings: AtomicUsize::new(0),
+    });
+    let mail_server = gmail_server(counters);
+    let make_cfg = || {
+        let mut cfg = server_config(&mail_server);
+        cfg.device_sync = Some(Network::Loopback(MemoryLookup::new()));
+        sign_in_all(&cfg, &[mail_account("me@gmail.com", "google")]);
+        cfg
+    };
+    let (cfg_a, cfg_b) = (make_cfg(), make_cfg());
+
+    // Pair A and B, enable CloudDrop, and keep Gmail tagsync off (`localOnlyAccounts`) so tags
+    // can ONLY travel via CloudDrop.
+    let engine_a = Engine::start(cfg_a.clone());
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    call(&engine_a, "sync.cloud_enable", json!({ "url": drop_server.base })).unwrap();
+    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    let code = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+
+    let engine_b = Engine::start(cfg_b.clone());
+    call(&engine_b, "sync.join", json!({ "ticket": code })).unwrap();
+    call(&engine_b, "sync.cloud_enable", json!({ "url": drop_server.base })).unwrap();
+    until("B to load mailboxes and synced settings", || {
+        call(&engine_b, "mailboxes", json!({})).unwrap()["me@gmail.com"]
+            .as_array()
+            .is_some_and(|boxes| !boxes.is_empty())
+            && call(&engine_b, "config.get", json!({ "key": "aiTagging.localOnlyAccounts" })).unwrap()["value"]
+                == json!(["me@gmail.com"])
+    });
+    drop(engine_b);
+
+    // Wait for A's inbox list, manually tag conv 0 (plus write a tag with `waitingUntil` on conv 1),
+    // upload via CloudDrop, then take A offline.
+    until("A to list inbox", || {
+        call(&engine_a, "mail.list", json!({ "limit": 10 }))
+            .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 3)
+    });
+    let list_a = call(&engine_a, "mail.list", json!({ "limit": 10 })).unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let id0 = list_a[0]["id"].as_str().unwrap().to_string();
+    let id1 = list_a[1]["id"].as_str().unwrap().to_string();
+    let key1 = crate::tagging::key(&engine_a.core.mail.lookup(&id1).unwrap());
+    call(
+        &engine_a,
+        "mail.tag",
+        json!({ "ids": [id0], "category": "invitation", "waiting": true, "labels": ["SecretTrip"] }),
+    )
+    .unwrap();
+    // Inject a future `waitingUntil` tag on conv 1 via MailCache + reload (like another process/AI).
+    let deadline = crate::model::now() + 86_400.0;
+    let tag1 = ConversationTag {
+        category: Category::People,
+        to_respond: true,
+        labels: vec!["Deadline".into()],
+        waiting_until: Some(deadline),
+        synced: false,
+        manual: false,
+    };
+    let db_a = cfg_a.support_directory.join("mail.db");
+    let cache_a = cfg_a.cache_directory.clone();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    engine_a.runtime.block_on(async {
+        let c = crate::cache::MailCache::new(db_a, cache_a);
+        c.apply_tag_changes(false, HashMap::from([(key1.clone(), (tag1.clone(), Some(now_ms + 100)))]), vec![], None);
+        c.flush().await;
+    });
+    until("A reloads conv 1 tag", || {
+        call(&engine_a, "mail.list", json!({ "limit": 10, "cached": true })).unwrap()["conversations"][1]["labels"]
+            == json!(["Deadline"])
+    });
+    call(&engine_a, "sync.now", json!({})).unwrap();
+
+    // Worker must hold only ciphertext (no tag keys or labels in plaintext).
+    let held = copies(&groups);
+    assert!(!held.is_empty());
+    for blob in &held {
+        for secret in [&b"SecretTrip"[..], b"Deadline", b"invitation"] {
+            assert!(!blob.windows(secret.len()).any(|w| w == secret), "Worker must not see tag plaintext");
+        }
+    }
+    drop(engine_a);
+
+    // B comes online alone and receives both tags (including `waitingUntil` and `manual`) from CloudDrop.
+    let engine_b = Engine::start(cfg_b.clone());
+    until("B to receive both tags from CloudDrop", || {
+        let Ok(list) = call(&engine_b, "mail.list", json!({ "limit": 10 })) else { return false };
+        let convs = list["conversations"].as_array().unwrap();
+        convs.len() >= 2
+            && convs[0]["category"] == json!("invitation")
+            && convs[0]["waiting"] == json!(true)
+            && convs[0]["labels"] == json!(["SecretTrip"])
+            && convs[1]["category"] == json!("people")
+            && convs[1]["waiting"] == json!(true)
+            && convs[1]["labels"] == json!(["Deadline"])
+    });
+    let saved_b = engine_b.runtime.block_on(async {
+        engine_b.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    let key0 = crate::tagging::key(&engine_b.core.mail.lookup(&id0).unwrap());
+    assert!(saved_b[&key0].manual, "manual flag must survive CloudDrop");
+    assert_eq!(saved_b[&key1].waiting_until, Some(deadline), "waitingUntil must survive CloudDrop");
+    drop(engine_b);
+
+    // A comes back alone, runs `mail.retag` (clearing all tags), then tags ONLY conv 0 and goes offline.
+    let engine_a = Engine::start(cfg_a.clone());
+    until("A reloads inbox after restart", || {
+        call(&engine_a, "mail.list", json!({ "limit": 10 }))
+            .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 2)
+    });
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "all" })).unwrap();
+    call(&engine_a, "mail.retag", json!({})).unwrap();
+    call(&engine_a, "mail.tag", json!({ "ids": [id0], "category": "newsletter", "labels": ["PostRetag"] })).unwrap();
+    call(&engine_a, "sync.now", json!({})).unwrap();
+    drop(engine_a);
+
+    // B comes back alone: A's retag epoch clears B's old tag on conv 1 (never resurrected) and adopts PostRetag on conv 0.
+    let engine_b = Engine::start(cfg_b.clone());
+    until("B to apply retag epoch and post-retag tag from CloudDrop", || {
+        let Ok(list) = call(&engine_b, "mail.list", json!({ "limit": 10 })) else { return false };
+        let convs = list["conversations"].as_array().unwrap();
+        convs.len() >= 2
+            && convs[0]["category"] == json!("newsletter")
+            && convs[0]["labels"] == json!(["PostRetag"])
+            && convs[1]["labels"] == json!([])
+    });
+    let saved_b2 = engine_b.runtime.block_on(async {
+        engine_b.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    assert!(!saved_b2.contains_key(&key1), "pre-retag tag on conv 1 must be cleared and not resurrected");
+    drop(engine_b);
+}

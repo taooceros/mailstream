@@ -811,3 +811,130 @@ fn selected_tagging_devices_only_run_model_on_chosen_peers() {
     cleanup(&laptop_config);
     cleanup(&phone_config);
 }
+
+/// MS-503: iroh tag sync and Gmail provider `tagsync` coexist cleanly on paired devices:
+/// - Device A pushes each tag to Gmail once; Device B adopts via iroh without duplicate `batchModify`
+///   pushes or ping-pong loops (even past `PUSH_GRACE`).
+/// - `manual` synced over iroh is carried over when a new reply arrives on Device B.
+/// - A label edited directly in Gmail web UI is adopted and synced over iroh without looping.
+#[test]
+fn iroh_and_provider_tagsync_coexist_without_loops_or_duplicate_pushes() {
+    use crate::peer_sync::Network;
+    use iroh::address_lookup::MemoryLookup;
+
+    let gmail = Arc::new(Mutex::new(Gmail {
+        labels: BTreeMap::new(),
+        messages: (0..4).map(|n| (format!("i{n}"), BTreeSet::from(["INBOX".into()]))).collect(),
+        history: Vec::new(),
+        made: 0,
+    }));
+    let srv = server(gmail.clone());
+    let lookup = MemoryLookup::new();
+    let make_device = |name: &str| {
+        let mut cfg = crate::testkit::server_config(&srv);
+        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
+        crate::testkit::sign_in_all(&cfg, &[crate::testkit::mail_account("me@gmail.com", "google")]);
+        let omp_dir = cfg.support_directory.parent().unwrap().join(format!("omp-{name}"));
+        std::fs::create_dir_all(&omp_dir).unwrap();
+        let omp = fake_omp(&omp_dir);
+        let engine = crate::Engine::start(cfg.clone());
+        call(&engine, "config.set", json!({ "key": "aiTagging.enabled", "value": "false" })).unwrap();
+        call(&engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": omp.display().to_string() })).unwrap();
+        (engine, cfg)
+    };
+    let (dev_a, cfg_a) = make_device("a");
+    let (dev_b, cfg_b) = make_device("b");
+
+    let enabled_a = call(&dev_a, "sync.enable", json!({})).unwrap();
+    let id_a = enabled_a["endpointId"].as_str().unwrap().to_string();
+    let ticket = call(&dev_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+    call(&dev_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    wait_until("both paired", || {
+        call(&dev_a, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+            && call(&dev_b, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+    });
+
+    // Wait for both devices to load all 4 inbox conversations.
+    let list_of = |engine: &crate::Engine| -> Vec<Value> {
+        call(engine, "mail.list", json!({ "limit": 20, "cached": true })).unwrap()["conversations"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    wait_until("both load inbox", || list_of(&dev_a).len() == 4 && list_of(&dev_b).len() == 4);
+
+    // Only device A runs AI tagging; Gmail tagsync stays enabled on BOTH devices.
+    call(&dev_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&dev_a, "config.set", json!({ "key": "aiTagging.devices", "value": id_a })).unwrap();
+    call(&dev_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+
+    // Device B receives AI tags over iroh immediately (WITHOUT calling `refresh` on B!).
+    wait_until("A pushes to Gmail and B adopts via iroh", || {
+        gmail.lock().unwrap().names("i3").contains("Notifications")
+            && list_of(&dev_b)[0]["category"] == json!("people")
+            && list_of(&dev_b)[3]["category"] == json!("notification")
+    });
+
+    let modify_count = || {
+        srv.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.path.ends_with("/messages/batchModify"))
+            .count()
+    };
+
+    // Device A manually retags i0 -> Invitation + ["Tax"]; Gmail gets updated by A, and B gets it via iroh.
+    let before_manual = modify_count();
+    call(&dev_a, "mail.tag", json!({ "ids": ["me@gmail.com|i0@x"], "category": "invitation", "labels": ["Tax"] })).unwrap();
+    wait_until("manual tag reaches Gmail and B via iroh", || {
+        gmail.lock().unwrap().names("i0").contains("Invitations")
+            && gmail.lock().unwrap().names("i0").contains("Mailstream/Tax")
+            && list_of(&dev_b)[0]["category"] == json!("invitation")
+            && list_of(&dev_b)[0]["labels"] == json!(["Tax"])
+    });
+    let after_manual = modify_count();
+    assert_eq!(after_manual, before_manual + 1, "only A should push manual edit to Gmail (no duplicate from B)");
+
+    // Wait past PUSH_GRACE (1s in tests) and refresh B: no duplicate batchModify and no ping-pong!
+    std::thread::sleep(Duration::from_millis(1200));
+    call(&dev_b, "refresh", json!({})).unwrap();
+    call(&dev_a, "refresh", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(modify_count(), after_manual, "no duplicate Gmail pushes or loops after PUSH_GRACE");
+    assert_eq!(list_of(&dev_a)[0]["category"], json!("invitation"));
+    assert_eq!(list_of(&dev_b)[0]["category"], json!("invitation"));
+
+    // Verify `manual: true` reached B's mail.db via iroh.
+    let saved_b = dev_b.runtime.block_on(async {
+        dev_b.core.mail.flush().await;
+        crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone())
+            .load_tags()
+            .await
+    });
+    let key0 = crate::tagging::key(&dev_b.core.mail.lookup("me@gmail.com|i0@x").unwrap());
+    assert!(saved_b[&key0].manual, "manual flag must sync to B over iroh");
+
+    // Direct Gmail web UI label change on i3 (Notifications -> Newsletters) is adopted by A and synced to B via iroh.
+    let news_id = {
+        let mut g = gmail.lock().unwrap();
+        let notif = g.label("Notifications").unwrap();
+        let news = format!("L{}", g.made + 1);
+        g.made += 1;
+        g.labels.insert(news.clone(), "Newsletters".into());
+        g.relabel("i3", &[&news], &[&notif]);
+        news
+    };
+    let _ = news_id;
+    call(&dev_a, "refresh", json!({})).unwrap();
+    wait_until("Gmail web UI edit propagates from A to B via iroh", || {
+        list_of(&dev_a)[3]["category"] == json!("newsletter")
+            && list_of(&dev_b)[3]["category"] == json!("newsletter")
+    });
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(modify_count(), after_manual, "adopting Gmail web UI edit must not bounce back to Gmail");
+
+    drop((dev_a, dev_b));
+    cleanup(&cfg_a);
+    cleanup(&cfg_b);
+}

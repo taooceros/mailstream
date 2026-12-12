@@ -3,7 +3,7 @@
 //! runs the optional cloud drop (`cloud_drop.rs`, MS-374), and answers the `sync.*` commands.
 //! Sync is open only while this device syncs a group, or a command needs it: opening binds an
 //! iroh endpoint, which reaches number 0's relays (MS-370).
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,9 +18,10 @@ use crate::answers::{self, DeviceSyncStatus, SyncDevice, SyncTicket};
 use crate::cloud_drop::{self, CloudDrop};
 use crate::commands::Arguments;
 use crate::peer_mail::PeerMail;
-use crate::peer_sync::{CloudConfig, Network, PeerSync, PeerSyncError, Service, Snapshot, Stamped, Stored};
+use crate::peer_sync::{self, CloudConfig, Network, PeerSync, PeerSyncError, Service, Snapshot, Stamped, Stored};
 use crate::settings::{Setting, Settings, Values};
 use crate::signal::{ProcessSignal, next_wake};
+use crate::tagging::{SyncedTag, Tagging};
 use crate::{EngineError, Events, files, model};
 
 const BRIDGE_FILE: &str = "bridged.json";
@@ -162,12 +163,21 @@ impl Bridged {
 }
 
 #[derive(Default)]
+struct TagBridgedState {
+    loaded: bool,
+    namespace: Option<String>,
+    epoch: u64,
+    entries: BTreeMap<String, Stamped<Option<SyncedTag>>>,
+    last_remote_gen: u64,
+}
+
+#[derive(Default)]
 struct BridgeState {
     loaded: bool,
     bridged: Bridged,
+    tag_bridged: TagBridgedState,
     last_at: u64,
 }
-
 impl BridgeState {
     fn load(&mut self, support_directory: &Path, namespace: &str) -> &Bridged {
         let bridged = self.loaded(support_directory);
@@ -187,6 +197,7 @@ impl BridgeState {
         let bridged = Bridged { namespace: Some(namespace.to_string()), joining: true, ..Default::default() };
         bridged.write(support_directory)?;
         self.bridged = bridged;
+        self.tag_bridged = TagBridgedState::default();
         Ok(())
     }
 
@@ -228,6 +239,8 @@ pub struct DeviceSync {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The accounts and sign-ins to bridge, once attached.
     accounts: OnceLock<Weak<dyn AccountHost>>,
+    /// Conversation tags to bridge over iroh (`v1/tag/*`, `v1/tag-epoch`), once attached (MS-503).
+    tags: OnceLock<Weak<Tagging>>,
     /// Mail bodies served to and asked of the group's devices (MS-394); `None` on a sync node,
     /// which holds no mail.
     mail: Option<Arc<PeerMail>>,
@@ -310,6 +323,7 @@ impl DeviceSync {
             cloud_wake: Notify::new(),
             tasks: Mutex::new(Vec::new()),
             accounts: OnceLock::new(),
+            tags: OnceLock::new(),
             mail,
             drop_key: Mutex::new(None),
             foreground,
@@ -364,6 +378,18 @@ impl DeviceSync {
         }
     }
 
+    /// Bridges `tagging`'s conversation tags from now on (MS-503).
+    pub(crate) fn attach_tags(&self, tagging: Weak<Tagging>) {
+        if self.tags.set(tagging).is_ok() {
+            let _ = self.wake_tx.send(());
+        }
+    }
+
+    /// Wakes the bridge after local tags or the retag epoch changed (MS-503).
+    pub fn tags_changed(&self) {
+        let _ = self.wake_tx.send(());
+    }
+
     /// Wakes the bridge after an account was added, renamed or removed here.
     pub fn accounts_changed(&self) {
         let _ = self.wake_tx.send(());
@@ -408,7 +434,7 @@ impl DeviceSync {
         let guard = self.sync.read().await;
         let Some(sync) = guard.as_ref() else { return false };
         let me = sync.status().await.endpoint_id;
-        let Ok(snapshot) = sync.snapshot().await else { return false };
+        let Ok(snapshot) = sync.core_snapshot().await else { return false };
         account_sync::handed_over(&snapshot, &me, &*host)
     }
 
@@ -417,7 +443,7 @@ impl DeviceSync {
         let Some(host) = self.accounts.get().and_then(Weak::upgrade) else { return true };
         let guard = self.sync.read().await;
         let Some(sync) = guard.as_ref() else { return false };
-        let Ok(snapshot) = sync.snapshot().await else { return false };
+        let Ok(snapshot) = sync.core_snapshot().await else { return false };
         account_sync::received(&snapshot, &*host)
     }
 
@@ -751,16 +777,17 @@ impl DeviceSync {
 
         let persisted = bridge.load(&self.support_directory, &namespace).clone();
         let joining = persisted.joining;
-        let mut snapshot = sync.snapshot().await.map_err(map_error)?;
+        let mut snapshot = sync.core_snapshot().await.map_err(map_error)?;
 
         let Some(invalid) = self.reconcile_settings(sync, &mut bridge, &mut snapshot, joining).await? else {
             return Ok(false);
         };
         let accounts_problem = self.reconcile_accounts(sync, &mut bridge, &status.endpoint_id, &namespace, &snapshot, joining).await;
         let cloud_changed = self.reconcile_cloud(sync, &mut bridge, &namespace, &mut snapshot, joining).await?;
+        let tags_pending = self.reconcile_tags(sync, &mut bridge, &namespace, joining).await?;
 
         // Invalid keys or still-downloading remote entries sat out: keep joining until they settle.
-        bridge.bridged.joining = joining && (!invalid.is_empty() || !snapshot.pending.is_empty());
+        bridge.bridged.joining = joining && (!invalid.is_empty() || !snapshot.pending.is_empty() || tags_pending);
         if bridge.bridged != persisted {
             bridge.bridged.write(&self.support_directory)?;
         }
@@ -843,7 +870,7 @@ impl DeviceSync {
 
             if pushed {
                 bridge.bridged.write(&self.support_directory)?;
-                *snapshot = sync.snapshot().await.map_err(map_error)?;
+                *snapshot = sync.core_snapshot().await.map_err(map_error)?;
             }
 
             let mut next_settings = BTreeMap::new();
@@ -989,6 +1016,304 @@ impl DeviceSync {
             self.cloud_wake.notify_one();
         }
         Ok(cloud_changed)
+    }
+
+    /// Reconciles `Tagging`'s conversation tags and retag epoch against `v1/tag/*` and
+    /// `v1/tag-epoch` (MS-503). Returns `true` if remote tag entries are still downloading.
+    async fn reconcile_tags(
+        &self,
+        sync: &PeerSync,
+        bridge: &mut BridgeState,
+        namespace: &str,
+        joining: bool,
+    ) -> Result<bool, EngineError> {
+        let Some(tagging) = self.tags.get().and_then(Weak::upgrade) else {
+            return Ok(false);
+        };
+        tagging.restore().await;
+
+        if !bridge.tag_bridged.loaded {
+            let (ns, epoch, entries) = tagging.load_tag_bridged().await;
+            bridge.tag_bridged = TagBridgedState {
+                loaded: true,
+                namespace: ns,
+                epoch,
+                entries,
+                last_remote_gen: 0,
+            };
+        }
+        let mut namespace_switched = false;
+        if bridge.tag_bridged.namespace.as_deref() != Some(namespace) {
+            bridge.tag_bridged = TagBridgedState {
+                loaded: true,
+                namespace: Some(namespace.to_string()),
+                epoch: 0,
+                entries: BTreeMap::new(),
+                last_remote_gen: 0,
+            };
+            namespace_switched = true;
+        }
+
+        let prev_bridged_epoch = bridge.tag_bridged.epoch;
+        let mut clear_bridged_disk = namespace_switched;
+        let remote_gen = sync.tag_changes();
+        let probe = tagging.sync_probe();
+        let mut need_full = namespace_switched
+            || joining
+            || bridge.tag_bridged.last_remote_gen != remote_gen
+            || probe.full_sync_needed;
+        if !need_full && !probe.dirty_epoch && !probe.has_dirty_tags {
+            return Ok(false);
+        }
+
+        // Fast incremental path: no remote tag changes arrived, only push locally dirty keys/epoch.
+        if !need_full {
+            let dirty = tagging.sync_take_dirty();
+            let mut published_epoch = None;
+            if dirty.dirty_epoch {
+                if dirty.tag_epoch > bridge.tag_bridged.epoch {
+                    let publish_epoch = dirty.tag_epoch.max(bridge.tag_bridged.epoch + 1);
+                    if sync.set_tag_epoch(publish_epoch).await.map_err(map_error)? {
+                        bridge.tag_bridged.epoch = publish_epoch;
+                        bridge.tag_bridged.entries.retain(|_, stamped| stamped.at > publish_epoch);
+                        bridge.last_at = bridge.last_at.max(publish_epoch);
+                        clear_bridged_disk = true;
+                        published_epoch = Some(publish_epoch);
+                    } else {
+                        need_full = true;
+                    }
+                } else {
+                    need_full = true;
+                }
+            }
+
+            if !need_full {
+                let epoch = bridge.tag_bridged.epoch;
+                let mut writes = Vec::new();
+                let mut attempted = Vec::new();
+                for (key, local_opt, local_at) in dirty.keys {
+                    if local_opt.is_some() && epoch > 0 && local_at <= epoch {
+                        continue;
+                    }
+                    let base = bridge.tag_bridged.entries.get(&key);
+                    let edit_at = if local_at > 0 { local_at } else { now_ms() };
+                    if let Some(mut at) =
+                        causal_write_at(&local_opt, base, None, edit_at, false, local_opt.is_some())
+                    {
+                        if epoch > 0 && at <= epoch {
+                            at = epoch + 1;
+                        }
+                        writes.push((key.clone(), local_opt.clone(), at));
+                        attempted.push((key, local_opt, local_at, at));
+                    } else {
+                        attempted.push((key, local_opt, local_at, local_at));
+                    }
+                }
+                let written: HashSet<String> = sync.set_tags(writes.clone()).await.map_err(map_error)?.into_iter().collect();
+                if written.len() == writes.len() {
+                    let mut bridged_upsert = Vec::new();
+                    for (key, value, at) in writes {
+                        bridge.tag_bridged.entries.insert(key.clone(), Stamped { value: value.clone(), at });
+                        bridge.last_at = bridge.last_at.max(at);
+                        bridged_upsert.push((key, at, value));
+                    }
+                    let mut wrote_db = tagging.sync_mark_pushed(dirty.tag_epoch, published_epoch, &attempted);
+                    if clear_bridged_disk || !bridged_upsert.is_empty() {
+                        let (clear_existing, upsert_rows) = if clear_bridged_disk {
+                            let all = bridge
+                                .tag_bridged
+                                .entries
+                                .iter()
+                                .map(|(k, s)| (k.clone(), s.at, s.value.clone()))
+                                .collect();
+                            (true, all)
+                        } else {
+                            (false, bridged_upsert)
+                        };
+                        tagging.save_tag_bridged_delta(
+                            namespace.to_string(),
+                            bridge.tag_bridged.epoch,
+                            clear_existing,
+                            upsert_rows,
+                            Vec::new(),
+                        );
+                        wrote_db = true;
+                    }
+                    if wrote_db {
+                        tagging.flush_cache().await;
+                    }
+                    return Ok(false);
+                }
+                // Another peer already holds a newer entry for one of these keys: fall through to full reconcile.
+            }
+        }
+
+        // Full path: read remote tags/epoch, push newer local changes, adopt remote winners.
+        let mut remote = sync.tags_snapshot().await.map_err(map_error)?;
+        if remote.pending.contains(peer_sync::TAG_EPOCH) {
+            return Ok(true);
+        }
+        let local = tagging.sync_snapshot_local();
+        let mut remote_epoch = remote.tag_epoch.unwrap_or(0);
+
+        // 1. Reconcile retag epoch.
+        if !joining && local.tag_epoch > prev_bridged_epoch && local.tag_epoch > remote_epoch {
+            let publish_epoch = local.tag_epoch.max(prev_bridged_epoch + 1);
+            if sync.set_tag_epoch(publish_epoch).await.map_err(map_error)? {
+                remote_epoch = publish_epoch;
+                remote.tag_epoch = Some(publish_epoch);
+                bridge.last_at = bridge.last_at.max(publish_epoch);
+            }
+        }
+        let effective_epoch = remote_epoch;
+
+        // 2. Push local tag changes that supersede our bridged baseline (and survive effective_epoch).
+        let mut candidate_keys: BTreeSet<String> = local.tags.keys().cloned().collect();
+        candidate_keys.extend(bridge.tag_bridged.entries.keys().cloned());
+        let mut pushes = Vec::new();
+        for key in candidate_keys {
+            if remote.pending.contains(&peer_sync::tag_entry_key(&key)) {
+                continue;
+            }
+            let local_opt = local.tags.get(&key).cloned();
+            let local_at = local.updated_at.get(&key).copied().unwrap_or(0);
+            let base = bridge.tag_bridged.entries.get(&key).filter(|s| s.at > effective_epoch);
+            let remote_entry = remote.tags.get(&key).filter(|s| s.at > effective_epoch);
+
+            // Local tags from before or at effective_epoch are superseded by the retag epoch.
+            if local_opt.is_some() && effective_epoch > 0 && local_at <= effective_epoch {
+                continue;
+            }
+
+            let at = if base.is_none() && local_at == 0 && local_opt.is_some() {
+                // Untimestamped pre-MS-503 tag: share at JOIN_AT only if group lacks it and no epoch.
+                (remote_entry.is_none() && effective_epoch == 0).then_some(JOIN_AT)
+            } else if joining && base.is_none() && local_opt.is_some() {
+                // Joining device's pre-existing tag: group wins on conflict; unique post-epoch tags
+                // use `effective_epoch + 1` (JOIN_AT when epoch == 0) so they survive an older epoch.
+                remote_entry.is_none().then_some(effective_epoch.saturating_add(1).max(JOIN_AT))
+            } else {
+                let edit_at = if local_at > 0 { local_at } else { now_ms() };
+                causal_write_at(&local_opt, base, remote_entry, edit_at, joining, local_opt.is_some())
+                    .filter(|&at| effective_epoch == 0 || at > effective_epoch)
+            };
+            if let Some(at) = at {
+                pushes.push((key, local_opt, at));
+            }
+        }
+        if !pushes.is_empty() {
+            let written: HashSet<String> = sync.set_tags(pushes.clone()).await.map_err(map_error)?.into_iter().collect();
+            for (key, value, at) in pushes {
+                if written.contains(&key) {
+                    remote.tags.insert(key, Stamped { value, at });
+                    bridge.last_at = bridge.last_at.max(at);
+                }
+            }
+        }
+
+        // 3. Compute remote changes to adopt into Tagging and incremental bridged baseline updates.
+        let adopt_epoch = (effective_epoch > local.tag_epoch).then_some(effective_epoch);
+        let mut to_upsert: HashMap<String, (SyncedTag, u64)> = HashMap::new();
+        let mut timestamp_only: HashMap<String, u64> = HashMap::new();
+        let mut to_remove: Vec<String> = Vec::new();
+        let mut next_entries: BTreeMap<String, Stamped<Option<SyncedTag>>> = BTreeMap::new();
+
+        for (key, stamped) in &remote.tags {
+            if stamped.at <= effective_epoch {
+                continue;
+            }
+            if remote.pending.contains(&peer_sync::tag_entry_key(key)) {
+                continue;
+            }
+            next_entries.insert(key.clone(), stamped.clone());
+            let local_opt = local.tags.get(key);
+            let local_at = local.updated_at.get(key).copied().unwrap_or(0);
+            match &stamped.value {
+                Some(remote_tag) => {
+                    let cleared_by_epoch = effective_epoch > local.tag_epoch && local_at <= effective_epoch;
+                    if cleared_by_epoch || local_opt != Some(remote_tag) {
+                        to_upsert.insert(key.clone(), (remote_tag.clone(), stamped.at));
+                    } else if local_at != stamped.at {
+                        timestamp_only.insert(key.clone(), stamped.at);
+                    }
+                }
+                None => {
+                    if local_opt.is_some() {
+                        to_remove.push(key.clone());
+                    }
+                }
+            }
+        }
+        // Keep bridged baselines for keys whose remote blobs are still pending.
+        for (key, prev) in &bridge.tag_bridged.entries {
+            if prev.at > effective_epoch && remote.pending.contains(&peer_sync::tag_entry_key(key)) {
+                next_entries.entry(key.clone()).or_insert_with(|| prev.clone());
+            }
+        }
+        // Any remaining local tag older than or at effective_epoch is cleared by the retag epoch.
+        if effective_epoch > 0 {
+            for key in local.tags.keys() {
+                if to_upsert.contains_key(key)
+                    || timestamp_only.contains_key(key)
+                    || remote.pending.contains(&peer_sync::tag_entry_key(key))
+                {
+                    continue;
+                }
+                let local_at = local.updated_at.get(key).copied().unwrap_or(0);
+                if local_at <= effective_epoch && !to_remove.contains(key) {
+                    to_remove.push(key.clone());
+                }
+            }
+        }
+
+        let mut wrote_db = tagging.sync_apply_remote(
+            adopt_epoch,
+            to_upsert,
+            timestamp_only,
+            to_remove,
+            &local.tags,
+            &local.updated_at,
+            local.tag_epoch,
+        );
+
+        // Persist only the incremental delta of `tag_bridged` to mail.db.
+        let clear_existing = clear_bridged_disk || effective_epoch != prev_bridged_epoch;
+        let mut delta_upsert = Vec::new();
+        let mut delta_remove = Vec::new();
+        if clear_existing {
+            for (k, s) in &next_entries {
+                delta_upsert.push((k.clone(), s.at, s.value.clone()));
+            }
+        } else {
+            for (k, s) in &next_entries {
+                if bridge.tag_bridged.entries.get(k) != Some(s) {
+                    delta_upsert.push((k.clone(), s.at, s.value.clone()));
+                }
+            }
+            for k in bridge.tag_bridged.entries.keys() {
+                if !next_entries.contains_key(k) {
+                    delta_remove.push(k.clone());
+                }
+            }
+        }
+        if clear_existing || !delta_upsert.is_empty() || !delta_remove.is_empty() {
+            tagging.save_tag_bridged_delta(
+                namespace.to_string(),
+                effective_epoch,
+                clear_existing,
+                delta_upsert,
+                delta_remove,
+            );
+            wrote_db = true;
+        }
+        bridge.tag_bridged.namespace = Some(namespace.to_string());
+        bridge.tag_bridged.epoch = effective_epoch;
+        bridge.tag_bridged.entries = next_entries;
+        bridge.tag_bridged.last_remote_gen = remote_gen;
+        if wrote_db {
+            tagging.flush_cache().await;
+        }
+        Ok(!remote.pending.is_empty())
     }
 
     pub(crate) async fn run(&self, command: &str, args: &Arguments) -> Result<Value, EngineError> {
@@ -1141,7 +1466,7 @@ impl DeviceSync {
                     let Some(namespace) = sync.status().await.namespace else {
                         return Err(map_error(PeerSyncError::NoGroup));
                     };
-                    let snapshot = sync.snapshot().await.map_err(map_error)?;
+                    let snapshot = sync.core_snapshot().await.map_err(map_error)?;
                     let existing_url = snapshot
                         .cloud
                         .as_ref()
@@ -1173,7 +1498,7 @@ impl DeviceSync {
                     let Some(namespace) = sync.status().await.namespace else {
                         return Err(map_error(PeerSyncError::NoGroup));
                     };
-                    let snapshot = sync.snapshot().await.map_err(map_error)?;
+                    let snapshot = sync.core_snapshot().await.map_err(map_error)?;
                     let url = snapshot.cloud.as_ref().and_then(|c| c.url.clone());
                     let min_at = snapshot.cloud.as_ref().map_or(0, |c| c.at);
                     let at = bridge.next_at(min_at);
@@ -1209,7 +1534,7 @@ impl DeviceSync {
         };
         drop(gate);
         let status = sync.status().await;
-        let snapshot = if status.namespace.is_some() { sync.snapshot().await.ok() } else { None };
+        let snapshot = if status.namespace.is_some() { sync.core_snapshot().await.ok() } else { None };
         let mut devices = Vec::new();
         let mut latest_other_seen = None;
         let mut removed_here = None;

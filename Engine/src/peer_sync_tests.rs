@@ -449,3 +449,77 @@ async fn reopen_recovers_missing_blobs_and_persists_vouched_issuer() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// MS-503: conversation tags (including `<msg@id>` and `/` fallback keys), tombstones and
+/// `v1/tag-epoch` sync between paired replicas, survive `create_group` carryover (dropping
+/// pre-epoch tags), and stay isolated from `core_snapshot()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tags_and_retag_epoch_sync_with_special_keys_and_reset_carryover() {
+    use crate::tagging::{Category, SyncedTag};
+
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup = MemoryLookup::new();
+    let a = open(&folder_a, &lookup).await;
+    let b = open(&folder_b, &lookup).await;
+
+    a.create_group().await.unwrap();
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+
+    let msg_key = "<msg/special+1@mail.example.com>";
+    let fallback_key = "me@gmail.com/INBOX/42";
+    let tag_a = SyncedTag {
+        category: Category::People,
+        to_respond: true,
+        labels: vec!["Finance".into(), "Tax".into()],
+        waiting_until: Some(850_000_000.0),
+        manual: true,
+    };
+    let tag_b = SyncedTag {
+        category: Category::Invitation,
+        to_respond: false,
+        labels: vec!["Travel".into()],
+        waiting_until: None,
+        manual: false,
+    };
+    assert!(a.set_tag(msg_key, Some(tag_a.clone()), 1_000).await.unwrap());
+    assert!(a.set_tag(fallback_key, Some(tag_b.clone()), 1_500).await.unwrap());
+    // Older write is rejected.
+    assert!(!a.set_tag(msg_key, None, 999).await.unwrap());
+
+    let seen_b = until("B to receive both tags", &b, |s| {
+        s.tags.get(msg_key).and_then(|t| t.value.as_ref()) == Some(&tag_a)
+            && s.tags.get(fallback_key).and_then(|t| t.value.as_ref()) == Some(&tag_b)
+    })
+    .await;
+    assert_eq!(seen_b.tags[msg_key].at, 1_000);
+    assert_eq!(seen_b.tags[fallback_key].at, 1_500);
+
+    // `core_snapshot()` skips tags while `tags_snapshot()` reads them.
+    let core = b.core_snapshot().await.unwrap();
+    assert!(core.tags.is_empty());
+    assert_eq!(core.tag_epoch, None);
+    let tags_only = b.tags_snapshot().await.unwrap();
+    assert_eq!(tags_only.tags.len(), 2);
+
+    // Tombstone + retag epoch sync to B.
+    assert!(a.set_tag(msg_key, None, 2_000).await.unwrap());
+    assert!(a.set_tag_epoch(3_000).await.unwrap());
+    assert!(a.set_tag(fallback_key, Some(tag_a.clone()), 3_500).await.unwrap());
+    let after_epoch = until("B to receive tombstone, epoch and post-epoch tag", &b, |s| {
+        s.tag_epoch == Some(3_000)
+            && s.tags.get(msg_key) == Some(&Stamped { value: None, at: 2_000 })
+            && s.tags.get(fallback_key) == Some(&Stamped { value: Some(tag_a.clone()), at: 3_500 })
+    })
+    .await;
+    assert_eq!(after_epoch.tag_epoch, Some(3_000));
+
+    // `create_group` (sync.reset) carries over `tag_epoch` and post-epoch tags, dropping pre-epoch ones.
+    a.create_group().await.unwrap();
+    let carried = a.tags_snapshot().await.unwrap();
+    assert_eq!(carried.tag_epoch, Some(3_000));
+    assert!(!carried.tags.contains_key(msg_key), "pre-epoch tag should not be carried over");
+    assert_eq!(carried.tags.get(fallback_key), Some(&Stamped { value: Some(tag_a), at: 3_500 }));
+
+    a.shutdown().await;
+    b.shutdown().await;
+}
