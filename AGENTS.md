@@ -58,10 +58,11 @@ Colocated jj repo (`.jj` + `.git`), pushed to `github.com/taooceros/mailstream` 
   `~/projects/mailstream`, and a relative path or a missing `cwd` put agents' edits and deletes
   there. Its tracked files and folders refuse writes, new files, deletes and renames, whatever
   the tool; reads, `jj st`, `jj git fetch` and opening checkouts work, and its `.jj` (the
-  repository every checkout shares) stays writable. `Permission denied` under
+  repository every checkout shares) stays writable.   `Permission denied` under
   `~/projects/mailstream` means a path missed your checkout: redo it with the checkout's absolute
-  path or `cwd`, and never unlock it. Only `warm-build.py` unlocks it, for its run;
-  `linear-poll.py watch` locks it again whenever anything there is writable. A `jj` command that
+  path or `cwd`, and never unlock it. Only `warm-build.py` unlocks it, for its run (skipping the
+  unlock when already at `main` and still warm); `linear-poll.py watch` locks it again whenever
+  anything there is writable, skipping while `warm-build.py` holds its lock (MS-468). A `jj` command that
   rewrites its working copy fails there and leaves it stale; the script's header says how to
   recover.
 - One line: every front end (`NSH/` + `NSH/android` for Android APK via `NSH/build-apk.sh`,
@@ -218,8 +219,9 @@ one starts or finishes;
 the script re-reads it each pass. The script's header says what it claims and how the session
 picks the agent. A `stop` line means the user pressed stop in an agent session: the session
 stops the agent working on that issue (`proc://<id>/kill`); the script has already answered the
-session. Each time before it starts the script again, the session runs `python3
-scripts/warm-build.py` in the default checkout ([Building](#building)).
+session. `linear-poll.py watch` itself refreshes the warm build in the background every
+`WARM_BUILD_EVERY` seconds (default 1800, logging to `~/.local/state/linear-poll/warm-build.log`,
+MS-468), so the session does not run `scripts/warm-build.py` itself ([Building](#building)).
 `python3 scripts/linear-omp.py MS-12` opens one issue in a new Tern tab instead. The scripts are
 Python (standard library only) so every machine runs the same ones; on Windows the command is
 `python`. Off the Mac the poller also needs `LINEAR_TOKEN_FILE=~/.config/linear/token.json

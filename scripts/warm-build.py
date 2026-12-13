@@ -53,7 +53,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from repo import ROOT, build_env, capped, checkouts_of, is_default_checkout, jj, macos_sdk  # noqa: E402
+from repo import (  # noqa: E402
+    ROOT, WARM_BUILD_LOCK, build_env, capped, checkouts_of, is_default_checkout, jj, macos_sdk,
+    try_lock_file, unlock_file,
+)
 from checkout import frozen  # noqa: E402
 import source_lock  # noqa: E402
 
@@ -118,65 +121,85 @@ def main():
 
     if not is_default_checkout():
         fail(f"run it in the default checkout, not {ROOT}")
-    if jj("diff", "--name-only").strip() or jj("log", "--no-graph", "-r", "@", "-T", "description").strip():
-        fail("the default checkout has changes or a described working-copy change; see `jj st`")
-    open_now = checkouts_of(ROOT)
-    blocking = [c["name"] for c in open_now if c["name"] not in allowed and not frozen(c)]
-
-    locked = sys.platform == "darwin"
-    if locked:
-        source_lock.unlock()
+    lock_handle = try_lock_file(WARM_BUILD_LOCK)
+    if lock_handle is None:
+        print("warm-build: already running; skipping", flush=True)
+        return
     try:
-        # A build folder that isn't there yet would be created in the locked root, which
-        # `linear-poll.py watch` may lock again during the run (MS-273); the folders themselves
-        # are never locked.
-        for path in OUTPUT:
-            (ROOT / path).mkdir(exist_ok=True)
-        self_files = ("scripts/warm-build.py", "scripts/repo.py")
-        before_scripts = {p: (ROOT / p).read_bytes() for p in self_files}
-        update_source()
-        if any((ROOT / p).read_bytes() != data for p, data in before_scripts.items()):
+        if jj("diff", "--name-only").strip() or jj("log", "--no-graph", "-r", "@", "-T", "description").strip():
+            fail("the default checkout has changes or a described working-copy change; see `jj st`")
+        open_now = checkouts_of(ROOT)
+        blocking = [c["name"] for c in open_now if c["name"] not in allowed and not frozen(c)]
+
+        # Fetch while still locked (.jj is writable) so a no-op run on macOS skips unlock/lock
+        # (MS-468).
+        at_main = fetch_and_check_main()
+        digest = None
+        if at_main and not force and all((ROOT / path).exists() for path in OUTPUT):
+            digest = inputs_digest()
+            if stamp := still_warm(digest):
+                hours = (time.time() - stamp["built"]) / 3600
+                print(f"Already at main; the warm build of {stamp['revision']} ({hours:.1f} h "
+                      "ago) still serves it: no dependency input changed, nothing built", flush=True)
+                return
+
+        locked = sys.platform == "darwin"
+        if locked:
+            source_lock.unlock()
+        try:
+            # A build folder that isn't there yet would be created in the locked root; the folders
+            # themselves are never locked, and `linear-poll.py watch` skips relock while we hold
+            # WARM_BUILD_LOCK (MS-273, MS-468).
+            for path in OUTPUT:
+                (ROOT / path).mkdir(exist_ok=True)
+            if not at_main:
+                self_files = ("scripts/warm-build.py", "scripts/repo.py")
+                before_scripts = {p: (ROOT / p).read_bytes() for p in self_files}
+                jj("new", "main")
+                if any((ROOT / p).read_bytes() != data for p, data in before_scripts.items()):
+                    if locked:
+                        source_lock.lock()
+                    unlock_file(lock_handle)
+                    lock_handle = None
+                    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+                digest = None
+            if digest is None:
+                digest = inputs_digest()
+            if not force and (stamp := still_warm(digest)):
+                hours = (time.time() - stamp["built"]) / 3600
+                print(f"Moved the source to main; the warm build of {stamp['revision']} ({hours:.1f} h "
+                      "ago) still serves it: no dependency input changed, nothing built", flush=True)
+                return
+            if blocking:
+                fail("moved the source to main but built nothing: checkouts that read the build "
+                     "folders live are open: " + ", ".join(blocking) + " (run it again once they are "
+                     "removed, or --allow one that builds nothing)")
+            if args.clean:
+                clean_target()
+            remove_stale()
+            failed, any_cargo_ok = build([c["name"] for c in open_now])
+            revision = jj("log", "--no-graph", "-r", "@-", "-T", "commit_id.short()")
+            if any_cargo_ok:
+                stamp_data = {"revision": revision, "inputs": digest, "built": time.time()}
+                if failed:
+                    stamp_data["failed"] = failed
+                STAMP.write_text(json.dumps(stamp_data))
+            if failed:
+                fail("these steps failed (the others are warm): " + ", ".join(failed))
+        finally:
             if locked:
                 source_lock.lock()
-            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
-        digest = inputs_digest()
-        if not force and (stamp := still_warm(digest)):
-            hours = (time.time() - stamp["built"]) / 3600
-            print(f"Moved the source to main; the warm build of {stamp['revision']} ({hours:.1f} h "
-                  "ago) still serves it: no dependency input changed, nothing built", flush=True)
-            return
-        if blocking:
-            fail("moved the source to main but built nothing: checkouts that read the build "
-                 "folders live are open: " + ", ".join(blocking) + " (run it again once they are "
-                 "removed, or --allow one that builds nothing)")
-        if args.clean:
-            clean_target()
-        remove_stale()
-        failed, any_cargo_ok = build([c["name"] for c in open_now])
-        revision = jj("log", "--no-graph", "-r", "@-", "-T", "commit_id.short()")
-        if any_cargo_ok:
-            stamp_data = {"revision": revision, "inputs": digest, "built": time.time()}
-            if failed:
-                stamp_data["failed"] = failed
-            STAMP.write_text(json.dumps(stamp_data))
-        if failed:
-            fail("these steps failed (the others are warm): " + ", ".join(failed))
     finally:
-        if locked:
-            source_lock.lock()
+        unlock_file(lock_handle)
 
 
-def update_source():
-    """Moves the default checkout's empty working-copy change onto `main`. Safe under any open
-    checkout: none reads the tracked files live (`--rev` ones read git, the others their capture),
-    and new checkouts get main's checkout.py and .o2/ovnfs.yml, so they freeze the build folders.
-    Without this a stale checkout.py there kept opening live checkouts that blocked every build
-    (MS-152)."""
+def fetch_and_check_main():
+    """Fetches `main` and returns whether `@-` is already at `main`. Safe while the default
+    checkout's source is locked (`.jj` stays writable)."""
     jj("git", "fetch")
     if not jj("log", "--no-graph", "-r", "@- & ::main", "-T", "commit_id").strip():
         fail("the default checkout's working copy is not on a revision of main")
-    if jj("log", "--no-graph", "-r", "@-", "-T", "commit_id") != jj("log", "--no-graph", "-r", "main", "-T", "commit_id"):
-        jj("new", "main")
+    return jj("log", "--no-graph", "-r", "@-", "-T", "commit_id") == jj("log", "--no-graph", "-r", "main", "-T", "commit_id")
 
 
 def clean_target():
@@ -286,9 +309,10 @@ def build(open_before):
     any_cargo_ok = any(name not in failed for name in cargo_steps)
     return failed, any_cargo_ok
 
-try:
-    main()
-except subprocess.CalledProcessError as error:
-    if error.stderr:
-        sys.stderr.write(error.stderr)
-    sys.exit(f"warm-build: {' '.join(map(str, error.cmd))} failed ({error.returncode})")
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        if error.stderr:
+            sys.stderr.write(error.stderr)
+        sys.exit(f"warm-build: {' '.join(map(str, error.cmd))} failed ({error.returncode})")

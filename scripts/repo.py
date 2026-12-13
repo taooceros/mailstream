@@ -87,3 +87,60 @@ def default_checkout():
 def checkouts_of(source):
     """The open ovnfs checkouts of `source` (`ovnfs --json ls` entries)."""
     return [c for c in ovnfs("ls").get("checkouts") or [] if Path(c["source"]).resolve() == source]
+
+
+WARM_BUILD_LOCK = ROOT / ".jj" / "warm-build.lock"
+
+
+def try_lock_file(path):
+    """Non-blocking exclusive lock on `path`. Returns an open file handle holding the lock, or
+    None if another process holds it. Released when closed or when the process exits."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            if path.stat().st_size == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def unlock_file(handle):
+    """Releases a lock handle returned by `try_lock_file`."""
+    if handle is None:
+        return
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
+
+
+def warm_build_locked(path=None):
+    """Whether `warm-build.py` currently holds its lock file."""
+    lock_path = Path(path) if path is not None else WARM_BUILD_LOCK
+    if not lock_path.exists():
+        return False
+    handle = try_lock_file(lock_path)
+    if handle is None:
+        return True
+    unlock_file(handle)
+    return False

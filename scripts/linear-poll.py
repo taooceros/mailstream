@@ -161,7 +161,10 @@ failures in a row it exits 1. The caller starts it once as a background job with
 for its result, handles the lines and starts it again, and rewrites RUNNING_FILE whenever its agents
 start or finish. With DRY_RUN=1 it exits after the first plan holding a line other than unclaim.
 On macOS, run in the default checkout, `watch` locks that checkout's source again before each
-pass when anything there is writable (scripts/source_lock.py, MS-156), logging it to stderr.
+pass when anything there is writable (scripts/source_lock.py, MS-156), skipping while
+`warm-build.py` holds its lock (MS-468), and logging it to stderr. Every WARM_BUILD_EVERY seconds
+(default 1800; 0 disables), `watch` also spawns `scripts/warm-build.py` as a non-blocking
+background process (logging to STATE/warm-build.log) when running in the default checkout.
 The caller keeps context while it is still in the prompt cache (1 h on a Claude subscription,
 5 min on an API key). A user comment or rework on an issue goes to the agent that worked it,
 woken with `write agent://<id>` even after it finished (it reads its transcript from cache, even
@@ -187,6 +190,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import poll_ledger
+import repo
 import source_lock
 
 LABEL = os.environ.get("LABEL", "omp")
@@ -224,6 +228,9 @@ SESSION_COUNT = int(os.environ.get("SESSION_COUNT", "10"))
 INTERVAL = int(os.environ.get("INTERVAL", "5"))
 FULL_EVERY = int(os.environ.get("FULL_EVERY", "60"))
 INSTALL_EVERY = int(os.environ.get("INSTALL_EVERY", "3600"))
+WARM_BUILD_EVERY = int(os.environ.get("WARM_BUILD_EVERY", "1800"))
+WARM_BUILD_LOG = STATE / "warm-build.log"
+WARM_BUILD_LAST = STATE / "warm-build-last"
 DESCRIPTION = int(os.environ.get("DESCRIPTION", "600"))
 START = re.compile(r"^\[omp @ [^\]]*\] start \((?P<a>[^)]+)\)")
 PREFIX = re.compile(r"^\[omp @ [^\]]*\]\s*")
@@ -345,10 +352,13 @@ def activity(session, content):
 
 
 def relock():
-    """Locks the default checkout again when its source is writable (source_lock.py, MS-156)."""
+    """Locks the default checkout again when its source is writable (source_lock.py, MS-156),
+    skipping while `warm-build.py` holds its lock (MS-468)."""
     if sys.platform != "darwin":
         return
     try:
+        if repo.warm_build_locked():
+            return
         if source_lock.is_default_checkout() and (open_paths := source_lock.writable()):
             source_lock.lock()
             log(f"locked the default checkout again: {len(open_paths)} tracked files or folders were writable")
@@ -357,11 +367,59 @@ def relock():
         log(f"could not check the default checkout's lock: {error}" + (f": {detail}" if detail else ""))
 
 
+def maybe_warm_build(proc):
+    """Spawns `scripts/warm-build.py` in the background at most once per WARM_BUILD_EVERY seconds
+    when running in the default checkout (MS-468). Returns the active Popen or None."""
+    if proc is not None:
+        if proc.poll() is None:
+            return proc
+        proc = None
+    if WARM_BUILD_EVERY <= 0 or os.environ.get("DRY_RUN") == "1":
+        return None
+    script = Path(__file__).resolve().parent / "warm-build.py"
+    if not script.is_file():
+        return None
+    try:
+        if not repo.is_default_checkout() or repo.warm_build_locked():
+            return None
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+        return None
+    now = time.time()
+    try:
+        last = float(WARM_BUILD_LAST.read_text(encoding="utf-8").strip())
+        if now - last < WARM_BUILD_EVERY:
+            return None
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        WARM_BUILD_LAST.write_text(f"{now:.3f}\n", encoding="utf-8")
+        kwargs = {"start_new_session": True}
+        if sys.platform == "win32":
+            kwargs = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        with open(WARM_BUILD_LOG, "wb") as log_file:
+            proc = subprocess.Popen(
+                [sys.executable, str(script)],
+                cwd=repo.ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                **kwargs,
+            )
+        log(f"started background warm-build (pid {proc.pid}, log {WARM_BUILD_LOG})")
+        return proc
+    except OSError as error:
+        log(f"could not start background warm-build: {error}")
+        return None
+
+
 def watch():
     failures = 0
     probe = False
+    warm_proc = None
     while True:
         relock()
+        warm_proc = maybe_warm_build(warm_proc)
         env = {**os.environ, "_POLL_PROBE": "1" if probe else "0"}
         result = subprocess.run([sys.executable, __file__], stdout=subprocess.PIPE, text=True,
                                 encoding="utf-8", env=env)
