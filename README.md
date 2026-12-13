@@ -91,11 +91,11 @@ Powered by a shared multithreaded Rust engine, local Turso SQLite storage, and a
 | **Windows** | `mailstream-nsh.exe` | `mailstream-gpui.exe` | Windows 10/11 x64 |
 | **Android** | Signed arm64-v8a APK (`NSH/build-apk.sh`) | — | Android (arm64-v8a) |
 
-Pre-built macOS (`Mailstream.dmg`), Windows (`Mailstream-NSH-windows-x86_64.zip`), Android (`mailstream-nsh-arm64-release.apk`), and standalone Linux CLI binaries (`mailstream-linux-x86_64.tar.gz`, `mailstream-linux-aarch64.tar.gz`) are generated on `main` via GitHub Actions (`.github/workflows/build.yml`) and published to Releases.
+Pre-built NSH releases for macOS (`Mailstream-NSH-macos-arm64.dmg`), Linux desktop (`Mailstream-NSH-linux-x86_64.tar.gz`, `Mailstream-NSH-linux-aarch64.tar.gz`), Windows (`Mailstream-NSH-windows-x86_64.zip`), Android (`mailstream-nsh-arm64-release.apk`), and standalone Linux headless CLI binaries (`mailstream-linux-x86_64.tar.gz`, `mailstream-linux-aarch64.tar.gz`) are generated on `main` via GitHub Actions (`.github/workflows/build.yml`) and published to Releases.
 
 > **macOS Note**: When downloading ad-hoc signed nightly builds, remove the quarantine flag prior to first launch:
 > ```sh
-> xattr -dr com.apple.quarantine "/Applications/Mailstream.app"
+> xattr -dr com.apple.quarantine "/Applications/Mailstream NSH.app"
 > ```
 
 ---

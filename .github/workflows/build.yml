@@ -14,48 +14,95 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  # NSH macOS Apple Silicon desktop app + bundled CLI (MS-519).
+  macos:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
-      # Swift 6.3, the toolchain the app is developed with.
       DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
 
       - name: Toolchain
-        run: swift --version
+        run: |
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          cargo --version
 
-      # The Turso engine's static library, built by cargo once per pinned version and patch.
       - uses: actions/cache@v4
         with:
-          path: .turso/lib
-          key: turso-${{ runner.os }}-${{ hashFiles('scripts/turso.sh', 'scripts/turso-multiprocess.patch', 'Sources/CTurso/sqlite3.h') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nsh-macos-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
+          restore-keys: nsh-macos-
 
-      - name: Turso
-        run: ./scripts/turso.sh
+      - name: Build NSH and CLI (release, macOS arm64)
+        run: cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
 
-      - name: Build (debug, warnings are errors)
-        run: swift build -Xswiftc -warnings-as-errors
-
-      # The runner has no OAuth clients, push relay settings or signing identity in its
-      # keychain, so the app is signed ad hoc and its Info.plist carries no MS* keys: it
-      # launches, but signing in needs a build made with scripts/bundle.sh on a set-up Mac.
-      - name: Bundle (release)
-        run: ./scripts/bundle.sh
-
-      # A disk image holding the app beside an Applications link, to drag it across.
-      - name: Disk image
+      # An app bundle signed ad hoc without OAuth clients or push settings; signing in reads
+      # config.json from the support directory (scripts/app-config.sh).
+      - name: App bundle and disk image
         run: |
-          mkdir -p build/dmg
-          cp -R build/Mailstream.app build/dmg/
+          APP="build/dmg/Mailstream NSH.app"
+          ./scripts/nsh-bundle.sh "$APP"
+          ./scripts/sign.sh "$APP"
           ln -s /Applications build/dmg/Applications
-          hdiutil create -volname Mailstream -srcfolder build/dmg -fs HFS+ -format UDZO -ov Mailstream.dmg
+          hdiutil create -volname "Mailstream NSH" -srcfolder build/dmg -fs HFS+ -format UDZO -ov Mailstream-NSH-macos-arm64.dmg
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Mailstream-${{ github.sha }}
-          path: Mailstream.dmg
+          name: Mailstream-NSH-macOS-${{ github.sha }}
+          path: Mailstream-NSH-macos-arm64.dmg
+          retention-days: 14
+
+  # NSH Linux desktop app + bundled CLI (glibc + GTK 4.14, MS-519).
+  # Built on Ubuntu 24.04 (glibc 2.39, GTK 4.14 — the minimum GTK version nsh-platform-linux requires).
+  linux:
+    if: github.event_name != 'pull_request'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install GTK 4 and Fontconfig dev libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libfontconfig1-dev pkg-config libclang-dev
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nsh-linux-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
+          restore-keys: nsh-linux-${{ matrix.arch }}-
+
+      - name: Build NSH and CLI (release, Linux ${{ matrix.arch }} glibc)
+        run: cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
+
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist
+          cp target/release/mailstream-nsh target/release/mailstream dist/
+          strip dist/mailstream-nsh dist/mailstream
+          tar -C dist -czf "Mailstream-NSH-linux-${{ matrix.arch }}.tar.gz" mailstream-nsh mailstream
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Mailstream-NSH-Linux-${{ matrix.arch }}-${{ github.sha }}
+          path: Mailstream-NSH-linux-${{ matrix.arch }}.tar.gz
           retention-days: 14
 
   # NSH Windows x64 desktop app + bundled CLI (MS-519).
@@ -96,7 +143,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Mailstream-Windows-${{ github.sha }}
+          name: Mailstream-NSH-Windows-${{ github.sha }}
           path: Mailstream-NSH-windows-x86_64.zip
           retention-days: 14
 
@@ -171,7 +218,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Mailstream-Android-${{ github.sha }}
+          name: Mailstream-NSH-Android-${{ github.sha }}
           path: target/apk-release/mailstream-nsh-arm64-release.apk
           retention-days: 14
 
@@ -230,7 +277,7 @@ jobs:
           retention-days: 14
   # One rolling prerelease, "nightly", replaced by every build of main.
   prerelease:
-    needs: [build, windows, android, cli-linux]
+    needs: [macos, linux, windows, android, cli-linux]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
@@ -251,17 +298,32 @@ jobs:
       - name: Publish
         run: |
           SHORT=$(printf '%s' "$GITHUB_SHA" | cut -c1-8)
-          NOTES="Built from $GITHUB_SHA by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID: Mailstream.dmg, Mailstream-NSH-windows-x86_64.zip, mailstream-nsh-arm64-release.apk, mailstream-linux-x86_64.tar.gz, and mailstream-linux-aarch64.tar.gz.
+          NOTES="Built from $GITHUB_SHA by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (NSH release builds):
+          - macOS (arm64): \`Mailstream-NSH-macos-arm64.dmg\`
+          - Linux desktop (glibc 2.39+ / GTK 4.14+): \`Mailstream-NSH-linux-x86_64.tar.gz\`, \`Mailstream-NSH-linux-aarch64.tar.gz\`
+          - Windows (x64): \`Mailstream-NSH-windows-x86_64.zip\`
+          - Android (arm64-v8a): \`mailstream-nsh-arm64-release.apk\`
+          - Linux headless CLI (static musl): \`mailstream-linux-x86_64.tar.gz\`, \`mailstream-linux-aarch64.tar.gz\`
 
-          macOS app (\`Mailstream.dmg\`) is signed ad hoc and built without OAuth clients or push settings: it opens, but signing in needs a build from \`scripts/bundle.sh\` on a set-up Mac. After dragging the app to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream.app\"\` before the first launch.
+          macOS (\`Mailstream-NSH-macos-arm64.dmg\`): \`Mailstream NSH.app\` is signed ad hoc without bundled OAuth clients or push settings (reads \`config.json\` from the support directory). After dragging to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream NSH.app\"\` before the first launch.
 
-          Windows archive (\`Mailstream-NSH-windows-x86_64.zip\`) contains the unsigned NSH desktop app (\`mailstream-nsh.exe\`) and CLI (\`mailstream.exe\`) for Windows x64.
+          Linux desktop (\`Mailstream-NSH-linux-*.tar.gz\`): contains \`mailstream-nsh\` and \`mailstream\` linked against system glibc and GTK 4 (built on Ubuntu 24.04; requires glibc >= 2.39 and GTK >= 4.14).
 
-          Android package (\`mailstream-nsh-arm64-release.apk\`) is the NSH arm64-v8a APK (signed with the shared release keystore when configured in repository secrets, or a CI debug keystore otherwise).
+          Windows (\`Mailstream-NSH-windows-x86_64.zip\`): contains the unsigned \`mailstream-nsh.exe\` and \`mailstream.exe\` for Windows x64.
 
-          Linux tarballs contain the standalone headless \`mailstream\` CLI (statically linked with musl) for running \`mailstream sync daemon\` on servers."
+          Android (\`mailstream-nsh-arm64-release.apk\`): NSH arm64-v8a APK (signed with the shared release keystore when configured in repository secrets, or a CI debug keystore otherwise).
+
+          Linux headless CLI (\`mailstream-linux-*.tar.gz\`): standalone static musl \`mailstream\` binary for running \`mailstream sync daemon\` / \`mailstream daemon\` on headless servers."
           # Delete the old release and tag, then publish again at this commit, so the tag,
           # the date and the asset all match the newest build.
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" Mailstream.dmg Mailstream-NSH-windows-x86_64.zip mailstream-nsh-arm64-release.apk mailstream-linux-x86_64.tar.gz mailstream-linux-aarch64.tar.gz --prerelease --target "$GITHUB_SHA" \
+          gh release create "$TAG" \
+            Mailstream-NSH-macos-arm64.dmg \
+            Mailstream-NSH-linux-x86_64.tar.gz \
+            Mailstream-NSH-linux-aarch64.tar.gz \
+            Mailstream-NSH-windows-x86_64.zip \
+            mailstream-nsh-arm64-release.apk \
+            mailstream-linux-x86_64.tar.gz \
+            mailstream-linux-aarch64.tar.gz \
+            --prerelease --target "$GITHUB_SHA" \
             --title "Nightly ($SHORT)" --notes "$NOTES"
