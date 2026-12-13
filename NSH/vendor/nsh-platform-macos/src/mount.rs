@@ -27,12 +27,13 @@ pub(crate) struct Mounter {
     /// Views whose drawing changed while they could not be seen
     /// ([`Mounter::draw_when_shown`]).
     stale: RefCell<Vec<NshView>>,
-    /// During a window's live resize, the views out of sight whose frames
-    /// wait to be placed ([`Mounter::place_shown`]).
-    unplaced: RefCell<Vec<NshView>>,
+    /// During a window's live resize or a bulk layout change, the views out of
+    /// sight whose frames wait to be placed ([`Mounter::place_shown`]).
+    unplaced: Rc<RefCell<Vec<NshView>>>,
     /// Whether the window is in a live resize.
     live_resize: bool,
-    /// The ancestors [`Mounter::revisit`] resolved (kept for the
+    /// Whether the current batch carries many frame updates (Mailstream patch, MS-495).
+    bulk_frames: bool,
     /// allocations; cleared on each pass).
     sights: RefCell<Sights<NodeId>>,
     /// The same over the frames waiting to be placed
@@ -73,8 +74,9 @@ impl Mounter {
             layout_animation: None,
             rtl: false,
             stale: RefCell::default(),
-            unplaced: RefCell::default(),
+            unplaced: Rc::default(),
             live_resize: false,
+            bulk_frames: false,
             sights: RefCell::default(),
             planned_sights: RefCell::default(),
             deleting: FxHashSet::default(),
@@ -254,7 +256,7 @@ impl Mounter {
     pub(crate) fn set_live_resize(&mut self, on: bool) {
         self.live_resize = on;
         if !on {
-            for view in std::mem::take(self.unplaced.get_mut()) {
+            for view in std::mem::take(&mut *self.unplaced.borrow_mut()) {
                 view.set_unplaced(false);
                 if self.alive(&view) {
                     view.moved();
@@ -349,6 +351,11 @@ impl Mounter {
                 }
             }
         });
+        self.bulk_frames = items
+            .iter()
+            .filter(|item| matches!(item, MountItem::Frame { .. }))
+            .count()
+            >= 64;
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -370,8 +377,15 @@ impl Mounter {
         }
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
+        // Place visible views deferred during a bulk layout batch *before* `draw_shown` so
+        // newly prerendered text rasters match their layer bounds instead of falling back to
+        // synchronous CoreText drawing during `CATransaction::commit` (Mailstream patch, MS-495).
+        if !self.unplaced.borrow().is_empty() {
+            self.place_shown();
+        }
         self.draw_shown();
         crate::view::compact_gone_leaves();
+        self.bulk_frames = false;
         self.deleting.clear();
         self.layout_animation = None;
         self.stale_values.clear();
@@ -381,6 +395,9 @@ impl Mounter {
         crate::input::content_moved(surface, None);
         crate::selectable_view::end_batch(surface);
         release_later(surface, &self.released);
+        if !self.live_resize && !self.unplaced.borrow().is_empty() {
+            place_later(surface, &self.unplaced);
+        }
     }
 
     /// Runs `f`, a scroll item's work, with the view table lent to
@@ -583,7 +600,7 @@ impl Mounter {
                 // placed: left at its parent's origin, what it holds would
                 // show over the view there (a virtual list's new cell over
                 // its first row) until the resize ends.
-                if self.live_resize
+                if (self.live_resize || self.bulk_frames)
                     && view.placed_once()
                     && self.layout_animation.is_none()
                     && matches!(view.kind(), ViewKind::View | ViewKind::Text)
@@ -1101,6 +1118,40 @@ fn release_later(surface: &Rc<Surface>, released: &Rc<RefCell<Vec<NshView>>>) {
                 return crate::surface::Next::Done;
             };
             drop(view);
+            if start.elapsed() >= RELEASE_TIME {
+                return crate::surface::Next::At(now + 0.004);
+            }
+        }
+    });
+}
+
+/// Places offscreen views deferred during a bulk layout change (e.g. opening/closing a split
+/// pane) over the subsequent frames at most [`RELEASE_TIME`] per frame (Mailstream patch, MS-495).
+/// Visible views are already placed immediately by [`Mounter::place_shown`] in `Surface::revisit`.
+fn place_later(surface: &Rc<Surface>, unplaced: &Rc<RefCell<Vec<NshView>>>) {
+    if unplaced.borrow().is_empty() || Rc::strong_count(unplaced) > 1 {
+        return;
+    }
+    let unplaced = unplaced.clone();
+    let after = objc2_quartz_core::CACurrentMediaTime();
+    surface.add_frame_callback(move |surface, now| {
+        if now <= after {
+            return crate::surface::Next::At(after + 0.004);
+        }
+        let start = std::time::Instant::now();
+        loop {
+            let view = unplaced.borrow_mut().pop();
+            let Some(view) = view else {
+                return crate::surface::Next::Done;
+            };
+            view.set_unplaced(false);
+            let alive = surface
+                .mounter
+                .try_borrow()
+                .is_ok_and(|m| m.alive(&view));
+            if alive {
+                view.moved();
+            }
             if start.elapsed() >= RELEASE_TIME {
                 return crate::surface::Next::At(now + 0.004);
             }

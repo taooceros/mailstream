@@ -153,6 +153,13 @@ define_class!(
     }
 );
 
+/// Cached state of the active application menu bar for in-place patching without replacing
+/// `NSApplication.mainMenu` (Mailstream patch, MS-495).
+struct MenuPatch {
+    menus: Vec<MenuItem>,
+    handles: Vec<Retained<NSMenuItem>>,
+}
+
 /// A surface's chrome.
 #[derive(Default)]
 pub(crate) struct Chrome {
@@ -164,11 +171,12 @@ pub(crate) struct Chrome {
     menu: RefCell<Option<Retained<NSMenu>>>,
     /// That menu's items, made again with new labels ([`relabel`]).
     menu_items: RefCell<Option<Arc<[MenuItem]>>>,
+    /// Normalized menu tree and `NSMenuItem` handles for in-place updates.
+    menu_patch: RefCell<Option<MenuPatch>>,
     /// The labels the core translates for this surface's language.
     pub(crate) labels: RefCell<MenuLabels>,
     /// The loads of the icons of that menu, given up with it.
     menu_icons: RefCell<Vec<crate::image::Load>>,
-    /// The app listens to quit requests
     /// (`DesktopCommand::SetQuitOnRequest(false)`): the Quit item and
     /// Command-Q ask it ([`ask_quit`]).
     pub(crate) asks_quit: Cell<bool>,
@@ -221,6 +229,7 @@ impl Chrome {
     /// would be another app's actions. Calling it again does nothing.
     pub(crate) fn remove_menu(&self, mtm: MainThreadMarker) {
         self.menu_items.take();
+        self.menu_patch.take();
         self.menu_icons.take();
         let Some(bar) = self.menu.take() else {
             return;
@@ -1608,7 +1617,9 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
             app.mainMenu()
                 .is_some_and(|m| own.as_ref().is_some_and(|own| *own == m))
         };
-        let (bar, windows, loads) = menu_bar(surface, &items);
+        let mut normalized = nsh_core::desktop::menu_bar(&items, true);
+        surface.chrome.labels.borrow().title_menus(&mut normalized);
+        let (bar, windows, loads, handles) = menu_bar(surface, &normalized);
         if shown {
             app.setMainMenu(Some(&bar));
             app.setWindowsMenu(windows.as_deref());
@@ -1616,6 +1627,10 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
         }
         *surface.chrome.menu.borrow_mut() = Some(bar);
         *surface.chrome.menu_icons.borrow_mut() = loads;
+        *surface.chrome.menu_patch.borrow_mut() = Some(MenuPatch {
+            menus: normalized,
+            handles,
+        });
     }
     crate::tray::relabel(surface);
 }
@@ -1720,6 +1735,16 @@ pub(crate) fn menu(
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
 ) -> Retained<NSMenu> {
+    menu_inner(surface, title, items, loads, None)
+}
+
+fn menu_inner(
+    surface: &Surface,
+    title: &str,
+    items: &[MenuItem],
+    loads: &mut Vec<crate::image::Load>,
+    mut handles: Option<&mut Vec<Retained<NSMenuItem>>>,
+) -> Retained<NSMenu> {
     let mtm = surface.mtm;
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
     let mut last_separator = true;
@@ -1768,6 +1793,9 @@ pub(crate) fn menu(
                     ns.setState(if checked { 1 } else { 0 });
                 }
                 set_icon(surface, &ns, action.icon.as_ref(), loads);
+                if let Some(list) = handles.as_deref_mut() {
+                    list.push(ns.clone());
+                }
                 menu.addItem(&ns);
                 last_separator = false;
             }
@@ -1780,7 +1808,7 @@ pub(crate) fn menu(
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
-                let ns = holder(surface, label, *enabled, items, loads);
+                let ns = holder(surface, label, *enabled, items, loads, handles.as_deref_mut());
                 set_icon(surface, &ns, icon.as_ref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
@@ -1797,8 +1825,9 @@ fn holder(
     enabled: bool,
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
+    handles: Option<&mut Vec<Retained<NSMenuItem>>>,
 ) -> Retained<NSMenuItem> {
-    let sub = menu(surface, label, items, loads);
+    let sub = menu_inner(surface, label, items, loads, handles);
     // SAFETY: an item with no action (or one nothing answers, which
     // disables it), holding the submenu.
     let ns = unsafe {
@@ -1811,6 +1840,112 @@ fn holder(
     };
     ns.setSubmenu(Some(&sub));
     ns
+}
+
+/// Whether `old` and `new` have the exact same menu structure so action titles, enabled states,
+/// checkmarks and tags can be updated in place without calling `NSApplication::setMainMenu`.
+// Mailstream patch (MS-495)
+fn same_menu_shape(old: &[MenuItem], new: &[MenuItem]) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    for (a, b) in old.iter().zip(new.iter()) {
+        match (a, b) {
+            (MenuItem::Separator, MenuItem::Separator) => {}
+            (MenuItem::Action(x), MenuItem::Action(y)) => {
+                if x.role != y.role || x.shortcut != y.shortcut || x.icon != y.icon {
+                    return false;
+                }
+            }
+            (
+                MenuItem::Submenu {
+                    label: la,
+                    enabled: ea,
+                    items: ia,
+                    icon: ica,
+                    ..
+                },
+                MenuItem::Submenu {
+                    label: lb,
+                    enabled: eb,
+                    items: ib,
+                    icon: icb,
+                    ..
+                },
+            ) => {
+                if la != lb || ea != eb || ica != icb || !same_menu_shape(ia, ib) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn collect_actions<'a>(items: &'a [MenuItem], out: &mut Vec<&'a MenuAction>) {
+    for item in items {
+        match item {
+            MenuItem::Action(a) => out.push(a),
+            MenuItem::Submenu { items, .. } => collect_actions(items, out),
+            MenuItem::Separator => {}
+        }
+    }
+}
+
+/// Patches existing `NSMenuItem`s in place when the menu bar's structure is unchanged.
+// Mailstream patch (MS-495)
+fn try_patch_menu(surface: &Surface, normalized: &[MenuItem]) -> bool {
+    let mut patch_slot = surface.chrome.menu_patch.borrow_mut();
+    let Some(patch) = patch_slot.as_mut() else {
+        return false;
+    };
+    if !same_menu_shape(&patch.menus, normalized) {
+        return false;
+    }
+    let mut old_actions = Vec::with_capacity(patch.handles.len());
+    let mut new_actions = Vec::with_capacity(patch.handles.len());
+    collect_actions(&patch.menus, &mut old_actions);
+    collect_actions(normalized, &mut new_actions);
+    if old_actions.len() != patch.handles.len() || new_actions.len() != patch.handles.len() {
+        return false;
+    }
+    let labels = surface.chrome.labels.borrow();
+    for ((old, new), ns) in old_actions
+        .into_iter()
+        .zip(new_actions.into_iter())
+        .zip(patch.handles.iter())
+    {
+        if old.label != new.label {
+            let text = self::title(new, &labels);
+            ns.setTitle(&NSString::from_str(&text));
+        }
+        if old.enabled != new.enabled || old.id != new.id {
+            let selector = match new.role {
+                _ if !new.enabled => Some(disabled()),
+                Some(role) => Some(role_action(role)),
+                None if new.id != 0 => Some(sel!(menuItemChosen:)),
+                None => None,
+            };
+            // SAFETY: selector is a standard AppKit selector, `disabled()`, or `menuItemChosen:`.
+            unsafe {
+                ns.setAction(selector);
+                if selector == Some(sel!(menuItemChosen:)) {
+                    let target = target(surface);
+                    ns.setTarget(Some(&target));
+                    ns.setTag(new.id as isize);
+                } else {
+                    ns.setTarget(None);
+                    ns.setTag(0);
+                }
+            }
+        }
+        if old.checked != new.checked {
+            ns.setState(if new.checked == Some(true) { 1 } else { 0 });
+        }
+    }
+    patch.menus = normalized.to_vec();
+    true
 }
 
 /// The application menu: the main menu, with a menu of the bar per
@@ -1837,13 +1972,29 @@ fn set_menu(surface: &Surface, items: Option<Arc<[MenuItem]>>) {
         }
     });
     *surface.chrome.menu_items.borrow_mut() = Some(items.clone());
-    let (bar, windows, loads) = menu_bar(surface, &items);
+    let mut normalized = nsh_core::desktop::menu_bar(&items, true);
+    surface.chrome.labels.borrow().title_menus(&mut normalized);
+    if surface
+        .chrome
+        .menu
+        .borrow()
+        .as_ref()
+        .is_some_and(|bar| app.mainMenu().is_some_and(|m| m == *bar))
+        && try_patch_menu(surface, &normalized)
+    {
+        return;
+    }
+    let (bar, windows, loads, handles) = menu_bar(surface, &normalized);
     app.setMainMenu(Some(&bar));
     // AppKit lists the open windows at the end of the Window menu.
     app.setWindowsMenu(windows.as_deref());
     set_services_menu(&app, &bar);
     *surface.chrome.menu.borrow_mut() = Some(bar);
     *surface.chrome.menu_icons.borrow_mut() = loads;
+    *surface.chrome.menu_patch.borrow_mut() = Some(MenuPatch {
+        menus: normalized,
+        handles,
+    });
 }
 
 /// The app's menu bar of `items`, its Window menu, and the loads of their
@@ -1855,14 +2006,11 @@ fn menu_bar(
     Retained<NSMenu>,
     Option<Retained<NSMenu>>,
     Vec<crate::image::Load>,
+    Vec<Retained<NSMenuItem>>,
 ) {
-    // The app's menu, completed with the standard app, Edit and Window
-    // menus the app left out.
-    let mut menus = nsh_core::desktop::menu_bar(items, true);
-    surface.chrome.labels.borrow().title_menus(&mut menus);
-    let items = &menus;
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
+    let mut handles = Vec::new();
     let window_menu = MenuItem::window_menu(items);
     let mut windows_menu = None;
     for (index, item) in items.iter().enumerate() {
@@ -1881,14 +2029,21 @@ fn menu_bar(
             ),
             MenuItem::Separator => continue,
         };
-        let ns = holder(surface, &label, enabled, &sub_items, &mut loads);
+        let ns = holder(
+            surface,
+            &label,
+            enabled,
+            &sub_items,
+            &mut loads,
+            Some(&mut handles),
+        );
         if window_menu == Some(index) {
             windows_menu = ns.submenu();
         }
         bar.addItem(&ns);
     }
     add_services(surface.mtm, &bar);
-    (bar, windows_menu, loads)
+    (bar, windows_menu, loads, handles)
 }
 
 /// Brings back the main menu the app replaced. Called only with a

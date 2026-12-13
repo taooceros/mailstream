@@ -39,7 +39,7 @@ case $FRONTEND in
     ;;
 esac
 case $FRONTEND/$SCENARIO in
-  */scroll | gpui/pages | nsh/scroll-hover | flutter/reader-swipe | flutter/calendar-week | flutter/calendar-page) ;;
+  */scroll | gpui/pages | nsh/scroll-hover | nsh/open-mail | flutter/reader-swipe | flutter/calendar-week | flutter/calendar-page) ;;
   *)
     echo "error: no $SCENARIO scenario in $FRONTEND" >&2
     exit 2

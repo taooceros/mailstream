@@ -336,7 +336,7 @@ pub fn shell() -> impl IntoElement {
         .bg(move || {
             if is_mobile() && is_compact() {
                 match s.section.get() {
-                    Section::Mail if s.selected_id.get().is_none() => Colors::tray(),
+                    Section::Mail if s.selected_id.with(Option::is_none) => Colors::tray(),
                     _ => Colors::background(),
                 }
             } else {
@@ -607,10 +607,13 @@ fn mail_workspace() -> View {
     // Tracks whether the open reader is actively being swiped/dismissed so wide split mode expands
     // the underlying Inbox immediately (one single layout pass, zero per-frame reflow) while the
     // reader glides off at 120Hz on the GPU.
+    let has_reader = computed(move || s.selected_id.with(Option::is_some));
     let reader_swipe_active = signal(false);
     effect(move || {
-        let _ = s.selected_id.get();
-        reader_swipe_active.set(false);
+        let _ = has_reader.get();
+        if reader_swipe_active.get_untracked() {
+            reader_swipe_active.set(false);
+        }
     });
 
     view()
@@ -631,7 +634,7 @@ fn mail_workspace() -> View {
                 .left(px(0.0))
                 .w(move || {
                     let total = mail_width();
-                    if s.selected_id.get().is_none() || is_compact() || reader_swipe_active.get() {
+                    if !has_reader.get() || is_compact() || reader_swipe_active.get() {
                         Length::from(px(total))
                     } else {
                         Length::from(px(list::split_list_width(total)))
@@ -641,7 +644,7 @@ fn mail_workspace() -> View {
         )
         // Draggable split handle between list and reader (wide mode at rest only, matching GPUI).
         .child(dynamic(move || {
-            if s.selected_id.get().is_none() || is_compact() || reader_swipe_active.get() {
+            if !has_reader.get() || is_compact() || reader_swipe_active.get() {
                 return None;
             }
             Some(
@@ -656,7 +659,7 @@ fn mail_workspace() -> View {
         // Reading pane island layered above the list so sliding right or left reveals the live
         // full-width Inbox underneath at 120Hz with zero reflow of either pane during the gesture.
         .child(dynamic(move || {
-            if s.selected_id.get().is_none() {
+            if !has_reader.get() {
                 return None;
             }
             let compact = is_compact();

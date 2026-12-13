@@ -615,7 +615,25 @@ thread_local! {
     static WEB_SPARE: RefCell<Option<SpareWeb>> = const { RefCell::new(None) };
     /// A spare is being made: at most one at a time.
     static WEB_SPARE_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    /// Retired `WKWebView`s parked for reuse across matching `(incognito, scheme_names)`
+    /// configurations so switching HTML emails avoids spawning a fresh WebContent process
+    /// on the main thread (Mailstream patch, MS-495).
+    static RECYCLED_WEBS: RefCell<Vec<RecycledWeb>> = const { RefCell::new(Vec::new()) };
 }
+
+type SchemeSlot = std::sync::Arc<std::sync::Mutex<Option<nsh_core::web_resource::WebUrlScheme>>>;
+
+struct RecycledWeb {
+    incognito: bool,
+    scheme_names: Vec<String>,
+    config: Retained<AnyObject>,
+    web: Retained<AnyObject>,
+    schemes: Option<nsh_platform_apple::web_scheme::SchemeServer>,
+    scheme_slots: Vec<(String, SchemeSlot)>,
+}
+
+/// Maximum number of retired `WKWebView`s kept warm in `RECYCLED_WEBS`.
+const MAX_RECYCLED_WEBS: usize = 4;
 
 /// A `WKWebView` made ahead ([`make_spare_web`]): its configuration has the
 /// shared process pool and the default website data store, and no URL
@@ -737,6 +755,131 @@ fn make_spare_web() {
         })()
     };
     WEB_SPARE.with(|s| *s.borrow_mut() = spare);
+}
+
+/// Pre-warms WebKit's process-wide state and parks 2 spare `(incognito: true, ["mscid"])`
+/// `WKWebView`s into `RECYCLED_WEBS` one step at a time on the main queue when the user selects
+/// the WebView mail renderer, eliminating the 60–300 ms first-email cold-start stall while
+/// keeping Blitz users at zero WebKit overhead (Mailstream patch, MS-495).
+pub fn warm_mail_webview() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    schedule_mail_warm_step(0);
+}
+
+fn schedule_mail_warm_step(step: u8) {
+    let delay_ms = if step == 0 { 600 } else { 180 };
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if run_mail_warm_step(step) {
+                schedule_mail_warm_step(step + 1);
+            }
+        });
+    });
+}
+
+fn run_mail_warm_step(step: u8) -> bool {
+    if !webkit() {
+        return false;
+    }
+    // SAFETY: WebKit's documented API, sent dynamically on the main thread.
+    unsafe {
+        match step {
+            0 => {
+                if let Some(cls) = class(c"WKWebView") {
+                    let _: Bool = msg_send![cls, handlesURLScheme: &*NSString::from_str("https")];
+                }
+                true
+            }
+            1 => {
+                if let Some(cls) = class(c"WKWebViewConfiguration") {
+                    let config: Retained<AnyObject> = msg_send![cls, new];
+                    let pool: Option<Retained<AnyObject>> = msg_send![&config, processPool];
+                    WEB_POOL.with(|p| *p.borrow_mut() = pool);
+                    let _: Option<Retained<AnyObject>> = msg_send![&config, websiteDataStore];
+                    let _: Option<Retained<AnyObject>> = msg_send![&config, userContentController];
+                    let _: Option<Retained<AnyObject>> =
+                        msg_send![&config, defaultWebpagePreferences];
+                }
+                true
+            }
+            2 | 3 => {
+                make_spare_mail_web();
+                step == 2
+            }
+            _ => false,
+        }
+    }
+}
+
+fn make_spare_mail_web() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let already = RECYCLED_WEBS.with(|p| {
+        p.borrow()
+            .iter()
+            .filter(|r| r.incognito && r.scheme_names.as_slice() == ["mscid"])
+            .count()
+    });
+    if already >= 2 || !webkit() {
+        return;
+    }
+    let slot: SchemeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot_cb = slot.clone();
+    let Ok(proxy) = nsh_core::web_resource::WebUrlScheme::new("mscid", move |req| {
+        if let Some(active) = slot_cb.lock().ok().and_then(|g| g.clone()) {
+            active.handle(req);
+        }
+    }) else {
+        return;
+    };
+    // SAFETY: WebKit's documented API, sent dynamically on the main thread.
+    let built = unsafe {
+        (|| {
+            let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration")?, new];
+            if let Some(pool) = WEB_POOL.with(|p| p.borrow().clone()) {
+                let _: () = msg_send![&config, setProcessPool: &*pool];
+            }
+            let preferences: Retained<AnyObject> = msg_send![&config, preferences];
+            let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+            let store: Retained<AnyObject> =
+                msg_send![class(c"WKWebsiteDataStore")?, nonPersistentDataStore];
+            let _: () = msg_send![&config, setWebsiteDataStore: &*store];
+            let schemes = nsh_platform_apple::web_scheme::serve(mtm, &config, &[proxy]);
+            let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView")?, alloc];
+            let web: Retained<AnyObject> =
+                msg_send![alloc, initWithFrame: NSRect::ZERO, configuration: &*config];
+            let no: Retained<AnyObject> = msg_send![class(c"NSNumber")?, numberWithBool: false];
+            let _: () =
+                msg_send![&web, setValue: &*no, forKey: &*NSString::from_str("drawsBackground")];
+            // Prime WebKit's WebContent and Networking XPC processes during idle startup so
+            // opening the very first HTML email does not incur a 150–300ms process launch stall.
+            let _: Option<Retained<AnyObject>> = msg_send![
+                &web,
+                loadHTMLString: &*NSString::from_str("<!doctype html><html><body></body></html>"),
+                baseURL: std::ptr::null::<NSURL>()
+            ];
+            Some((config, web, schemes))
+        })()
+    };
+    if let Some((config, web, schemes)) = built {
+        RECYCLED_WEBS.with(|pool| {
+            if pool.borrow().len() < MAX_RECYCLED_WEBS {
+                pool.borrow_mut().push(RecycledWeb {
+                    incognito: true,
+                    scheme_names: vec!["mscid".to_owned()],
+                    config,
+                    web,
+                    schemes,
+                    scheme_slots: vec![("mscid".to_owned(), slot)],
+                });
+            }
+        });
+    }
 }
 
 /// The frame of `view` changed: its controls fill it again. Called by
@@ -2405,10 +2548,12 @@ struct WebHost {
     /// Serves the URL schemes of the first props while the web view is
     /// here.
     schemes: Option<nsh_platform_apple::web_scheme::SchemeServer>,
+    /// Swappable scheme handler slots enabling `WKWebView` reuse (Mailstream patch, MS-495).
+    scheme_slots: Vec<(String, SchemeSlot)>,
+    /// Whether this web view uses a non-persistent website data store.
+    incognito: bool,
     /// The props applied (`None` before the first).
     props: Option<WebProps>,
-    /// The page scrolls with the wheel and the trackpad
-    /// (`scrollable`).
     scrolls: bool,
     /// Loads the props ask for wait ([`Self::load_pending`]): while it is
     /// made, the load takes a frame of its own ([`web_step`]).
@@ -2471,6 +2616,8 @@ impl WebHost {
             config: None,
             handler,
             schemes: None,
+            scheme_slots: Vec::new(),
+            incognito: false,
             props: None,
             scrolls: true,
             hold_load: false,
@@ -2494,12 +2641,62 @@ impl WebHost {
     /// else its first props configure applies to a made web view: the
     /// message handler here, scripts and preferences in [`Self::set`].
     fn adopt(&mut self, p: &WebProps) -> bool {
-        if self.config.is_some() || p.incognito || !p.url_schemes.is_empty() {
+        if self.config.is_some() {
             return false;
         }
         let Some(view) = self.holder.load().and_then(|v| NshView::from_ns(&v)) else {
             return false;
         };
+        // First check recycled WKWebViews matching `(incognito, scheme_names)` (Mailstream patch,
+        // MS-495): reuses the existing WebContent process and configuration without hitting the
+        // 25–80ms `WKWebView::initWithFrame:configuration:` main-thread stall on email switches.
+        let mut want_names: Vec<String> = p
+            .url_schemes
+            .iter()
+            .map(|s| s.scheme().to_owned())
+            .collect();
+        want_names.sort();
+        let recycled = RECYCLED_WEBS.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.iter()
+                .position(|r| r.incognito == p.incognito && r.scheme_names == want_names)
+                .map(|idx| pool.swap_remove(idx))
+        });
+        if let Some(recycled) = recycled {
+            for (name, slot) in &recycled.scheme_slots {
+                let replacement = p
+                    .url_schemes
+                    .iter()
+                    .find(|s| s.scheme() == name)
+                    .cloned();
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = replacement;
+                }
+            }
+            let handler = &self.handler;
+            // SAFETY: WebKit's documented API; the handler is unregistered in Drop.
+            unsafe {
+                let content: Retained<AnyObject> = msg_send![&recycled.config, userContentController];
+                let _: () = msg_send![
+                    &content,
+                    addScriptMessageHandler: &**handler,
+                    name: &*NSString::from_str("nsh")
+                ];
+                let _: () = msg_send![&recycled.web, setNavigationDelegate: &**handler];
+                let _: () = msg_send![&recycled.web, setUIDelegate: &**handler];
+                crate::surface::quiet(|| fill(&view, as_view(&recycled.web)));
+            }
+            self.config = Some(recycled.config);
+            self.web = Some(recycled.web);
+            self.schemes = recycled.schemes;
+            self.scheme_slots = recycled.scheme_slots;
+            self.incognito = recycled.incognito;
+            self.handler.ivars().evaluations.set_web(self.web.as_ref());
+            return true;
+        }
+        if p.incognito || !p.url_schemes.is_empty() {
+            return false;
+        }
         let Some(spare) = WEB_SPARE.with(|s| s.borrow_mut().take()) else {
             return false;
         };
@@ -2522,6 +2719,7 @@ impl WebHost {
         }
         self.config = Some(spare.config);
         self.web = Some(spare.web);
+        self.incognito = false;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
         spare_web_later(self.surface);
         true
@@ -2538,6 +2736,20 @@ impl WebHost {
             return;
         }
         let handler = &self.handler;
+        let mut scheme_slots = Vec::with_capacity(p.url_schemes.len());
+        let mut wrapped_schemes = Vec::with_capacity(p.url_schemes.len());
+        for scheme in &p.url_schemes {
+            let slot: SchemeSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(scheme.clone())));
+            let slot_cb = slot.clone();
+            if let Ok(proxy) = nsh_core::web_resource::WebUrlScheme::new(scheme.scheme(), move |req| {
+                if let Some(active) = slot_cb.lock().ok().and_then(|g| g.clone()) {
+                    active.handle(req);
+                }
+            }) {
+                scheme_slots.push((scheme.scheme().to_owned(), slot));
+                wrapped_schemes.push(proxy);
+            }
+        }
         // SAFETY: WebKit's documented API, sent dynamically; the handler is
         // unregistered when the host is dropped.
         let config = unsafe {
@@ -2561,7 +2773,7 @@ impl WebHost {
                 let _: Option<Retained<AnyObject>> = msg_send![&config, websiteDataStore];
                 let _: Option<Retained<AnyObject>> = msg_send![&config, processPool];
                 self.schemes =
-                    nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+                    nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &wrapped_schemes);
                 let content: Retained<AnyObject> = msg_send![&config, userContentController];
                 let _: () = msg_send![
                     &content,
@@ -2571,6 +2783,8 @@ impl WebHost {
                 Some(config)
             })()
         };
+        self.scheme_slots = scheme_slots;
+        self.incognito = p.incognito;
         self.config = config;
     }
 
@@ -2758,6 +2972,11 @@ impl Drop for WebHost {
         // its staging directory afterwards.
         self.handler.cancel_downloads();
         self.handler.ivars().evaluations.dispose();
+        for (_, slot) in &self.scheme_slots {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
         // SAFETY: breaks the cycle web view → content controller → handler
         // and stops the page.
         unsafe {
@@ -2766,12 +2985,43 @@ impl Drop for WebHost {
                 let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
             }
-            let Some(config) = &self.config else { return };
-            let content: Retained<AnyObject> = msg_send![config, userContentController];
-            let _: () = msg_send![
-                &content,
-                removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
-            ];
+            if let Some(config) = &self.config {
+                let content: Retained<AnyObject> = msg_send![config, userContentController];
+                let _: () = msg_send![
+                    &content,
+                    removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
+                ];
+                let _: () = msg_send![&content, removeAllUserScripts];
+            }
+        }
+        // Park the warm `WKWebView` for reuse by the next email with the same
+        // `(incognito, url_schemes)` signature (Mailstream patch, MS-495).
+        if let (Some(config), Some(web)) = (self.config.take(), self.web.take()) {
+            let can_pool = RECYCLED_WEBS.with(|p| p.borrow().len() < MAX_RECYCLED_WEBS);
+            if can_pool {
+                unsafe {
+                    as_view(&web).removeFromSuperview();
+                }
+                let mut scheme_names: Vec<String> = self
+                    .scheme_slots
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                scheme_names.sort();
+                let schemes = self.schemes.take();
+                let scheme_slots = std::mem::take(&mut self.scheme_slots);
+                let incognito = self.incognito;
+                RECYCLED_WEBS.with(|pool| {
+                    pool.borrow_mut().push(RecycledWeb {
+                        incognito,
+                        scheme_names,
+                        config,
+                        web,
+                        schemes,
+                        scheme_slots,
+                    });
+                });
+            }
         }
     }
 }

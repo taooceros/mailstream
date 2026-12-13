@@ -663,6 +663,14 @@ pub fn bootstrap() {
     }
     s.booted.set(true);
 
+    #[cfg(target_os = "macos")]
+    s.root_owner.run(|| {
+        effect(move || {
+            if s.reader_renderer.get() == ReaderRenderer::WebView {
+                nsh_platform_macos::warm_mail_webview();
+            }
+        });
+    });
     // Bridge platform lifecycle, network route switches, and desktop sleep/wake into the engine.
     let is_desktop = try_os().map_or(true, |o| o.is_desktop());
     s.root_owner.run(|| {
@@ -1413,13 +1421,27 @@ pub fn select_conversation(id: String) {
         .with_untracked(|list| list.iter().find(|c| c.id == id).is_some_and(|c| c.unread));
 
     batch(|| {
-        s.selected_id.set(Some(id.clone()));
-        s.loading_thread.set(true);
-        s.thread_error.set(None);
-        s.quick_reply.set(String::new());
-        s.unfolded_messages.set(HashMap::new());
-        s.headers_open.set(HashSet::new());
-        s.quotes_open.set(HashSet::new());
+        if s.selected_id.with_untracked(|cur| cur.as_deref() != Some(id.as_str())) {
+            s.selected_id.set(Some(id.clone()));
+        }
+        if !s.loading_thread.get_untracked() {
+            s.loading_thread.set(true);
+        }
+        if s.thread_error.with_untracked(Option::is_some) {
+            s.thread_error.set(None);
+        }
+        if s.quick_reply.with_untracked(|q| !q.is_empty()) {
+            s.quick_reply.set(String::new());
+        }
+        if s.unfolded_messages.with_untracked(|m| !m.is_empty()) {
+            s.unfolded_messages.set(HashMap::new());
+        }
+        if s.headers_open.with_untracked(|m| !m.is_empty()) {
+            s.headers_open.set(HashSet::new());
+        }
+        if s.quotes_open.with_untracked(|m| !m.is_empty()) {
+            s.quotes_open.set(HashSet::new());
+        }
     });
 
     if was_unread {
@@ -1980,11 +2002,15 @@ fn mutate_conversation(id: &str, f: impl Fn(&mut Conversation)) {
             }
         }
     });
-    s.search_results.update(|list| {
-        if let Some(c) = list.iter_mut().find(|c| c.id == id) {
-            f(c);
-        }
-    });
+    if s.search_results
+        .with_untracked(|list| list.iter().any(|c| c.id == id))
+    {
+        s.search_results.update(|list| {
+            if let Some(c) = list.iter_mut().find(|c| c.id == id) {
+                f(c);
+            }
+        });
+    }
 }
 
 /// Removes a conversation from the visible list without resetting scroll or violently closing

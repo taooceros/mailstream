@@ -384,8 +384,12 @@ fn handle_row_press(id: &str, modifiers: Modifiers) {
     let picking = secondary || modifiers.shift;
     let st = ui_state();
     if !picking {
-        st.selection.update(Selection::clear);
-        st.focused_id.set(Some(id.to_owned()));
+        if st.selection.with_untracked(|sel| !sel.is_empty()) {
+            st.selection.update(Selection::clear);
+        }
+        if st.focused_id.with_untracked(|cur| cur.as_deref() != Some(id)) {
+            st.focused_id.set(Some(id.to_owned()));
+        }
         store::select_conversation(id.to_owned());
         return;
     }
@@ -644,16 +648,20 @@ pub fn mail_list_island() -> View {
             list_scroll_ref.scroll_to_offset(px(0.0), false);
         }
     });
-    mailstream_nsh_core::bench::attach_list(&list_ref, move || {
-        rows.with_untracked(|list| {
-            list.iter()
-                .filter_map(|r| match r {
-                    MailListRow::Conversation(c) => Some(c.id.clone()),
-                    _ => None,
-                })
-                .collect()
-        })
-    });
+    mailstream_nsh_core::bench::attach_list(
+        &list_ref,
+        move || {
+            rows.with_untracked(|list| {
+                list.iter()
+                    .filter_map(|r| match r {
+                        MailListRow::Conversation(c) => Some(c.id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        },
+        |id| handle_row_press(id, Modifiers::default()),
+    );
     view()
         .flex_1()
         .min_w(move || {

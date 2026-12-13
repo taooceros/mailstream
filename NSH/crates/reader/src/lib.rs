@@ -41,10 +41,99 @@ const NAMES_REMOTE_JS: &str = r#"(() => {
     || [...document.querySelectorAll("style")].some((s) => named(s.textContent));
 })()"#;
 
+fn hidden_inline_style() -> nsh_core::element::Style {
+    thread_local! {
+        static HIDDEN: nsh_core::element::Style =
+            nsh_core::element::Style::from(nsh_core::element::StyleRefinement::default().hidden());
+    }
+    HIDDEN.with(Clone::clone)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ToolbarState {
+    starred: bool,
+    is_waiting: bool,
+    can_mark_waiting: bool,
+    can_restore: bool,
+}
+
 /// Reading pane island shown beside the conversation list when a thread is selected.
+///
+/// Keeps the action toolbar, scroll container, and Quick Reply input mounted across thread
+/// switches so clicking another conversation only swaps the thread body inside the scroller
+/// (zero native `NSTextField` teardown/rebuild and zero redundant rebuilds while `loading_thread`
+/// flips).
 pub fn reader_island() -> View {
     let s = store::store();
     let pinned_thread_id: Signal<Option<String>> = signal(None);
+    let scroll_ref = element_ref();
+    let has_thread = computed(move || s.active_thread.with(Option::is_some));
+    let toolbar_state = computed(move || {
+        s.active_thread.with(|slot| {
+            let thread = slot.as_ref()?;
+            let id = &thread.conversation.id;
+            let starred = thread.messages.iter().any(|m| m.starred);
+            let live = s
+                .conversations
+                .with(|list| {
+                    list.iter()
+                        .find(|c| &c.id == id)
+                        .map(|c| (c.waiting, c.can_mark_waiting(), c.can_restore()))
+                })
+                .or_else(|| {
+                    s.search_results.with(|list| {
+                        list.iter()
+                            .find(|c| &c.id == id)
+                            .map(|c| (c.waiting, c.can_mark_waiting(), c.can_restore()))
+                    })
+                });
+            let (is_waiting, can_mark_waiting, can_restore) = live.unwrap_or((
+                thread.conversation.waiting,
+                thread.conversation.can_mark_waiting(),
+                thread.conversation.can_restore(),
+            ));
+            Some(ToolbarState {
+                starred,
+                is_waiting,
+                can_mark_waiting,
+                can_restore,
+            })
+        })
+    });
+    let starred = computed(move || toolbar_state.with(|st| st.as_ref().is_some_and(|t| t.starred)));
+    let is_waiting =
+        computed(move || toolbar_state.with(|st| st.as_ref().is_some_and(|t| t.is_waiting)));
+    let can_mark_waiting =
+        computed(move || toolbar_state.with(|st| st.as_ref().is_some_and(|t| t.can_mark_waiting)));
+    let can_restore =
+        computed(move || toolbar_state.with(|st| st.as_ref().is_some_and(|t| t.can_restore)));
+    // Defer mounting the native `NSTextField` inside `quick_reply_bar()` by one frame on the
+    // initial reader open so its AppKit setup does not share the same 8.3ms frame budget as the
+    // split-pane resize and thread mount; keep it mounted across all subsequent thread switches.
+    let reply_mounted = signal(false);
+    effect(move || {
+        if has_thread.get() && !reply_mounted.get_untracked() {
+            spawn(async move {
+                timer(std::time::Duration::from_millis(48)).await;
+                if !reply_mounted.get_untracked() {
+                    reply_mounted.set(true);
+                }
+            });
+        }
+    });
+
+    let with_active_id = |f: fn(String)| {
+        move || {
+            if let Some(id) = store::store()
+                .active_thread
+                .with_untracked(|t| t.as_ref().map(|th| th.conversation.id.clone()))
+            {
+                f(id);
+            }
+        }
+    };
+    let scroll_ref_body = scroll_ref.clone();
+
     view()
         .flex_1()
         .min_w(move || {
@@ -61,69 +150,336 @@ pub fn reader_island() -> View {
         .when(!mailstream_nsh_core::layout::is_mobile(), |v| v.shadow(island_shadow()))
         .overflow_hidden()
         .test_id("reader-pane")
-        .child(dynamic(move || {
-            let loading = s.loading_thread.get();
-            let thread = s.active_thread.get();
-            let err = s.thread_error.get();
-            match thread {
-                Some(thread) => thread_view(thread, pinned_thread_id).into_element(),
-                None if err.is_some() => {
-                    let message = err.unwrap_or_default();
+        // Persistent action toolbar (hidden via Display::None while no thread is loaded)
+        .child(
+            view()
+                .h(px(46.0))
+                .px(move || if mailstream_nsh_core::layout::is_compact() { px(8.0) } else { px(12.0) })
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .border_b_1()
+                .border_color(Colors::line())
+                .state_inline_style(move || {
+                    if has_thread.get() {
+                        nsh_core::element::Style::default()
+                    } else {
+                        hidden_inline_style()
+                    }
+                })
+                .child(
                     view()
-                        .flex_1()
-                        .p(px(24.0))
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .gap(px(12.0))
-                        .child(
-                            text(message)
-                                .text_size(px(13.5))
-                                .text_color(Colors::danger()),
-                        )
-                        .child(pill_button(
-                            Some(icons::REFRESH),
-                            "Retry",
-                            false,
-                            || store::reload_active_thread(200_000),
+                        .gap(px(2.0))
+                        .child(dynamic(move || {
+                            icon_button(
+                                if mailstream_nsh_core::layout::is_compact() {
+                                    icons::CHEVRON_LEFT
+                                } else {
+                                    icons::CLOSE
+                                },
+                                if mailstream_nsh_core::layout::is_compact() { 18.0 } else { 16.0 },
+                                Colors::glyph(),
+                                "Close reader",
+                                store::close_reader,
+                            )
+                            .test_id("reader-close")
+                            .into_element()
+                        }))
+                        .child(dynamic(move || {
+                            let is_starred = starred.get();
+                            icon_button(
+                                if is_starred { icons::STAR_FILL } else { icons::STAR },
+                                16.0,
+                                if is_starred { Colors::star() } else { Colors::glyph() },
+                                "Star",
+                                with_active_id(store::toggle_star),
+                            )
+                            .into_element()
+                        }))
+                        .child(icon_button(
+                            icons::MARK_UNREAD,
+                            16.0,
+                            Colors::glyph(),
+                            "Mark unread",
+                            move || {
+                                if let Some(id) = store::store()
+                                    .active_thread
+                                    .with_untracked(|t| t.as_ref().map(|th| th.conversation.id.clone()))
+                                {
+                                    store::set_read(id, false);
+                                }
+                            },
                         ))
-                        .into_element()
-                }
-                None if loading => view()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text("Loading conversation…")
-                            .text_size(px(13.5))
-                            .text_color(Colors::muted()),
-                    )
-                    .into_element(),
-                None => {
+                        .child(dynamic(move || {
+                            let waiting = is_waiting.get();
+                            let can_wait = can_mark_waiting.get();
+                            if !waiting && !can_wait {
+                                return None;
+                            }
+                            if waiting {
+                                let compact = mailstream_nsh_core::layout::is_compact();
+                                let btn = if compact {
+                                    view()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(8.0))
+                                        .bg(Colors::waiting_fill())
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(Cursor::Pointer)
+                                        .test_id("reader-resolve-button")
+                                        .label("Resolve Waiting on you")
+                                        .role(AccessibilityRole::Button)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .active(|st| st.bg(Colors::pressed()))
+                                        .on_press(with_active_id(store::resolve_waiting))
+                                        .child(icon(
+                                            icons::CHECK_CIRCLE,
+                                            16.5,
+                                            Colors::on_waiting_fill(),
+                                        ))
+                                } else {
+                                    view()
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .rounded(px(8.0))
+                                        .bg(Colors::waiting_fill())
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor(Cursor::Pointer)
+                                        .test_id("reader-resolve-button")
+                                        .label("Resolve Waiting on you")
+                                        .role(AccessibilityRole::Button)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .active(|st| st.bg(Colors::pressed()))
+                                        .on_press(with_active_id(store::resolve_waiting))
+                                        .child(icon(
+                                            icons::CHECK_CIRCLE,
+                                            15.0,
+                                            Colors::on_waiting_fill(),
+                                        ))
+                                        .child(
+                                            text("Resolve")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Colors::on_waiting_fill()),
+                                        )
+                                };
+                                Some(btn.into_element())
+                            } else {
+                                Some(
+                                    icon_button(
+                                        icons::SCHEDULE,
+                                        16.0,
+                                        Colors::glyph(),
+                                        "Mark as Waiting on you",
+                                        move || {
+                                            if let Some(id) = store::store()
+                                                .active_thread
+                                                .with_untracked(|t| {
+                                                    t.as_ref().map(|th| th.conversation.id.clone())
+                                                })
+                                            {
+                                                store::set_waiting_many(vec![id], true);
+                                            }
+                                        },
+                                    )
+                                    .test_id("reader-waiting-button")
+                                    .into_element(),
+                                )
+                            }
+                        }))
+                        .child(dynamic(move || {
+                            if can_restore.get() {
+                                icon_button(
+                                    icons::MOVE_INBOX,
+                                    16.0,
+                                    Colors::glyph(),
+                                    "Restore to Inbox",
+                                    with_active_id(store::restore),
+                                )
+                                .into_element()
+                            } else {
+                                icon_button(
+                                    icons::ARCHIVE,
+                                    16.0,
+                                    Colors::glyph(),
+                                    "Archive",
+                                    with_active_id(store::archive),
+                                )
+                                .into_element()
+                            }
+                        }))
+                        .child(icon_button(
+                            icons::DELETE,
+                            16.0,
+                            Colors::glyph(),
+                            "Trash",
+                            with_active_id(store::trash),
+                        )),
+                )
+                .child(dynamic(move || {
+                    let open_reply = |all: bool| {
+                        move || {
+                            store::store().active_thread.with_untracked(|t| {
+                                if let Some(th) = t.as_ref() {
+                                    store::open_compose_reply(th, all);
+                                }
+                            });
+                        }
+                    };
+                    let open_fwd = || {
+                        store::store().active_thread.with_untracked(|t| {
+                            if let Some(th) = t.as_ref() {
+                                store::open_compose_forward(th);
+                            }
+                        });
+                    };
+                    if mailstream_nsh_core::layout::is_compact() {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(icon_button(
+                                icons::REPLY,
+                                16.0,
+                                Colors::glyph(),
+                                "Reply",
+                                open_reply(false),
+                            ))
+                            .child(icon_button(
+                                icons::REPLY_ALL,
+                                16.0,
+                                Colors::glyph(),
+                                "Reply All",
+                                open_reply(true),
+                            ))
+                            .child(icon_button(
+                                icons::FORWARD,
+                                16.0,
+                                Colors::glyph(),
+                                "Forward",
+                                open_fwd,
+                            ))
+                            .into_element()
+                    } else {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(pill_button(
+                                Some(icons::REPLY),
+                                "Reply",
+                                false,
+                                open_reply(false),
+                            ))
+                            .child(pill_button(
+                                Some(icons::REPLY_ALL),
+                                "Reply All",
+                                false,
+                                open_reply(true),
+                            ))
+                            .child(pill_button(
+                                Some(icons::FORWARD),
+                                "Forward",
+                                false,
+                                open_fwd,
+                            ))
+                            .into_element()
+                    }
+                })),
+        )
+        // Persistent scroll container; only the inner thread content swaps on conversation switch.
+        .child(
+            scroll()
+                .element_ref(&scroll_ref)
+                .flex_1()
+                .child(dynamic(move || {
+                    // Only subscribe to `active_thread` while a thread is visible so flipping
+                    // `loading_thread` on conversation switch never causes a redundant teardown.
+                    if let Some(thread) = s.active_thread.get() {
+                        return thread_body_view(
+                            thread,
+                            scroll_ref_body.clone(),
+                            pinned_thread_id,
+                        )
+                        .into_element();
+                    }
+                    if let Some(message) = s.thread_error.get() {
+                        return view()
+                            .flex_1()
+                            .p(px(24.0))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.0))
+                            .child(
+                                text(message)
+                                    .text_size(px(13.5))
+                                    .text_color(Colors::danger()),
+                            )
+                            .child(pill_button(
+                                Some(icons::REFRESH),
+                                "Retry",
+                                false,
+                                || store::reload_active_thread(200_000),
+                            ))
+                            .into_element();
+                    }
+                    if s.loading_thread.get() {
+                        return view()
+                            .flex_1()
+                            .p(px(24.0))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text("Loading conversation…")
+                                    .text_size(px(13.5))
+                                    .text_color(Colors::muted()),
+                            )
+                            .into_element();
+                    }
                     if pinned_thread_id.with_untracked(|p| p.is_some()) {
                         pinned_thread_id.set(None);
                     }
                     view().flex_1().into_element()
-                }
+                })),
+        )
+        // Persistent Quick Reply composer (lazily mounted once after first thread appears).
+        .child(dynamic(move || {
+            if !reply_mounted.get() {
+                return None;
             }
+            Some(
+                quick_reply_bar()
+                    .state_inline_style(move || {
+                        if has_thread.get() {
+                            nsh_core::element::Style::default()
+                        } else {
+                            hidden_inline_style()
+                        }
+                    })
+                    .into_element(),
+            )
         }))
 }
 
-fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View {
+fn thread_body_view(
+    thread: Thread,
+    scroll_ref: ElementRef,
+    pinned_thread_id: Signal<Option<String>>,
+) -> View {
     let s = store::store();
     let id = thread.conversation.id.clone();
-    let id_star = id.clone();
-    let id_arch = id.clone();
-    let id_trash = id.clone();
-    let id_read = id.clone();
-    let id_wait = id.clone();
     let id_wait_pill = id.clone();
     let id_tag = id.clone();
     let id_tag_btn = id.clone();
     let category = thread.conversation.category;
     let topic_labels = thread.conversation.labels.clone();
-    let starred = thread.messages.iter().any(|m| m.starred);
     let initial_waiting = thread.conversation.waiting;
-    let initial_can_wait = thread.conversation.can_mark_waiting();
     let id_wait_state = id.clone();
     let is_waiting = computed(move || {
         let live = s
@@ -135,33 +491,7 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
             });
         live.unwrap_or(initial_waiting)
     });
-    let id_can_wait_state = id.clone();
-    let can_mark_waiting = computed(move || {
-        let live = s
-            .conversations
-            .with(|list| {
-                list.iter()
-                    .find(|c| c.id == id_can_wait_state)
-                    .map(engine::Conversation::can_mark_waiting)
-            })
-            .or_else(|| {
-                s.search_results.with(|list| {
-                    list.iter()
-                        .find(|c| c.id == id_can_wait_state)
-                        .map(engine::Conversation::can_mark_waiting)
-                })
-            });
-        live.unwrap_or(initial_can_wait)
-    });
-    let can_restore = s.conversations.with_untracked(|list| {
-        list.iter()
-            .find(|c| c.id == id)
-            .is_some_and(|c| c.can_restore())
-    });
 
-    let thread_reply = thread.clone();
-    let thread_reply_all = thread.clone();
-    let thread_fwd = thread.clone();
     let subject = if !thread.conversation.title.is_empty() {
         thread.conversation.title.clone()
     } else if thread.conversation.subject.is_empty() {
@@ -178,12 +508,8 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
 
     // Target message to scroll into view for multi-message threads (first unread, else last),
     // skipping scroll when that target is the very first message (so the title stays visible).
-    let scroll_ref = element_ref();
     let already_pinned = pinned_thread_id.with_untracked(|p| p.as_deref() == Some(id.as_str()));
     let pinned_scroll_done = signal(already_pinned);
-    if !already_pinned {
-        pinned_thread_id.set(Some(id.clone()));
-    }
     let open_target_idx = if count > 1 {
         let target = thread
             .messages
@@ -194,6 +520,12 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
     } else {
         None
     };
+    if !already_pinned {
+        pinned_thread_id.set(Some(id.clone()));
+        if open_target_idx.is_none() {
+            scroll_ref.scroll_to_offset(px(0.0), false);
+        }
+    }
 
     let conv_id_bar = id.clone();
     let body_content = if is_chat_log {
@@ -226,218 +558,9 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
     };
 
     view()
-        .flex_1()
-        // Action toolbar
-        .child(
-            view()
-                .h(px(46.0))
-                .px(move || if mailstream_nsh_core::layout::is_compact() { px(8.0) } else { px(12.0) })
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(4.0))
-                .border_b_1()
-                .border_color(Colors::line())
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(dynamic(move || {
-                            icon_button(
-                                if mailstream_nsh_core::layout::is_compact() {
-                                    icons::CHEVRON_LEFT
-                                } else {
-                                    icons::CLOSE
-                                },
-                                if mailstream_nsh_core::layout::is_compact() { 18.0 } else { 16.0 },
-                                Colors::glyph(),
-                                "Close reader",
-                                store::close_reader,
-                            )
-                            .test_id("reader-close")
-                            .into_element()
-                        }))
-                        .child(icon_button(
-                            if starred { icons::STAR_FILL } else { icons::STAR },
-                            16.0,
-                            if starred { Colors::star() } else { Colors::glyph() },
-                            "Star",
-                            move || store::toggle_star(id_star.clone()),
-                        ))
-                        .child(icon_button(
-                            icons::MARK_UNREAD,
-                            16.0,
-                            Colors::glyph(),
-                            "Mark unread",
-                            move || store::set_read(id_read.clone(), false),
-                        ))
-                        .child(dynamic(move || {
-                            let waiting = is_waiting.get();
-                            let can_wait = can_mark_waiting.get();
-                            if !waiting && !can_wait {
-                                return None;
-                            }
-                            let cid = id_wait.clone();
-                            if waiting {
-                                let compact = mailstream_nsh_core::layout::is_compact();
-                                let btn = if compact {
-                                    view()
-                                        .w(px(30.0))
-                                        .h(px(30.0))
-                                        .rounded(px(8.0))
-                                        .bg(Colors::waiting_fill())
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor(Cursor::Pointer)
-                                        .test_id("reader-resolve-button")
-                                        .label("Resolve Waiting on you")
-                                        .role(AccessibilityRole::Button)
-                                        .hover(|st| st.bg(Colors::hover()))
-                                        .active(|st| st.bg(Colors::pressed()))
-                                        .on_press(move || store::resolve_waiting(cid.clone()))
-                                        .child(icon(
-                                            icons::CHECK_CIRCLE,
-                                            16.5,
-                                            Colors::on_waiting_fill(),
-                                        ))
-                                } else {
-                                    view()
-                                        .h(px(28.0))
-                                        .px(px(9.0))
-                                        .rounded(px(8.0))
-                                        .bg(Colors::waiting_fill())
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .cursor(Cursor::Pointer)
-                                        .test_id("reader-resolve-button")
-                                        .label("Resolve Waiting on you")
-                                        .role(AccessibilityRole::Button)
-                                        .hover(|st| st.bg(Colors::hover()))
-                                        .active(|st| st.bg(Colors::pressed()))
-                                        .on_press(move || store::resolve_waiting(cid.clone()))
-                                        .child(icon(
-                                            icons::CHECK_CIRCLE,
-                                            15.0,
-                                            Colors::on_waiting_fill(),
-                                        ))
-                                        .child(
-                                            text("Resolve")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Colors::on_waiting_fill()),
-                                        )
-                                };
-                                Some(btn.into_element())
-                            } else {
-                                Some(
-                                    icon_button(
-                                        icons::SCHEDULE,
-                                        16.0,
-                                        Colors::glyph(),
-                                        "Mark as Waiting on you",
-                                        move || store::set_waiting_many(vec![cid.clone()], true),
-                                    )
-                                    .test_id("reader-waiting-button")
-                                    .into_element(),
-                                )
-                            }
-                        }))
-                        .child(if can_restore {
-                            icon_button(
-                                icons::MOVE_INBOX,
-                                16.0,
-                                Colors::glyph(),
-                                "Restore to Inbox",
-                                move || store::restore(id_arch.clone()),
-                            )
-                        } else {
-                            icon_button(
-                                icons::ARCHIVE,
-                                16.0,
-                                Colors::glyph(),
-                                "Archive",
-                                move || store::archive(id_arch.clone()),
-                            )
-                        })
-                        .child(icon_button(
-                            icons::DELETE,
-                            16.0,
-                            Colors::glyph(),
-                            "Trash",
-                            move || store::trash(id_trash.clone()),
-                        )),
-                )
-                .child(dynamic(move || {
-                    let t_reply = thread_reply.clone();
-                    let t_reply_all = thread_reply_all.clone();
-                    let t_fwd = thread_fwd.clone();
-                    if mailstream_nsh_core::layout::is_compact() {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(icon_button(
-                                icons::REPLY,
-                                16.0,
-                                Colors::glyph(),
-                                "Reply",
-                                move || store::open_compose_reply(&t_reply, false),
-                            ))
-                            .child(icon_button(
-                                icons::REPLY_ALL,
-                                16.0,
-                                Colors::glyph(),
-                                "Reply All",
-                                move || store::open_compose_reply(&t_reply_all, true),
-                            ))
-                            .child(icon_button(
-                                icons::FORWARD,
-                                16.0,
-                                Colors::glyph(),
-                                "Forward",
-                                move || store::open_compose_forward(&t_fwd),
-                            ))
-                            .into_element()
-                    } else {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(pill_button(Some(icons::REPLY), "Reply", false, move || {
-                                store::open_compose_reply(&t_reply, false);
-                            }))
-                            .child(pill_button(
-                                Some(icons::REPLY_ALL),
-                                "Reply All",
-                                false,
-                                move || {
-                                    store::open_compose_reply(&t_reply_all, true);
-                                },
-                            ))
-                            .child(pill_button(
-                                Some(icons::FORWARD),
-                                "Forward",
-                                false,
-                                move || {
-                                    store::open_compose_forward(&t_fwd);
-                                },
-                            ))
-                            .into_element()
-                    }
-                })),
-        )
-        // Scrollable subject + remote bar + messages
-        .child(
-            scroll()
-                .element_ref(&scroll_ref)
-                .flex_1()
-                .child(
-                    view()
-                        .px(move || if mailstream_nsh_core::layout::is_compact() { px(12.0) } else { px(20.0) })
-                        .py(px(16.0))
-                        .gap(px(14.0))
+        .px(move || if mailstream_nsh_core::layout::is_compact() { px(12.0) } else { px(20.0) })
+        .py(px(16.0))
+        .gap(px(14.0))
                         // Thread subject header
                         .child(
                             view()
@@ -619,11 +742,7 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
                         // Remote images bar (shown only when remote content is blocked)
                         .child(remote_content_bar(conv_id_bar, msg_ids))
                         // Messages (chat log for people threads, collapsible cards otherwise)
-                        .child(body_content),
-                ),
-        )
-        // Inline Quick Reply composer
-        .child(quick_reply_bar())
+                        .child(body_content)
 }
 
 /// Remote content notice bar (`Load Images` / `Trust Sender(s)`), aligned with

@@ -135,14 +135,19 @@ resolver = "3"
 # patches: MS-407 HTML clipboard (`HTML Format` / `ClipboardString.html` in `src/clipboard.rs`),
 # and MS-471 DXGI WARP fallback (`src/directx_devices.rs`) + offscreen `DirectXHeadlessRenderer`
 # (`src/directx_renderer.rs`, `src/direct_write.rs`) for headless `--shots` screenshots on Windows.
-# `NSH/vendor/nsh-platform-macos` is nsh-platform-macos 0.9.0 with two Mailstream patches (MS-493,
-# in `src/surface.rs`, marked "Mailstream patch"): (1) runs `CADisplayLink` on a dedicated
+# `NSH/vendor/nsh-platform-macos` is nsh-platform-macos 0.9.0 with Mailstream patches (marked
+# "Mailstream patch"): MS-493 (`src/surface.rs`): (1) runs `CADisplayLink` on a dedicated
 # `QOS_CLASS_USER_INTERACTIVE` background `CFRunLoop` thread that coalesces ticks onto
 # `CFRunLoopGetMain()` in `kCFRunLoopCommonModes`, and requests `minimum == maximum == preferred`
 # in `frame_rate_range` so macOS 27 does not lock 120 Hz windows to 60 Hz when a 60 Hz display is
 # attached or drop below 120 Hz under ProMotion VRR; (2) records main-thread vsync timestamps and
-# frame work when `scripts/bench.sh nsh` runs (`bench_start` / `bench_finish`). Drop the copy once
-# an upstream `nsh-platform-macos` release carries the display-link fix.
+# frame work when `scripts/bench.sh nsh` runs (`bench_start` / `bench_finish`); MS-495:
+# (3) in-place `NSMenuItem` patching in `src/chrome.rs` instead of calling
+# `NSApplication::setMainMenu` when menu shape is unchanged, (4) deferring offscreen
+# `MountItem::Frame` placement on bulk layout batches (`>= 64` frames) in `src/mount.rs` while
+# placing visible views before `draw_shown`, and (5) recycling warm `WKWebView` instances with
+# swappable `url_scheme` slots plus idle WebKit warm-up when the WebView mail renderer is active
+# (`src/native.rs`). Drop the copy once upstream carries these fixes.
 
 [patch.crates-io]
 stylo_derive = { path = "GPUI/vendor/stylo_derive" }

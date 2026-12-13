@@ -27,12 +27,30 @@ use crate::store::{self, MailboxTarget, ReplyMode, Section};
 use crate::swipe::{self, COMPACT_WIDTH};
 use crate::ui::{compose, list, tags};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MenuState {
+    section: Section,
+    sidebar_open: bool,
+    fps_on: bool,
+    compose_open: bool,
+    has_message: bool,
+    can_go_back: bool,
+    read_label: &'static str,
+    star_label: &'static str,
+    waiting_label: &'static str,
+    can_waiting: bool,
+    can_archive: bool,
+    can_restore: bool,
+}
+
 /// Installs the reactive native desktop application menu bar under the root owner.
 pub fn install() {
     let s = store::store();
     let owner = s.root_owner;
     owner.run(|| {
-        effect(move || {
+        // Memoize the derived menu state so switching between conversations with identical
+        // read/star/waiting/archive flags never rebuilds the native NSMenu bar.
+        let menu_state = computed(move || {
             let section = s.section.get();
             let sidebar_open = s.sidebar_open.get();
             let fps_on = s.fps_on.get();
@@ -43,7 +61,8 @@ pub fn install() {
 
             let in_mail = section == Section::Mail;
             let has_message = in_mail && selected_id.is_some();
-            let can_go_back = in_mail && (selected_id.is_some() || open_bundle.is_some() || search_active);
+            let can_go_back =
+                in_mail && (selected_id.is_some() || open_bundle.is_some() || search_active);
 
             let selected_conv = selected_id
                 .as_deref()
@@ -71,6 +90,38 @@ pub fn install() {
             let can_restore = selected_conv
                 .as_ref()
                 .is_some_and(|c| c.can_restore());
+
+            MenuState {
+                section,
+                sidebar_open,
+                fps_on,
+                compose_open,
+                has_message,
+                can_go_back,
+                read_label,
+                star_label,
+                waiting_label,
+                can_waiting,
+                can_archive,
+                can_restore,
+            }
+        });
+
+        effect(move || {
+            let MenuState {
+                section,
+                sidebar_open,
+                fps_on,
+                compose_open,
+                has_message,
+                can_go_back,
+                read_label,
+                star_label,
+                waiting_label,
+                can_waiting,
+                can_archive,
+                can_restore,
+            } = menu_state.get();
 
             let menus = vec![
                 // 1. Mailstream (App menu)

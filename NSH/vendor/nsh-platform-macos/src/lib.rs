@@ -90,7 +90,9 @@ pub use crate::{
         set_components, set_ui_sets,
     },
     image::AssetBase,
-    native::{ComponentContext, ComponentFactory, Components, NativeComponent},
+    native::{
+        ComponentContext, ComponentFactory, Components, NativeComponent, warm_mail_webview,
+    },
     presenting::{native_view, presenting_view},
     surface::{bench_finish, bench_start},
     text::CoreTextEngine,
