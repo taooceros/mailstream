@@ -2587,3 +2587,83 @@ fn android_long_press_secondary_menu_mail_bundle_multi_select_and_chat() {
     app.wait_for_gone("id:mail-context-menu", Duration::from_secs(2))
         .expect("tablet popover closed");
 }
+
+#[test]
+fn archive_and_trash_preserve_reader_and_advance_focus() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("inbox loads");
+    app.wait_for("Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("second conversation loads");
+
+    // Open the first conversation in the reading pane.
+    app.press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("open first conversation");
+    app.wait_for("id:reader-pane").expect("reader opens");
+
+    // Archive a DIFFERENT conversation via context menu: the open reader must stay on the first
+    // conversation untouched.
+    app.right_click("id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("right-click second conversation");
+    app.choose_menu_item("Archive")
+        .expect("archive unrelated conversation");
+    app.wait_for_gone(
+        "id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off",
+        Duration::from_secs(2),
+    )
+    .expect("unrelated archived row leaves list");
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_some(),
+        "archiving an unrelated row must keep the reading pane open"
+    );
+    app.wait_for("id:reader-pane >> Native Shell prototype review & Friday demo")
+        .expect("open reader stays on original conversation");
+
+    // Restore the second conversation so we can verify sequential archiving of the open thread.
+    app.wait_for("Undo").expect("archive toast offers Undo");
+    app.press("Undo").expect("restore second conversation");
+    app.wait_for("id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("second conversation restored");
+
+    // Archive the currently open conversation via `e`: the reading pane must stay open and
+    // advance cleanly to the next visible conversation (with focus synced so a second `e` works).
+    app.press_key("e").expect("archive open conversation via e");
+    app.wait_for_gone(
+        "id:mail-list >> Native Shell prototype review & Friday demo",
+        Duration::from_secs(2),
+    )
+    .expect("archived open conversation leaves list");
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_some(),
+        "archiving the open conversation must keep the reading pane open on the next conversation"
+    );
+    app.wait_for("id:reader-pane >> Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("reader advances to next visible conversation");
+    app.wait_for("Archived conversation")
+        .expect("first archive toast appears");
+
+    // Pressing `mod+backspace` trashes the newly advanced conversation (proving focused_id synced
+    // and Trash also keeps the reading pane open).
+    app.press_key("mod+backspace")
+        .expect("trash advanced conversation via mod+backspace");
+    app.wait_for_gone(
+        "id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off",
+        Duration::from_secs(2),
+    )
+    .expect("mod+backspace trashes the newly advanced conversation");
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_some(),
+        "reader stays open after trash"
+    );
+
+    // Wait for the Trash toast so its Undo step is registered, then undo both actions cleanly.
+    app.wait_for("Moved to Trash").expect("trash toast appears");
+    app.press("Undo").expect("undo trash");
+    app.wait_for("id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("trashed conversation restored");
+    app.wait_for("Undone").expect("trash undo finishes");
+    app.press_key("mod+z").expect("undo archive");
+    app.wait_for("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("archived conversation restored");
+}

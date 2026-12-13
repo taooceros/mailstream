@@ -435,7 +435,9 @@ pub struct AppStore {
     pub search_refreshing: Signal<bool>,
     pub search_refresh_stale: Signal<bool>,
     pub selected_id: Signal<Option<String>>,
+    pub focused_id: Signal<Option<String>>,
     pub hovered_id: Signal<Option<String>>,
+    pub removing: Signal<HashSet<String>>,
     pub active_thread: Signal<Option<Thread>>,
     pub loading_thread: Signal<bool>,
     pub thread_error: Signal<Option<String>>,
@@ -501,7 +503,9 @@ impl Default for AppStore {
             search_refreshing: signal(false),
             search_refresh_stale: signal(false),
             selected_id: signal(None),
+            focused_id: signal(None),
             hovered_id: signal(None),
+            removing: signal(HashSet::new()),
             active_thread: signal(None),
             loading_thread: signal(false),
             thread_error: signal(None),
@@ -1054,8 +1058,13 @@ fn apply_first_page_result(
             rerun_read = std::mem::take(&mut entry.stale);
         }
         match result {
-            Ok(listing) => {
+            Ok(mut listing) => {
                 let raw_len = listing.conversations.len();
+                s.removing.with_untracked(|removing| {
+                    if !removing.is_empty() {
+                        listing.conversations.retain(|c| !removing.contains(&c.id));
+                    }
+                });
                 let covered_loaded = !asked
                     && more_gen.is_some_and(|g| entry.more_generation == g)
                     && entry.conversations.len() <= wanted;
@@ -1152,7 +1161,12 @@ pub fn load_more_mail(view: PagedView, manual: bool) {
             };
             entry.loading_more = false;
             match result {
-                Ok(listing) => {
+                Ok(mut listing) => {
+                    store().removing.with_untracked(|removing| {
+                        if !removing.is_empty() {
+                            listing.conversations.retain(|c| !removing.contains(&c.id));
+                        }
+                    });
                     entry.apply_more_page(
                         listing.conversations,
                         listing.next,
@@ -1920,48 +1934,15 @@ pub fn toggle_read(id: String) {
 }
 
 pub fn archive(id: String) {
-    remove_conversation_preserving_reader(&id);
-    spawn_app(async move {
-        match engine::engine().archive(vec![id.clone()]).await {
-            Ok(res) => {
-                show_toast("Archived conversation", res.undo, false);
-            }
-            Err(err) => {
-                reload_mail_list(true);
-                show_toast(format!("Archive failed: {err}"), None, true);
-            }
-        }
-    });
+    archive_many(vec![id]);
 }
 
 pub fn trash(id: String) {
-    remove_conversation_preserving_reader(&id);
-    spawn_app(async move {
-        match engine::engine().trash(vec![id.clone()], true).await {
-            Ok(res) => {
-                show_toast("Moved to Trash", res.undo, false);
-            }
-            Err(err) => {
-                reload_mail_list(true);
-                show_toast(format!("Trash failed: {err}"), None, true);
-            }
-        }
-    });
+    trash_many(vec![id]);
 }
 
 pub fn restore(id: String) {
-    remove_conversation_preserving_reader(&id);
-    spawn_app(async move {
-        match engine::engine().restore(vec![id.clone()]).await {
-            Ok(res) => {
-                show_toast("Restored to Inbox", res.undo, false);
-            }
-            Err(err) => {
-                reload_mail_list(true);
-                show_toast(format!("Restore failed: {err}"), None, true);
-            }
-        }
-    });
+    restore_many(vec![id]);
 }
 
 pub fn resolve_waiting(id: String) {
@@ -2013,33 +1994,117 @@ fn mutate_conversation(id: &str, f: impl Fn(&mut Conversation)) {
     }
 }
 
-/// Removes a conversation from the visible list without resetting scroll or violently closing
-/// unrelated reader state (if the removed item was open, advances smoothly to the next item).
-fn remove_conversation_preserving_reader(id: &str) {
+/// Picks the next visible conversation after removing `removed_ids` from `visible_ids`: the first
+/// staying conversation after the last removed item, else the nearest staying item before the first.
+pub(crate) fn next_visible_after_removal(
+    visible_ids: &[String],
+    removed_ids: &HashSet<&str>,
+) -> Option<String> {
+    let last = visible_ids
+        .iter()
+        .rposition(|id| removed_ids.contains(id.as_str()));
+    let first = visible_ids
+        .iter()
+        .position(|id| removed_ids.contains(id.as_str()));
+    last.and_then(|last| {
+        visible_ids[last + 1..]
+            .iter()
+            .find(|id| !removed_ids.contains(id.as_str()))
+    })
+    .or_else(|| {
+        first.and_then(|first| {
+            visible_ids[..first]
+                .iter()
+                .rev()
+                .find(|id| !removed_ids.contains(id.as_str()))
+        })
+    })
+    .cloned()
+}
+
+/// Ordered conversation IDs currently visible in the active mail list, open Smart Bundle, or search.
+fn active_visible_conversation_ids() -> Vec<String> {
     let s = store();
-    let mut next_selection: Option<String> = None;
-    let was_selected = s.selected_id.get_untracked().as_deref() == Some(id);
+    if let Some(bundle) = s.open_bundle.get_untracked() {
+        return s.conversations.with_untracked(|list| {
+            list.iter()
+                .filter(|c| bundle.matches(c))
+                .map(|c| c.id.clone())
+                .collect()
+        });
+    }
+    let search_active = s.search_active.get_untracked();
+    let target = s.mailbox.get_untracked();
+    let list = if search_active {
+        s.search_results.get_untracked()
+    } else {
+        s.conversations.get_untracked()
+    };
+    build_mail_rows_from(&list, !search_active && target.is_inbox())
+        .into_iter()
+        .filter_map(|row| match row {
+            MailListRow::Conversation(c) => Some(c.id),
+            _ => None,
+        })
+        .collect()
+}
 
-    s.conversations.update(|list| {
-        if let Some(pos) = list.iter().position(|c| c.id == id) {
-            list.remove(pos);
-            if was_selected && !list.is_empty() {
-                let idx = pos.min(list.len() - 1);
-                next_selection = Some(list[idx].id.clone());
-            }
+fn clear_removing(ids: &[String]) {
+    store().removing.update(|set| {
+        for id in ids {
+            set.remove(id);
         }
     });
+}
+
+/// Removes `ids` from the active lists in one batch without resetting scroll or closing an
+/// unrelated reader; if the open conversation (or keyboard focus) was among `ids`, advances
+/// smoothly to the next staying conversation in the active view (main list, Smart Bundle, or
+/// search results) in a single step (MS-472).
+fn remove_conversations_preserving_reader(ids: &[String]) {
+    let s = store();
+    let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let visible_ids = active_visible_conversation_ids();
+    let selected_removed = s
+        .selected_id
+        .get_untracked()
+        .as_deref()
+        .is_some_and(|id| gone.contains(id));
+    let focused_removed = s
+        .focused_id
+        .get_untracked()
+        .as_deref()
+        .is_some_and(|id| gone.contains(id));
+    let next_id = if selected_removed || focused_removed {
+        next_visible_after_removal(&visible_ids, &gone)
+    } else {
+        None
+    };
+
     let active_target = s.mailbox.get_untracked();
-    s.list_cache.update(|map| {
-        if let Some(cached) = map.get_mut(&active_target) {
-            cached.conversations.retain(|c| c.id != id);
+    batch(|| {
+        s.removing.update(|set| {
+            set.extend(ids.iter().cloned());
+        });
+        s.conversations
+            .update(|list| list.retain(|c| !gone.contains(c.id.as_str())));
+        s.list_cache.update(|map| {
+            if let Some(cached) = map.get_mut(&active_target) {
+                cached
+                    .conversations
+                    .retain(|c| !gone.contains(c.id.as_str()));
+            }
+            invalidate_list_cache_freshness(map, Some(&active_target));
+        });
+        s.search_results
+            .update(|list| list.retain(|c| !gone.contains(c.id.as_str())));
+        if selected_removed || focused_removed {
+            s.focused_id.set(next_id.clone());
         }
-        invalidate_list_cache_freshness(map, Some(&active_target));
     });
-    s.search_results.update(|list| list.retain(|c| c.id != id));
 
-    if was_selected {
-        if let Some(next_id) = next_selection {
+    if selected_removed {
+        if let Some(next_id) = next_id {
             select_conversation(next_id);
         } else {
             close_reader();
@@ -2200,12 +2265,12 @@ pub fn archive_many(ids: Vec<String>) {
     if ids.is_empty() {
         return;
     }
-    for id in &ids {
-        remove_conversation_preserving_reader(id);
-    }
+    remove_conversations_preserving_reader(&ids);
     let count = ids.len();
     spawn_app(async move {
-        match engine::engine().archive(ids).await {
+        let result = engine::engine().archive(ids.clone()).await;
+        clear_removing(&ids);
+        match result {
             Ok(res) => {
                 let msg = if count == 1 {
                     "Archived conversation".to_owned()
@@ -2216,6 +2281,7 @@ pub fn archive_many(ids: Vec<String>) {
             }
             Err(err) => {
                 reload_mail_list(true);
+                refresh_active_search();
                 show_toast(format!("Archive failed: {err}"), None, true);
             }
         }
@@ -2226,12 +2292,12 @@ pub fn restore_many(ids: Vec<String>) {
     if ids.is_empty() {
         return;
     }
-    for id in &ids {
-        remove_conversation_preserving_reader(id);
-    }
+    remove_conversations_preserving_reader(&ids);
     let count = ids.len();
     spawn_app(async move {
-        match engine::engine().restore(ids).await {
+        let result = engine::engine().restore(ids.clone()).await;
+        clear_removing(&ids);
+        match result {
             Ok(res) => {
                 let msg = if count == 1 {
                     "Restored to Inbox".to_owned()
@@ -2242,6 +2308,7 @@ pub fn restore_many(ids: Vec<String>) {
             }
             Err(err) => {
                 reload_mail_list(true);
+                refresh_active_search();
                 show_toast(format!("Restore failed: {err}"), None, true);
             }
         }
@@ -2252,12 +2319,12 @@ pub fn trash_many(ids: Vec<String>) {
     if ids.is_empty() {
         return;
     }
-    for id in &ids {
-        remove_conversation_preserving_reader(id);
-    }
+    remove_conversations_preserving_reader(&ids);
     let count = ids.len();
     spawn_app(async move {
-        match engine::engine().trash(ids, true).await {
+        let result = engine::engine().trash(ids.clone(), true).await;
+        clear_removing(&ids);
+        match result {
             Ok(res) => {
                 let msg = if count == 1 {
                     "Moved to Trash".to_owned()
@@ -2268,6 +2335,7 @@ pub fn trash_many(ids: Vec<String>) {
             }
             Err(err) => {
                 reload_mail_list(true);
+                refresh_active_search();
                 show_toast(format!("Trash failed: {err}"), None, true);
             }
         }
@@ -2315,9 +2383,15 @@ pub fn run_search(query: String) {
             .search(trimmed.clone(), None, 50, true, true)
             .await
         {
-            Ok(listing) => {
-                if store().search_query.get_untracked().trim() == trimmed {
-                    store().search_results.set(listing.conversations);
+            Ok(mut listing) => {
+                let st = store();
+                st.removing.with_untracked(|removing| {
+                    if !removing.is_empty() {
+                        listing.conversations.retain(|c| !removing.contains(&c.id));
+                    }
+                });
+                if st.search_query.get_untracked().trim() == trimmed {
+                    st.search_results.set(listing.conversations);
                 }
             }
             Err(err) => {
@@ -2362,12 +2436,18 @@ pub fn refresh_active_search() {
         st.search_refreshing.set(false);
         let rerun = st.search_refresh_stale.get_untracked();
         st.search_refresh_stale.set(false);
-        if let Ok(listing) = res
-            && st.search_active.get_untracked()
-            && st.search_query.get_untracked().trim() == trimmed
-            && st.search_results.with_untracked(|cur| *cur != listing.conversations)
-        {
-            st.search_results.set(listing.conversations);
+        if let Ok(mut listing) = res {
+            st.removing.with_untracked(|removing| {
+                if !removing.is_empty() {
+                    listing.conversations.retain(|c| !removing.contains(&c.id));
+                }
+            });
+            if st.search_active.get_untracked()
+                && st.search_query.get_untracked().trim() == trimmed
+                && st.search_results.with_untracked(|cur| *cur != listing.conversations)
+            {
+                st.search_results.set(listing.conversations);
+            }
         }
         if rerun {
             refresh_active_search();
@@ -3555,5 +3635,38 @@ mod tests {
         };
         assert!(!list_affecting_settings_changed(&make(true, false), &make(true, true)));
         assert!(list_affecting_settings_changed(&make(true, false), &make(false, false)));
+    }
+
+    #[test]
+    fn next_visible_after_removal_advances_cleanly_for_single_and_batch_removals() {
+        let visible: Vec<String> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Removing a middle item picks the following item.
+        assert_eq!(
+            next_visible_after_removal(&visible, &HashSet::from(["b"])).as_deref(),
+            Some("c")
+        );
+        // Removing the last item falls back to the nearest preceding item.
+        assert_eq!(
+            next_visible_after_removal(&visible, &HashSet::from(["e"])).as_deref(),
+            Some("d")
+        );
+        // Batch-removing non-contiguous or contiguous runs skips all removed items in one step.
+        assert_eq!(
+            next_visible_after_removal(&visible, &HashSet::from(["b", "c"])).as_deref(),
+            Some("d")
+        );
+        assert_eq!(
+            next_visible_after_removal(&visible, &HashSet::from(["c", "d", "e"])).as_deref(),
+            Some("b")
+        );
+        // Removing every visible item returns None.
+        assert_eq!(
+            next_visible_after_removal(&visible, &HashSet::from(["a", "b", "c", "d", "e"])),
+            None
+        );
     }
 }

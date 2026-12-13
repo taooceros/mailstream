@@ -5,7 +5,7 @@
 use super::*;
 use crate::chat::UnreadSpace;
 use crate::state::{ChatBundle, MORE_AHEAD, line_id};
-use gpui::{ListState, MouseDownEvent, list};
+use gpui::{ListOffset, ListState, MouseDownEvent, list};
 use mailstream::Account;
 
 impl MailApp {
@@ -122,11 +122,11 @@ impl MailApp {
         )
     }
 
-    /// The id of the row after `ix` in `items`, lines of `list`, if a row follows.
-    fn next_row(items: &[Item], list: &List, ix: usize) -> Option<String> {
+    /// The id of the row after `ix` in `items`, if a row follows.
+    fn next_row(items: &[Item], ix: usize) -> Option<SharedString> {
         match items.get(ix + 1)? {
             Item::Section(_) | Item::Waiting(_) | Item::More => None,
-            item => Some(line_id(item, Some(list))),
+            item => Some(line_id(item)),
         }
     }
 
@@ -135,11 +135,11 @@ impl MailApp {
         let (Some(list), Some(item)) = (self.list_drawn(beneath), items.get(ix)) else {
             return div().into_any_element();
         };
-        let rule = Self::next_row(items, list, ix).is_some_and(|next| !self.line_selected(&next, beneath));
+        let rule = Self::next_row(items, ix).is_some_and(|next| !self.line_selected(&next, beneath));
         match item {
             Item::Section(title) => section_header_for(title.clone(), None, compact, p).into_any_element(),
             Item::Waiting(count) => section_header_for("Waiting on you", Some(*count), compact, p).into_any_element(),
-            Item::Row(index) => {
+            Item::Row { index, .. } => {
                 let Some(conversation) = list.conversations.get(*index) else { return div().into_any_element() };
                 let selected = self.line_selected(&conversation.id, beneath);
                 if compact {
@@ -878,11 +878,19 @@ impl MailApp {
     }
 }
 
-/// Recounts a list of same-height rows, keeping the row at its top.
+/// Recounts a list of same-height rows, keeping the row at its top without entering tail-follow
+/// when `count` shrinks past the previous top index.
 fn keep_top(state: &ListState, count: usize) {
-    let top = state.logical_scroll_top();
+    let mut top = state.logical_scroll_top();
     state.reset(count);
-    state.scroll_to(top);
+    if count == 0 {
+        state.scroll_to(ListOffset::default());
+    } else {
+        if top.item_ix >= count {
+            top = ListOffset { item_ix: count - 1, offset_in_item: px(0.) };
+        }
+        state.scroll_to(top);
+    }
 }
 
 /// A row's date, in the secondary label.

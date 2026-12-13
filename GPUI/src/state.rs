@@ -371,8 +371,9 @@ pub enum Item {
     Section(SharedString),
     /// The Smart Inbox's "Waiting on you" header, over this many conversations.
     Waiting(usize),
-    /// An index into the list's conversations.
-    Row(usize),
+    /// An index into the list's conversations, alongside its id so scroll anchoring (`relist`)
+    /// stays accurate even after `list.conversations` mutates (MS-472).
+    Row { index: usize, id: SharedString },
     /// Service mail of one category, folded at its newest member's place.
     Bundle(Rc<Bundle>),
     /// Chat's spaces with unread messages, folded into one row over the bundles (MS-330).
@@ -1153,7 +1154,7 @@ impl MailApp {
     /// Search result line `ix` of the list on screen was drawn: its preview loads if it has none
     /// (MS-352), so Gmail's quota goes on the rows looked at.
     pub fn row_drawn(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(Item::Row(index)) = self.items.get(ix) else { return };
+        let Some(Item::Row { index, .. }) = self.items.get(ix) else { return };
         let Some(conversation) = self.list().and_then(|list| list.conversations.get(*index)) else { return };
         if conversation.snippet.is_none() && !self.drawn_rows.contains(&conversation.id) {
             self.drawn_rows.insert(conversation.id.clone());
@@ -1341,7 +1342,7 @@ impl MailApp {
     pub fn rebuild_items(&mut self) {
         let key = self.key();
         let lines = self.lines(&key);
-        relist(&self.list_scroll, &mut self.items, lines, self.lists.get(&key));
+        relist(&self.list_scroll, &mut self.items, lines);
         self.rebuild_beneath();
         self.trim_selection();
     }
@@ -1351,7 +1352,7 @@ impl MailApp {
         let Some(key) = self.beneath.as_ref().map(Beneath::key) else { return };
         let lines = self.lines(&key);
         if let Some(beneath) = &mut self.beneath {
-            relist(&beneath.scroll, &mut beneath.items, lines, self.lists.get(&key));
+            relist(&beneath.scroll, &mut beneath.items, lines);
         }
     }
 
@@ -1406,7 +1407,10 @@ impl MailApp {
         }));
         if !waiting.is_empty() {
             items.push(Item::Waiting(waiting.len()));
-            items.extend(waiting.into_iter().map(Item::Row));
+            items.extend(waiting.into_iter().map(|index| Item::Row {
+                index,
+                id: list.conversations[index].id.clone().into(),
+            }));
         }
         let mut current: Option<&String> = None;
         for index in rows {
@@ -1417,7 +1421,7 @@ impl MailApp {
                     current = Some(section);
                 }
             }
-            items.push(Item::Row(index));
+            items.push(Item::Row { index, id: list.conversations[index].id.clone().into() });
         }
         if key.query.is_none() && list.next.is_some() && !list.conversations.is_empty() {
             items.push(Item::More);
@@ -1453,10 +1457,8 @@ impl MailApp {
                 }
             }
         }
-        // A bundle that emptied closes, with whatever lies over it.
-        if let Some(gone) = layers.iter().position(|l| matches!(l, Layer::Bundle(c) if !bundles.contains(c))) {
-            layers.truncate(gone);
-        }
+        // A bundle that emptied closes, without closing an unrelated reader open beside the list.
+        layers.retain(|l| !matches!(l, Layer::Bundle(c) if !bundles.contains(c)));
         self.layers = layers;
         for conversation in stale {
             self.load_thread(&conversation, true, cx);
@@ -1584,36 +1586,84 @@ fn merge_answer(rows: &mut Vec<Conversation>, mut arrived: Vec<Conversation>, an
     rows.sort_by_cached_key(|c| std::cmp::Reverse(c.time()));
 }
 
-/// Puts `lines` (none: the list isn't loaded) in place of `shown`, the lines `scroll` shows of
-/// `list`. The row at the top stays there, wherever the new lines put it; at the list's very top,
-/// the Chat bundle row arriving over it shows (MS-330).
-fn relist(scroll: &ListState, shown: &mut Vec<Item>, lines: Option<Vec<Item>>, list: Option<&List>) {
+/// Whether two list lines represent the same logical row (zero-allocation check for `relist`).
+fn same_line_id(a: &Item, b: &Item) -> bool {
+    match (a, b) {
+        (Item::Section(a), Item::Section(b)) => a == b,
+        (Item::Waiting(_), Item::Waiting(_)) => true,
+        (Item::Row { id: a, .. }, Item::Row { id: b, .. }) => a == b,
+        (Item::Bundle(a), Item::Bundle(b)) => a.category == b.category,
+        (Item::Chat(_), Item::Chat(_)) => true,
+        (Item::More, Item::More) => true,
+        _ => false,
+    }
+}
+
+/// Computes the target `ListOffset` after `old` is replaced by `new`, keeping the viewport anchored
+/// to the same top item at the same pixel offset — or, if that top item (or section header) left
+/// the list, to the first surviving item below it, else the nearest surviving item above it, so
+/// archiving/deleting a row never jumps the list back to the top (MS-472).
+fn anchored_scroll_offset(old: &[Item], new: &[Item], top: ListOffset) -> ListOffset {
+    if new.is_empty() {
+        return ListOffset::default();
+    }
+    let at_start = top.item_ix == 0 && top.offset_in_item == px(0.);
+    if at_start && matches!(new.first(), Some(Item::Chat(_))) {
+        return ListOffset::default();
+    }
+    if let Some(anchor) = old.get(top.item_ix) {
+        if let Some(item_ix) = new.iter().position(|item| same_line_id(item, anchor)) {
+            return ListOffset { item_ix, offset_in_item: top.offset_in_item };
+        }
+        for candidate in &old[top.item_ix + 1..] {
+            if let Some(item_ix) = new.iter().position(|item| same_line_id(item, candidate)) {
+                return ListOffset { item_ix, offset_in_item: px(0.) };
+            }
+        }
+        for candidate in old[..top.item_ix].iter().rev() {
+            if let Some(item_ix) = new.iter().position(|item| same_line_id(item, candidate)) {
+                return ListOffset { item_ix, offset_in_item: px(0.) };
+            }
+        }
+    }
+    if at_start {
+        return ListOffset::default();
+    }
+    ListOffset { item_ix: top.item_ix.min(new.len() - 1), offset_in_item: px(0.) }
+}
+
+/// Puts `lines` (none: the list isn't loaded) in place of `shown`, the lines `scroll` shows. The
+/// row at the top stays there, wherever the new lines put it; if that row left the list, the next
+/// surviving row holds the scroll position instead of jumping to the top (MS-472). At the list's
+/// very top, the Chat bundle row arriving over it shows (MS-330).
+fn relist(scroll: &ListState, shown: &mut Vec<Item>, lines: Option<Vec<Item>>) {
     let Some(lines) = lines else {
         shown.clear();
         scroll.reset(0);
         return;
     };
+    if shown.len() == lines.len()
+        && scroll.item_count() == lines.len()
+        && shown.iter().zip(&lines).all(|(a, b)| same_line_id(a, b))
+    {
+        *shown = lines;
+        return;
+    }
     let top = scroll.logical_scroll_top();
-    let at_start = top.item_ix == 0 && top.offset_in_item == px(0.);
-    let kept = shown.get(top.item_ix).map(|item| line_id(item, list));
+    let target = anchored_scroll_offset(shown, &lines, top);
     *shown = lines;
     scroll.reset(shown.len());
-    let at = kept.and_then(|id| shown.iter().position(|item| line_id(item, list) == id));
-    let at = if at_start && matches!(shown.first(), Some(Item::Chat(_))) { Some(0) } else { at };
-    scroll.scroll_to(match at {
-        Some(item_ix) => ListOffset { item_ix, offset_in_item: top.offset_in_item },
-        None => ListOffset::default(),
-    });
+    scroll.scroll_to(target);
 }
 
-/// The id of `item`, a line of `list`: a conversation's, a bundle's or a header's.
-pub fn line_id(item: &Item, list: Option<&List>) -> String {
+/// The id of `item`: a conversation's, a bundle's or a header's.
+pub fn line_id(item: &Item) -> SharedString {
     match item {
-        Item::Section(title) => format!("section:{title}"),
+        Item::Section(title) => format!("section:{title}").into(),
         Item::Waiting(_) => "section:waiting".into(),
-        Item::Row(index) => list.and_then(|l| l.conversations.get(*index)).map(|c| c.id.clone()).unwrap_or_default(),
-        Item::Bundle(bundle) => BundleKind::Mail(bundle.category).id(),
-        Item::Chat(_) => BundleKind::Chat.id(),
+        Item::Row { id, .. } => id.clone(),
+        Item::Bundle(bundle) => BundleKind::Mail(bundle.category).id().into(),
+        Item::Chat(_) => BundleKind::Chat.id().into(),
         Item::More => "footer:more".into(),
     }
 }
@@ -1719,5 +1769,74 @@ mod paging_tests {
         let ids: Vec<&str> = list.conversations.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["c1"]);
         assert_eq!(list.next, None);
+    }
+
+    fn row(index: usize, id: &str) -> Item {
+        Item::Row { index, id: SharedString::from(id.to_owned()) }
+    }
+
+    #[test]
+    fn relist_keeps_scroll_anchor_when_rows_or_top_anchor_are_removed() {
+        let old = vec![
+            Item::Section("Today".into()),
+            row(0, "c0"),
+            row(1, "c1"),
+            Item::Section("Yesterday".into()),
+            row(2, "c2"),
+            Item::Section("Earlier".into()),
+            row(3, "c3"),
+            row(4, "c4"),
+        ];
+
+        // Removing a row above the viewport top shifts the anchor index down while keeping its
+        // pixel offset intact.
+        let after_remove_above = vec![
+            Item::Section("Today".into()),
+            row(0, "c1"),
+            Item::Section("Yesterday".into()),
+            row(1, "c2"),
+            Item::Section("Earlier".into()),
+            row(2, "c3"),
+            row(3, "c4"),
+        ];
+        assert_eq!(
+            anchored_scroll_offset(&old, &after_remove_above, ListOffset { item_ix: 6, offset_in_item: px(18.) }),
+            ListOffset { item_ix: 5, offset_in_item: px(18.) },
+        );
+
+        // Removing the row at the very top of the viewport (and its emptied section header) anchors
+        // to the next surviving item instead of resetting to item 0 (MS-472).
+        let after_remove_top_and_section = vec![
+            Item::Section("Today".into()),
+            row(0, "c0"),
+            row(1, "c1"),
+            Item::Section("Earlier".into()),
+            row(2, "c3"),
+            row(3, "c4"),
+        ];
+        assert_eq!(
+            anchored_scroll_offset(&old, &after_remove_top_and_section, ListOffset { item_ix: 3, offset_in_item: px(12.) }),
+            ListOffset { item_ix: 3, offset_in_item: px(0.) },
+        );
+        assert_eq!(
+            anchored_scroll_offset(&old, &after_remove_top_and_section, ListOffset { item_ix: 4, offset_in_item: px(24.) }),
+            ListOffset { item_ix: 3, offset_in_item: px(0.) },
+        );
+
+        // Removing the last row while scrolled to it anchors to the previous surviving row instead
+        // of jumping to the top.
+        let after_remove_last = vec![
+            Item::Section("Today".into()),
+            row(0, "c0"),
+            row(1, "c1"),
+            Item::Section("Yesterday".into()),
+            row(2, "c2"),
+            Item::Section("Earlier".into()),
+            row(3, "c3"),
+        ];
+        assert_eq!(
+            anchored_scroll_offset(&old, &after_remove_last, ListOffset { item_ix: 7, offset_in_item: px(10.) }),
+            ListOffset { item_ix: 6, offset_in_item: px(0.) },
+        );
     }
 }

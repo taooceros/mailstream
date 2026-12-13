@@ -252,7 +252,7 @@ impl MailApp {
     }
 
     pub fn item_id(&self, item: &Item) -> String {
-        line_id(item, self.list())
+        line_id(item).to_string()
     }
 
     pub fn open_bundle(&self) -> Option<BundleKind> {
@@ -710,7 +710,7 @@ impl MailApp {
         self.open_row(id, true, window, cx);
     }
 
-    fn open_row(&mut self, id: &str, animate: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_row(&mut self, id: &str, animate: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_closing();
         window.focus(&self.focus, cx);
         if id.starts_with("bundle:") {

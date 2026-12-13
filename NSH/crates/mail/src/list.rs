@@ -190,7 +190,6 @@ fn parse_bundle_key(key: &str) -> Option<store::SmartBundle> {
 #[derive(Clone)]
 struct ListUiState {
     selection: Signal<Selection>,
-    focused_id: Signal<Option<String>>,
     search_input_ref: Signal<Option<ElementRef>>,
     dismissed_notice: Signal<Option<String>>,
     split_share: Signal<f32>,
@@ -203,7 +202,6 @@ impl Default for ListUiState {
     fn default() -> Self {
         Self {
             selection: signal(Selection::default()),
-            focused_id: signal(None),
             search_input_ref: signal(None),
             dismissed_notice: signal(None),
             split_share: signal(list_width_shares().default),
@@ -360,10 +358,11 @@ pub fn toggle_row_selection(id: &str) {
     }
     let scope = current_scope();
     let st = ui_state();
-    let current = st
+    let s = store::store();
+    let current = s
         .focused_id
         .get_untracked()
-        .or_else(|| store::store().selected_id.get_untracked());
+        .or_else(|| s.selected_id.get_untracked());
     let lines = visible_conversation_ids();
     st.selection.update(|sel| {
         if sel.scope.as_ref() != Some(&scope) {
@@ -375,7 +374,7 @@ pub fn toggle_row_selection(id: &str) {
         sel.retain(&lines);
         sel.toggle(id, current.as_deref());
     });
-    st.focused_id.set(Some(id.to_owned()));
+    s.focused_id.set(Some(id.to_owned()));
 }
 
 fn handle_row_press(id: &str, modifiers: Modifiers) {
@@ -383,12 +382,13 @@ fn handle_row_press(id: &str, modifiers: Modifiers) {
     let secondary = modifiers.cmd || modifiers.ctrl;
     let picking = secondary || modifiers.shift;
     let st = ui_state();
+    let s = store::store();
     if !picking {
         if st.selection.with_untracked(|sel| !sel.is_empty()) {
             st.selection.update(Selection::clear);
         }
-        if st.focused_id.with_untracked(|cur| cur.as_deref() != Some(id)) {
-            st.focused_id.set(Some(id.to_owned()));
+        if s.focused_id.with_untracked(|cur| cur.as_deref() != Some(id)) {
+            s.focused_id.set(Some(id.to_owned()));
         }
         store::select_conversation(id.to_owned());
         return;
@@ -396,10 +396,10 @@ fn handle_row_press(id: &str, modifiers: Modifiers) {
 
     let scope = current_scope();
     let lines = visible_conversation_ids();
-    let current = st
+    let current = s
         .focused_id
         .get_untracked()
-        .or_else(|| store::store().selected_id.get_untracked())
+        .or_else(|| s.selected_id.get_untracked())
         .filter(|c| lines.contains(c));
 
     st.selection.update(|sel| {
@@ -416,13 +416,14 @@ fn handle_row_press(id: &str, modifiers: Modifiers) {
             sel.toggle(id, current.as_deref());
         }
     });
-    st.focused_id.set(Some(id.to_owned()));
+    s.focused_id.set(Some(id.to_owned()));
 }
 
 /// Moves the keyboard cursor by `delta` (`+1` for `j`/`down`, `-1` for `k`/`up`).
 /// When `extend_selection` is true (`⇧↓`/`⇧↑`), extends the multi-selection range.
 pub fn move_focus(delta: isize, extend_selection: bool) {
     let st = ui_state();
+    let s = store::store();
     let lines = if extend_selection {
         visible_conversation_ids()
     } else {
@@ -432,10 +433,10 @@ pub fn move_focus(delta: isize, extend_selection: bool) {
         return;
     }
 
-    let current = st
+    let current = s
         .focused_id
         .get_untracked()
-        .or_else(|| store::store().selected_id.get_untracked());
+        .or_else(|| s.selected_id.get_untracked());
 
     let next_idx = match current.as_deref().and_then(|c| lines.iter().position(|id| id == c)) {
         Some(pos) => (pos as isize + delta).clamp(0, (lines.len() - 1) as isize) as usize,
@@ -464,21 +465,22 @@ pub fn move_focus(delta: isize, extend_selection: bool) {
         st.selection.update(Selection::clear);
     }
 
-    st.focused_id.set(Some(next_id));
+    s.focused_id.set(Some(next_id));
 }
 
 /// Opens the currently focused conversation or Smart Bundle (`Enter` / `o`).
 pub fn open_focused() {
     let st = ui_state();
-    let target = st
+    let s = store::store();
+    let target = s
         .focused_id
         .get_untracked()
-        .or_else(|| store::store().selected_id.get_untracked())
+        .or_else(|| s.selected_id.get_untracked())
         .or_else(|| navigable_row_ids().into_iter().next());
     let Some(id) = target else {
         return;
     };
-    st.focused_id.set(Some(id.clone()));
+    s.focused_id.set(Some(id.clone()));
     if let Some(cat) = parse_bundle_key(&id) {
         store::open_bundle(cat);
     } else {
@@ -494,12 +496,12 @@ pub fn action_target_ids() -> Vec<String> {
     if !picked.is_empty() {
         return picked;
     }
-    let st = ui_state();
-    let candidate = st
+    let s = store::store();
+    let candidate = s
         .focused_id
         .get_untracked()
-        .filter(|id| !is_bundle_key(id))
-        .or_else(|| store::store().selected_id.get_untracked());
+        .filter(|id| !is_bundle_key(id) && store::find_conversation(id).is_some())
+        .or_else(|| s.selected_id.get_untracked());
     candidate.into_iter().collect()
 }
 
@@ -1558,7 +1560,6 @@ fn recycled_conversation_row(
     has_rule: Memo<bool>,
 ) -> View {
     let s = store::store();
-    let st = ui_state();
 
     let conv_id = computed(move || {
         conv.with(|c| c.as_ref().map(|c| c.id.clone()).unwrap_or_default())
@@ -1649,7 +1650,7 @@ fn recycled_conversation_row(
         is_multi_selected.get()
             || conv_id.with(|id| {
                 !id.is_empty()
-                    && (st.focused_id.get().as_deref() == Some(id.as_str())
+                    && (s.focused_id.get().as_deref() == Some(id.as_str())
                         || s.selected_id.get().as_deref() == Some(id.as_str()))
             })
     });
@@ -2265,7 +2266,6 @@ fn bundle_row(
     latest_when: String,
     rule: bool,
 ) -> View {
-    let st = ui_state();
     let touch = mailstream_nsh_core::layout::is_touch_compact();
     let accent = bundle_accent(bundle);
     let label = bundle.label();
@@ -2286,14 +2286,14 @@ fn bundle_row(
         .cursor(Cursor::Pointer)
         .test_id(&format!("bundle-{}", label.to_lowercase()))
         .bg(move || {
-            if st.focused_id.get().as_deref() == Some(bkey_bg.as_str()) {
+            if store::store().focused_id.get().as_deref() == Some(bkey_bg.as_str()) {
                 Colors::selected_card()
             } else {
                 AdaptiveColor::TRANSPARENT
             }
         })
         .border_color(move || {
-            if st.focused_id.get().as_deref() == Some(bkey_border.as_str()) {
+            if store::store().focused_id.get().as_deref() == Some(bkey_border.as_str()) {
                 Colors::selected_rim()
             } else {
                 AdaptiveColor::TRANSPARENT
@@ -2302,7 +2302,7 @@ fn bundle_row(
         .hover(|st| st.bg(Colors::half_lifted()))
         .active(|st| st.bg(Colors::pressed()))
         .on_press(move || {
-            ui_state().focused_id.set(Some(bkey.clone()));
+            store::store().focused_id.set(Some(bkey.clone()));
             store::open_bundle(bundle);
         })
         .on_context_menu(move |e: &ContextMenuEvent| {
@@ -2404,7 +2404,6 @@ fn bundle_row(
 /// tag chips, keyboard focus highlight, and floating hover action capsule.
 pub fn conversation_row(conv: Conversation, rule: bool) -> View {
     let s = store::store();
-    let st = ui_state();
     let id = conv.id.clone();
     let id_sel = id.clone();
     let id_sel_border = id.clone();
@@ -2475,7 +2474,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
             .test_id(&format!("conv-{}", conv.id))
             .bg(move || {
                 let picked = is_multi_selected_tracked(&id_sel);
-                let focused = st.focused_id.get().as_deref() == Some(id_sel.as_str());
+                let focused = s.focused_id.get().as_deref() == Some(id_sel.as_str());
                 let open = s.selected_id.get().as_deref() == Some(id_sel.as_str());
                 if picked || open || focused {
                     Colors::selected_card()
@@ -2777,7 +2776,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
             .when(rule, |v| {
                 v.child(dynamic(move || {
                     let lifted = is_multi_selected_tracked(&id_rule)
-                        || st.focused_id.get().as_deref() == Some(id_rule.as_str())
+                        || s.focused_id.get().as_deref() == Some(id_rule.as_str())
                         || s.selected_id.get().as_deref() == Some(id_rule.as_str());
                     (!lifted).then(|| {
                         view()
@@ -2805,7 +2804,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
         .test_id(&format!("conv-{}", conv.id))
         .bg(move || {
             let picked = is_multi_selected_tracked(&id_sel);
-            let focused = st.focused_id.get().as_deref() == Some(id_sel.as_str());
+            let focused = s.focused_id.get().as_deref() == Some(id_sel.as_str());
             let open = s.selected_id.get().as_deref() == Some(id_sel.as_str());
             if picked || open || focused {
                 Colors::selected_card()
@@ -2817,7 +2816,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
         })
         .border_color(move || {
             let picked = is_multi_selected_tracked(&id_sel_border);
-            let focused = st.focused_id.get().as_deref() == Some(id_sel_border.as_str());
+            let focused = s.focused_id.get().as_deref() == Some(id_sel_border.as_str());
             let open = s.selected_id.get().as_deref() == Some(id_sel_border.as_str());
             if picked || open || focused {
                 Colors::selected_rim()
@@ -3181,7 +3180,7 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
         .when(rule, |v| {
             v.child(dynamic(move || {
                 let lifted = is_multi_selected_tracked(&id_rule)
-                    || st.focused_id.get().as_deref() == Some(id_rule.as_str())
+                    || s.focused_id.get().as_deref() == Some(id_rule.as_str())
                     || s.selected_id.get().as_deref() == Some(id_rule.as_str())
                     || s.hovered_id.get().as_deref() == Some(id_rule_hover.as_str());
                 (!lifted).then(|| {

@@ -484,20 +484,53 @@ impl MailApp {
         }
         let ids: Vec<String> = conversations.into_iter().map(|conversation| conversation.id).collect();
         let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        // The highlight moves to the row after the last one removed, as in the native list, else
-        // to the one before the first.
+        // The highlight (and open reader, when the removed conversation was open) moves to the
+        // row after the last one removed, else to the one before the first.
         let (lines, in_bundle) = self.active_lines();
+        let is_conversation = |id: &str| !id.starts_with("bundle:") && !id.starts_with("chat:");
         let staying = |line: &&(String, usize)| !gone.contains(line.0.as_str());
+        let staying_conv = |line: &&(String, usize)| !gone.contains(line.0.as_str()) && is_conversation(&line.0);
         let last = lines.iter().rposition(|(line, _)| gone.contains(line.as_str()));
         let first = lines.iter().position(|(line, _)| gone.contains(line.as_str()));
         let next = last
             .and_then(|last| lines[last + 1..].iter().find(staying))
             .or_else(|| first.and_then(|first| lines[..first].iter().rev().find(staying)))
             .map(|(line, _)| line.clone());
-        if in_bundle {
-            self.bundle_highlight = next;
+        let next_conv = last
+            .and_then(|last| lines[last + 1..].iter().find(staying_conv))
+            .or_else(|| first.and_then(|first| lines[..first].iter().rev().find(staying_conv)))
+            .map(|(line, _)| line.clone());
+
+        let reader_removed = self.reader().is_some_and(|open| gone.contains(open.id.as_str()));
+
+        // Capture open bundle scroll anchor before mutating `self.lists`.
+        let bundle_anchor = if in_bundle {
+            self.open_bundle_members().and_then(|bundle| {
+                let list = self.list()?;
+                let old_ids: Vec<String> = bundle
+                    .members
+                    .iter()
+                    .filter_map(|&ix| list.conversations.get(ix).map(|c| c.id.clone()))
+                    .collect();
+                Some((old_ids, self.bundle_scroll.logical_scroll_top()))
+            })
         } else {
-            self.highlight = next;
+            None
+        };
+
+        // Only move the highlight if the currently highlighted row (or open reader) was removed;
+        // hover-archiving another row leaves the open conversation's highlight intact.
+        let current_highlight = if in_bundle { &mut self.bundle_highlight } else { &mut self.highlight };
+        if reader_removed || current_highlight.as_deref().is_some_and(|id| gone.contains(id)) {
+            *current_highlight = if reader_removed {
+                next_conv.clone().or(next)
+            } else {
+                next
+            };
+        }
+
+        if self.reply.as_ref().is_some_and(|r| gone.contains(r.conversation.as_str())) {
+            self.reply = None;
         }
 
         // Where each left each list, in the lists' order, to put back what the engine refuses.
@@ -513,11 +546,39 @@ impl MailApp {
                 !leaving
             });
         }
-        self.layers.retain(|layer| !matches!(layer, Layer::Reader(c) if gone.contains(c.id.as_str())));
         self.removing.extend(ids.iter().cloned());
         self.selection.clear();
         self.rebuild_items();
-        self.refresh_layers(cx);
+        // If the removed conversation was open in the reader and another conversation stays in
+        // this view, advance the reader in place instead of closing the reading pane (MS-472).
+        if reader_removed {
+            if let Some(next_id) = next_conv {
+                self.refresh_layers(cx);
+                self.open_row(&next_id, false, window, cx);
+            } else {
+                self.layers.retain(|layer| !matches!(layer, Layer::Reader(c) if gone.contains(c.id.as_str())));
+                self.refresh_layers(cx);
+            }
+        } else {
+            self.layers.retain(|layer| !matches!(layer, Layer::Reader(c) if gone.contains(c.id.as_str())));
+            self.refresh_layers(cx);
+        }
+
+        if let Some((old_ids, top)) = bundle_anchor
+            && let Some(bundle) = self.open_bundle_members()
+            && let Some(list) = self.list()
+        {
+            let new_ids: Vec<&str> = bundle
+                .members
+                .iter()
+                .filter_map(|&ix| list.conversations.get(ix).map(|c| c.id.as_str()))
+                .collect();
+            let count = new_ids.len() + usize::from(list.next.is_some());
+            let target = anchor_bundle_scroll(&old_ids, &new_ids, top, count);
+            self.bundle_scroll.reset(count);
+            self.bundle_scroll.scroll_to(target);
+        }
+
         window.focus(&self.focus, cx);
         cx.notify();
 
@@ -761,6 +822,30 @@ fn undo_title(action: UndoAction) -> &'static str {
     }
 }
 
+/// Preserves an open bundle's scroll offset across row removal by anchoring to the top visible
+/// conversation id (or its nearest surviving neighbor if that row itself left the bundle).
+fn anchor_bundle_scroll(old_ids: &[String], new_ids: &[&str], top: ListOffset, count: usize) -> ListOffset {
+    if count == 0 || new_ids.is_empty() {
+        return ListOffset::default();
+    }
+    if let Some(anchor) = old_ids.get(top.item_ix) {
+        if let Some(item_ix) = new_ids.iter().position(|id| *id == anchor.as_str()) {
+            return ListOffset { item_ix, offset_in_item: top.offset_in_item };
+        }
+        for candidate in &old_ids[top.item_ix + 1..] {
+            if let Some(item_ix) = new_ids.iter().position(|id| *id == candidate.as_str()) {
+                return ListOffset { item_ix, offset_in_item: px(0.) };
+            }
+        }
+        for candidate in old_ids[..top.item_ix].iter().rev() {
+            if let Some(item_ix) = new_ids.iter().position(|id| *id == candidate.as_str()) {
+                return ListOffset { item_ix, offset_in_item: px(0.) };
+            }
+        }
+    }
+    ListOffset { item_ix: top.item_ix.min(count - 1), offset_in_item: px(0.) }
+}
+
 /// Toast message after changing read state; marking read is quiet.
 fn read_toast(unread: bool, done: usize) -> Option<SharedString> {
     unread.then(|| counted(done, "Marked as unread", "Marked {n} conversations as unread"))
@@ -780,5 +865,25 @@ mod tests {
     fn mark_unread_shows_toast() {
         assert_eq!(read_toast(true, 1).as_deref(), Some("Marked as unread"));
         assert_eq!(read_toast(true, 3).as_deref(), Some("Marked 3 conversations as unread"));
+    }
+
+    #[test]
+    fn anchor_bundle_scroll_keeps_position_when_top_or_preceding_row_is_removed() {
+        let old: Vec<String> = ["b0", "b1", "b2", "b3", "b4"].into_iter().map(String::from).collect();
+        // Removing a row above the top anchor shifts the index down and keeps the pixel offset.
+        assert_eq!(
+            anchor_bundle_scroll(&old, &["b0", "b2", "b3", "b4"], ListOffset { item_ix: 2, offset_in_item: px(14.) }, 4),
+            ListOffset { item_ix: 1, offset_in_item: px(14.) },
+        );
+        // Removing the top anchor itself stays at the next surviving row instead of jumping to 0.
+        assert_eq!(
+            anchor_bundle_scroll(&old, &["b0", "b1", "b3", "b4"], ListOffset { item_ix: 2, offset_in_item: px(14.) }, 4),
+            ListOffset { item_ix: 2, offset_in_item: px(0.) },
+        );
+        // Removing the last row anchors to the preceding surviving row.
+        assert_eq!(
+            anchor_bundle_scroll(&old, &["b0", "b1", "b2", "b3"], ListOffset { item_ix: 4, offset_in_item: px(8.) }, 4),
+            ListOffset { item_ix: 3, offset_in_item: px(0.) },
+        );
     }
 }
