@@ -1056,6 +1056,7 @@ fn message_row(
         is_failed: failed,
     };
 
+    let sheet_target_long = sheet_target.clone();
     let row_el = view()
         .relative()
         .pt(px(if continued { 2.0 } else { 10.0 }))
@@ -1064,6 +1065,12 @@ fn message_row(
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .on_context_menu(move |_: &ContextMenuEvent| {
             chat_state().message_sheet.set(Some(sheet_target.clone()));
+        })
+        .when(!os().is_desktop(), |v| {
+            v.on_long_press(move |_: &PressEvent| {
+                haptic(Haptic::Impact(HapticImpact::Medium));
+                chat_state().message_sheet.set(Some(sheet_target_long.clone()));
+            })
         })
         .child(row_body)
         .child(dynamic(move || {
@@ -1483,6 +1490,13 @@ pub fn message_sheet_overlay() -> impl IntoElement {
                 ));
         }
 
+        let win_w = window().width.0;
+        let safe = safe_area();
+        let sheet_w = if win_w > 0.0 {
+            (win_w - safe.left.0 - safe.right.0 - 24.0).clamp(260.0, 380.0)
+        } else {
+            360.0
+        };
         Some(
             view()
                 .absolute()
@@ -1490,13 +1504,13 @@ pub fn message_sheet_overlay() -> impl IntoElement {
                 .bg(Colors::scrim())
                 .items_center()
                 .justify_end()
-                .pb(px(24.0))
+                .pb(px(safe.bottom.0 + 16.0))
                 .test_id("chat-message-sheet")
                 .on_press(|| chat_state().message_sheet.set(None))
                 .child(
                     view()
-                        .w(px(360.0))
-                        .rounded(px(14.0))
+                        .w(px(sheet_w))
+                        .rounded(px(16.0))
                         .bg(Colors::background())
                         .border_1()
                         .border_color(Colors::card_border())
@@ -1553,9 +1567,10 @@ fn sheet_action_row(
     trailing: Option<String>,
     on_press: impl Fn() + 'static,
 ) -> View {
+    let mobile = !os().is_desktop();
     view()
-        .h(px(38.0))
-        .px(px(10.0))
+        .h(if mobile { px(44.0) } else { px(38.0) })
+        .px(if mobile { px(12.0) } else { px(10.0) })
         .rounded(px(8.0))
         .flex_row()
         .items_center()
@@ -1563,6 +1578,7 @@ fn sheet_action_row(
         .cursor(Cursor::Pointer)
         .test_id(tid)
         .hover(|st| st.bg(Colors::hover()))
+        .active(|st| st.bg(Colors::pressed()))
         .on_press(on_press)
         .child(icon(glyph, 16.0, glyph_color))
         .child(

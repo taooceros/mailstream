@@ -1719,6 +1719,14 @@ fn recycled_conversation_row(
                 menu::open_for_row(id, e.page_position);
             }
         })
+        .when(!os().is_desktop(), |v| {
+            v.on_long_press(move |e: &PressEvent| {
+                let id = conv_id.get_untracked();
+                if !id.is_empty() {
+                    menu::open_for_row(id, e.page_position);
+                }
+            })
+        })
         // Unread dot + circular real avatar (or check mark overlay when multi-selected)
         .child(
             view()
@@ -2297,6 +2305,14 @@ fn bundle_row(
             ui_state().focused_id.set(Some(bkey.clone()));
             store::open_bundle(bundle);
         })
+        .on_context_menu(move |e: &ContextMenuEvent| {
+            menu::open_for_bundle(bundle, e.page_position);
+        })
+        .when(!os().is_desktop(), |v| {
+            v.on_long_press(move |e: &PressEvent| {
+                menu::open_for_bundle(bundle, e.page_position);
+            })
+        })
         .child(
             view()
                 // Desktop rows lead with a 6pt unread-dot gutter (+5pt gap) before the avatar;
@@ -2445,6 +2461,8 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
 
     if touch {
         let id_star_tap = id.clone();
+        let id_long = id.clone();
+        let id_avatar_long = id.clone();
         return view()
             .px(px(16.0))
             .py(px(13.0))
@@ -2470,6 +2488,9 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
             .on_context_menu(move |e: &ContextMenuEvent| {
                 menu::open_for_row(id_menu.clone(), e.page_position);
             })
+            .on_long_press(move |e: &PressEvent| {
+                menu::open_for_row(id_long.clone(), e.page_position);
+            })
             // Leading 42pt avatar (aligned with top sender line, matching Gmail Android)
             .child(
                 view()
@@ -2488,6 +2509,9 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                 } else {
                                     toggle_row_selection(&id_avatar_tap);
                                 }
+                            })
+                            .on_long_press(move |e: &PressEvent| {
+                                menu::open_for_row(id_avatar_long.clone(), e.page_position);
                             })
                             .child(dynamic(move || {
                                 if is_multi_selected_tracked(&id_avatar) {
@@ -2812,8 +2836,16 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
             }
         })
         .on_press(move |e: &PressEvent| handle_row_press(&id_press, e.modifiers))
-        .on_context_menu(move |e: &ContextMenuEvent| {
-            menu::open_for_row(id_menu.clone(), e.page_position);
+        .on_context_menu({
+            let id_menu = id_menu.clone();
+            move |e: &ContextMenuEvent| {
+                menu::open_for_row(id_menu.clone(), e.page_position);
+            }
+        })
+        .when(!os().is_desktop(), |v| {
+            v.on_long_press(move |e: &PressEvent| {
+                menu::open_for_row(id_menu.clone(), e.page_position);
+            })
         })
         // Unread dot + circular real avatar (or check mark when multi-selected)
         .child(

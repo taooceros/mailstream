@@ -28,6 +28,10 @@ use crate::swipe;
 /// `false` only at the root Mail Inbox so Android can exit/minimize the app naturally.
 pub fn handle_back_action() -> bool {
     let st = store::store();
+    if menu::is_open() {
+        menu::close();
+        return true;
+    }
     if tags::is_open() {
         tags::close();
         return true;
@@ -118,6 +122,7 @@ pub fn shell() -> impl IntoElement {
         let st = store::store();
         st.section.get_untracked() == Section::Mail
             && st.compose.get_untracked().is_none()
+            && !menu::is_open()
             && !tags::is_open()
     };
 
@@ -307,7 +312,9 @@ pub fn shell() -> impl IntoElement {
     on_back_press(handle_back_action);
     on_key_with("escape", always_opts, |_| {
         let st = store::store();
-        if tags::is_open() {
+        if menu::is_open() {
+            menu::close();
+        } else if tags::is_open() {
             tags::close();
         } else if swipe::is_compact_drawer_open() {
             swipe::close_compact_drawer();
@@ -403,6 +410,8 @@ pub fn shell() -> impl IntoElement {
         )
         .child(swipe::compact_drawer_edge())
         .child(swipe::compact_drawer_overlay(sidebar::sidebar))
+        // Mobile / Android long-press secondary menu sheet & popover
+        .child(menu::context_menu_overlay())
         // Floating Tag & Category editor popover
         .child(tags::tag_editor_overlay())
         // Floating / compact Compose sheet & minimized bottom-right capsule

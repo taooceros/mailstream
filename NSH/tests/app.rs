@@ -29,6 +29,7 @@ fn start_app() -> (Headless, MutexGuard<'static, ()>) {
         height: px(800.0),
     };
     cfg.environment.os = Os::MacOs;
+    #[cfg(target_os = "macos")]
     let app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
         .expect("headless app starts with CoreText");
     #[cfg(not(target_os = "macos"))]
@@ -1448,9 +1449,12 @@ fn blitz_renderer_quote_folding_settings_and_android_mail_webview() {
             bottom: px(24.0),
             left: px(0.0),
         };
+        #[cfg(target_os = "macos")]
         let mut app =
             Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
                 .expect("headless android app starts");
+        #[cfg(not(target_os = "macos"))]
+        let mut app = Headless::start(cfg).expect("headless android app starts");
 
         app.wait_for("Native Shell prototype review & Friday demo")
             .expect("android inbox loads");
@@ -1654,8 +1658,11 @@ fn mail_list_scroll_bottom_pagination_and_updates_preserve_scroll_position() {
         height: px(460.0),
     };
     cfg.environment.os = Os::MacOs;
+    #[cfg(target_os = "macos")]
     let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
         .expect("headless mail-list harness starts");
+    #[cfg(not(target_os = "macos"))]
+    let mut app = Headless::start(cfg).expect("headless mail-list harness starts");
     let track_batches = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let batch_creates = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let batch_deletes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1902,8 +1909,11 @@ fn chat_spaces_bottom_pagination_and_reader_refresh_preserve_scroll_position() {
         height: px(420.0),
     };
     cfg.environment.os = Os::MacOs;
+    #[cfg(target_os = "macos")]
     let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
         .expect("chat spaces harness starts");
+    #[cfg(not(target_os = "macos"))]
+    let mut app = Headless::start(cfg).expect("chat spaces harness starts");
 
     app.wait_for("Room #000").expect("first space renders");
     app.scroll("id:chat-spaces-scroll", px(4000.0))
@@ -2146,8 +2156,11 @@ fn mobile_and_desktop_lifecycle_bridge_updates_engine_foreground() {
         };
         cfg.environment.os = Os::Android;
         cfg.environment.network = Network::new(NetworkKind::Wifi);
+        #[cfg(target_os = "macos")]
         let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
             .expect("mobile headless app starts");
+        #[cfg(not(target_os = "macos"))]
+        let mut app = Headless::start(cfg).expect("mobile headless app starts");
         app.wait_for("Waiting on you").expect("mobile inbox loads");
         assert!(
             mailstream_nsh::engine::engine().is_foreground(),
@@ -2195,8 +2208,11 @@ fn mobile_and_desktop_lifecycle_bridge_updates_engine_foreground() {
             height: px(800.0),
         };
         cfg.environment.os = Os::MacOs;
+        #[cfg(target_os = "macos")]
         let mut app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
             .expect("desktop headless app starts");
+        #[cfg(not(target_os = "macos"))]
+        let mut app = Headless::start(cfg).expect("desktop headless app starts");
         app.wait_for("Waiting on you").expect("desktop inbox loads");
 
         app.set_environment("macos-occluded", |e| {
@@ -2415,4 +2431,159 @@ fn resolve_waiting_on_you_top_level_on_android_and_desktop() {
     }
 
     drop(guard);
+}
+
+#[test]
+fn android_long_press_secondary_menu_mail_bundle_multi_select_and_chat() {
+    let (mut app, _guard) = start_android_phone_app();
+
+    // 1. Long-pressing a single conversation row opens the bottom secondary menu without opening reader.
+    app.wait_for("Waiting on you").expect("mobile inbox loads");
+    app.long_press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("long-press conversation row on Android");
+    app.wait_for("id:mail-context-menu")
+        .expect("Android secondary menu sheet opens");
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_none(),
+        "long-press must not open the reading pane"
+    );
+
+    let sheet_bounds = app
+        .screen()
+        .layout("id:mail-context-menu")
+        .expect("query sheet layout")
+        .expect("sheet renders")
+        .bounds;
+    assert!(
+        sheet_bounds.origin.x.0 >= 0.0
+            && sheet_bounds.origin.x.0 + sheet_bounds.size.width.0 <= 390.5
+            && sheet_bounds.origin.y.0 + sheet_bounds.size.height.0 <= 844.0 - 24.0 + 0.5,
+        "Android secondary menu sheet must stay inside 390×844 safe area (bottom >= 24pt): {sheet_bounds:?}"
+    );
+    app.wait_for("id:mail-menu-reply").expect("Reply quick tile renders");
+    app.wait_for("id:mail-menu-reply-all").expect("Reply All quick tile renders");
+    app.wait_for("id:mail-menu-forward").expect("Forward quick tile renders");
+    app.wait_for("id:mail-menu-resolve-waiting")
+        .expect("Resolve Waiting on You action renders");
+    app.wait_for("id:mail-menu-tag").expect("Tag action renders");
+    app.wait_for("id:mail-menu-select").expect("Select action renders");
+    app.wait_for("id:mail-menu-archive").expect("Archive action renders");
+    app.wait_for("id:mail-menu-trash").expect("Move to Trash action renders");
+
+    // Android Back dismisses the secondary menu while keeping Inbox open.
+    app.back().expect("Android Back dismisses secondary menu");
+    app.wait_for_gone("id:mail-context-menu", Duration::from_secs(2))
+        .expect("secondary menu closed on Android Back");
+    app.wait_for("Waiting on you").expect("inbox remains visible after menu dismiss");
+
+    // 2. Tag… from secondary menu closes the menu and opens the Tag editor overlay.
+    app.long_press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("long-press row to open Tag editor");
+    app.wait_for("id:mail-menu-tag").expect("Tag… action visible");
+    app.press("id:mail-menu-tag").expect("choose Tag… from Android menu");
+    app.wait_for_gone("id:mail-context-menu", Duration::from_secs(2))
+        .expect("secondary menu closes when opening Tag editor");
+    app.wait_for("id:tag-editor").expect("Tag editor opens from secondary menu");
+    app.back().expect("Android Back closes Tag editor");
+    app.wait_for_gone("id:tag-editor", Duration::from_secs(2))
+        .expect("Tag editor closed");
+
+    // 3. Select & multi-select long press applies batch menu (no Reply, shows count & Clear Selection).
+    app.long_press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("long-press first row to select");
+    app.wait_for("id:mail-menu-select").expect("Select action visible");
+    app.press("id:mail-menu-select").expect("select first conversation");
+    app.wait_for("1 selected").expect("selection bar shows 1 selected");
+
+    app.long_press("id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off")
+        .expect("long-press second unselected row to add to selection");
+    app.wait_for("id:mail-menu-select").expect("Select action visible for second row");
+    app.press("id:mail-menu-select").expect("select second conversation");
+    app.wait_for("2 selected").expect("selection bar shows 2 selected");
+
+    app.long_press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("long-press inside active multi-selection");
+    app.wait_for("2 conversations").expect("multi-select header shows conversation count");
+    assert!(
+        app.screen().layout("id:mail-menu-reply").unwrap().is_none(),
+        "multi-select secondary menu must hide single-thread Reply"
+    );
+    app.wait_for("Clear Selection").expect("multi-select menu offers Clear Selection");
+    app.press("id:mail-menu-select").expect("clear selection from secondary menu");
+    app.wait_for_gone("id:selection-bar", Duration::from_secs(2))
+        .expect("selection bar hides after Clear Selection");
+
+    // 4. Smart Bundle row long press opens bundle secondary menu and Open enters the bundle layer,
+    //    where long-pressing a bundled conversation also opens its secondary menu.
+    app.long_press("id:bundle-notifications")
+        .expect("long-press Notifications bundle row");
+    app.wait_for("id:mail-menu-bundle-open")
+        .expect("bundle secondary menu offers Open Notifications");
+    app.wait_for("id:mail-menu-bundle-archive")
+        .expect("bundle secondary menu offers Archive All");
+    app.press("id:mail-menu-bundle-open")
+        .expect("open Notifications bundle from secondary menu");
+    app.wait_for("Release v0.8.1 published")
+        .expect("bundle layer opens");
+    app.long_press("id:bundle-list >> Release v0.8.1 published")
+        .expect("long-press conversation inside bundle layer");
+    app.wait_for("id:mail-context-menu")
+        .expect("secondary menu opens inside bundle layer");
+    app.back().expect("first Back closes secondary menu");
+    app.wait_for_gone("id:mail-context-menu", Duration::from_secs(2))
+        .expect("menu closes inside bundle");
+    app.back().expect("second Back closes bundle layer");
+    app.wait_for("Waiting on you").expect("back on Inbox");
+
+    // 5. Chat message long press on Android opens the Chat message action sheet and Back closes it.
+    app.press("id:mail-compact-menu").expect("open compact drawer");
+    app.wait_for("id:tab-chat").expect("Chat nav item visible");
+    app.press("id:tab-chat").expect("switch to Chat");
+    app.wait_for("id:chat-space-spaces-design-team").expect("Chat spaces render");
+    app.press("id:chat-space-spaces-design-team").expect("open Chat space");
+    app.wait_for("id:chat-msg-log-spaces/design-team/messages/m1")
+        .expect("seeded Chat message renders");
+    app.long_press("id:chat-msg-log-spaces/design-team/messages/m1")
+        .expect("long-press chat message on Android");
+    app.wait_for("id:chat-message-sheet")
+        .expect("Chat message action sheet opens on Android long-press");
+    app.wait_for("id:chat-sheet-reply")
+        .expect("Chat message sheet offers Reply in Thread");
+    app.wait_for("id:chat-sheet-copy")
+        .expect("Chat message sheet offers Copy Text");
+    app.back().expect("Android Back closes chat message sheet");
+    app.wait_for_gone("id:chat-message-sheet", Duration::from_secs(2))
+        .expect("chat message sheet dismissed on Back");
+
+    // 6. Wide Android tablet viewport (1024×768): long-press on recycled row opens anchored popover.
+    app.press("id:chat-back-spaces")
+        .or_else(|_| app.back())
+        .expect("leave chat timeline");
+    app.back().expect("return from Chat to Mail");
+    app.wait_for("Waiting on you").expect("back on Mail inbox");
+    app.set_viewport(Size {
+        width: px(1024.0),
+        height: px(768.0),
+    })
+    .expect("resize to Android tablet viewport");
+    app.wait(Duration::from_millis(120)).expect("tablet layout settles");
+    app.long_press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("long-press recycled row on Android tablet");
+    app.wait_for("id:mail-context-menu")
+        .expect("anchored floating secondary menu opens on Android tablet");
+    let popover_bounds = app
+        .screen()
+        .layout("id:mail-context-menu")
+        .expect("query tablet popover layout")
+        .expect("tablet popover renders")
+        .bounds;
+    assert!(
+        popover_bounds.size.width.0 <= 280.0
+            && popover_bounds.origin.x.0 >= 0.0
+            && popover_bounds.origin.x.0 + popover_bounds.size.width.0 <= 1024.5,
+        "tablet secondary menu should render as compact floating popover inside 1024pt width: {popover_bounds:?}"
+    );
+    app.back().expect("Android Back closes tablet popover");
+    app.wait_for_gone("id:mail-context-menu", Duration::from_secs(2))
+        .expect("tablet popover closed");
 }
