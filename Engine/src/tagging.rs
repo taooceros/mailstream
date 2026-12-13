@@ -40,9 +40,10 @@ use crate::content::Contents;
 use crate::model::{Conversation, Date, MailMessage, MailboxRole, ProviderCategory, now};
 use crate::omp::{self, Backend, Item, Options, Tagger, Tools};
 use crate::peer_sync::Stamped;
+use crate::cache::LoadedTags;
 use crate::settings::{Setting, Settings};
 use crate::signal::ProcessSignal;
-use crate::tagsync::{self, Push, Step};
+use crate::tagsync::{self, PendingPush, Push, Step};
 use crate::{EngineError, Events};
 
 /// Smart Inbox bucket assigned by the AI tagger.
@@ -230,9 +231,9 @@ struct State {
     dirty_epoch: bool,
     /// Full diff against `tag_bridged` is needed (startup, reload from another process, or race).
     full_sync_needed: bool,
-    /// Conversations manually edited/undone via `edit`/`put_back` so provider `tagsync` also
-    /// uploads non-Inbox manual edits.
-    pending_pushes: HashMap<String, Conversation>,
+    /// Persisted targets of manual/CLI edits and undos (`tag_pending_pushes`, MS-515) so provider
+    /// `tagsync` uploads non-Inbox edits even after an app restart or failed push.
+    pending_pushes: HashMap<String, PendingPush>,
     /// Grace deadline after adopting a remote `tag_epoch` via iroh, preventing `tagsync` from
     /// resurrecting stale pre-retag provider labels before the retagging device updates the server.
     remote_retag_until: Option<Instant>,
@@ -384,12 +385,13 @@ impl Tagging {
         });
     }
 
-    /// Adds the tags, edit timestamps and retag epoch saved in mail.db, keeping any already made.
-    /// Idempotent so both `Mail::start` and `DeviceSync` can await it safely without racing.
+    /// Adds the tags, edit timestamps, retag epoch and pending pushes saved in mail.db, keeping
+    /// any already made. Idempotent so both `Mail::start` and `DeviceSync` can await it safely
+    /// without racing.
     pub async fn restore(&self) {
         self.restored
             .get_or_init(|| async {
-                let (saved, meta, epoch) = self.cache.load_tags_full().await;
+                let LoadedTags { tags: saved, meta, epoch, pending_pushes } = self.cache.load_tags_full().await;
                 let had_tags = !saved.is_empty();
                 {
                     let mut state = self.state();
@@ -409,6 +411,28 @@ impl Tagging {
                             state.tag_updated_at.insert(key, at);
                         }
                     }
+                    let mut stale_pending = Vec::new();
+                    for (key, target) in pending_pushes {
+                        if state.pending_pushes.contains_key(&key) {
+                            continue;
+                        }
+                        if state.tags.get(&key).is_some_and(|tag| !tag.synced) {
+                            state.pending_pushes.insert(key, target);
+                        } else {
+                            stale_pending.push(key);
+                        }
+                    }
+                    if !stale_pending.is_empty() {
+                        state.edits += 1;
+                        self.cache.apply_tag_changes_with_pending(
+                            false,
+                            HashMap::new(),
+                            Vec::new(),
+                            HashMap::new(),
+                            stale_pending,
+                            None,
+                        );
+                    }
                     state.full_sync_needed = true;
                 }
                 if had_tags {
@@ -423,21 +447,44 @@ impl Tagging {
     async fn reload(&self) {
         self.cache.flush().await;
         let edits = self.state().edits;
-        let (saved, meta, epoch) = self.cache.load_tags_full().await;
+        let LoadedTags { tags: saved, meta, epoch, pending_pushes } = self.cache.load_tags_full().await;
         let mut state = self.state();
         // A change made meanwhile is still on its way to disk; its save signals another reload.
         if edits != state.edits
-            || (saved == state.tags && meta == state.tag_updated_at && epoch == state.tag_epoch)
+            || (saved == state.tags
+                && meta == state.tag_updated_at
+                && epoch == state.tag_epoch
+                && pending_pushes == state.pending_pushes)
         {
             return;
         }
         state.tags = saved;
         state.tag_updated_at = meta;
         state.tag_epoch = epoch;
+        state.pending_pushes = pending_pushes;
         state.full_sync_needed = true;
         drop(state);
         self.events.emit_soon("tags");
         self.notify_sync();
+    }
+
+    /// Drops persisted pending pushes belonging to accounts that were signed out.
+    pub(crate) fn forget_pending_pushes(&self, accounts: &HashSet<String>) {
+        let mut state = self.state();
+        let removed: Vec<String> = state
+            .pending_pushes
+            .iter()
+            .filter(|(_, target)| accounts.iter().any(|account| account.eq_ignore_ascii_case(&target.account)))
+            .map(|(key, _)| key.clone())
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        for key in &removed {
+            state.pending_pushes.remove(key);
+        }
+        state.edits += 1;
+        self.cache.apply_tag_changes_with_pending(false, HashMap::new(), Vec::new(), HashMap::new(), removed, None);
     }
 
     /// Writes `changed` with their edit timestamps to mail.db; the cache then tells every process.
@@ -446,10 +493,17 @@ impl Tagging {
         self.cache.apply_tag_changes(false, changed, Vec::new(), None);
     }
 
-    /// Writes `synced = true` flag updates without altering `tag_meta` or waking `DeviceSync`.
-    fn save_synced(&self, state: &mut State, changed: HashMap<String, ConversationTag>) {
+    /// Writes `synced = true` flag updates and deletes landed `tag_pending_pushes` rows atomically
+    /// without altering `tag_meta` or waking `DeviceSync`.
+    fn save_synced(
+        &self,
+        state: &mut State,
+        changed: HashMap<String, ConversationTag>,
+        drop_pending: Vec<String>,
+    ) {
+        let upsert = changed.into_iter().map(|(key, tag)| (key, (tag, None))).collect();
         state.edits += 1;
-        self.cache.save_tags(changed);
+        self.cache.apply_tag_changes_with_pending(false, upsert, Vec::new(), HashMap::new(), drop_pending, None);
     }
 
     // MARK: - DeviceSync bridge helpers (MS-503)
@@ -570,6 +624,7 @@ impl Tagging {
         let mut state = self.state();
         let mut db_upsert: HashMap<String, (ConversationTag, Option<u64>)> = HashMap::new();
         let mut db_remove: Vec<String> = Vec::new();
+        let mut db_pending_remove: Vec<String> = Vec::new();
         let mut db_epoch: Option<u64> = None;
         let mut visible_changed = false;
         let mut raced = false;
@@ -621,7 +676,9 @@ impl Tagging {
             state.tag_updated_at.insert(key.clone(), remote_at);
             state.pushed.insert(key.clone(), now_inst);
             state.attempted.insert(key.clone());
-            state.pending_pushes.remove(&key);
+            if state.pending_pushes.remove(&key).is_some() {
+                db_pending_remove.push(key.clone());
+            }
             state.dirty_tags.remove(&key);
             db_upsert.insert(key, (tag, Some(remote_at)));
             if changed_value {
@@ -668,10 +725,17 @@ impl Tagging {
         }
         state.full_sync_needed = raced;
 
-        let wrote_db = !db_upsert.is_empty() || !db_remove.is_empty() || db_epoch.is_some();
+        let wrote_db = !db_upsert.is_empty() || !db_remove.is_empty() || !db_pending_remove.is_empty() || db_epoch.is_some();
         if wrote_db {
             state.edits += 1;
-            self.cache.apply_tag_changes(false, db_upsert, db_remove, db_epoch);
+            self.cache.apply_tag_changes_with_pending(
+                false,
+                db_upsert,
+                db_remove,
+                HashMap::new(),
+                db_pending_remove,
+                db_epoch,
+            );
         }
         drop(state);
         if visible_changed {
@@ -1036,6 +1100,7 @@ impl Tagging {
             let mut adopted = HashMap::new();
             let mut pushes = Vec::new();
             let mut keys = HashSet::new();
+            let mut drop_pending = Vec::new();
             for conversation in &candidates.conversations {
                 if local_only.contains(&conversation.account.to_lowercase()) {
                     continue;
@@ -1046,10 +1111,18 @@ impl Tagging {
                 }
                 let local = state.tags.get(&key).cloned();
                 if local.as_ref().is_some_and(|tag| tag.synced) && state.pushed.contains_key(&key) {
+                    if state.pending_pushes.remove(&key).is_some() {
+                        drop_pending.push(key);
+                    }
                     continue;
                 }
                 let tag = match tagsync::reconcile(local.as_ref(), &conversation.latest().envelope.tags, at, adopt_untagged) {
-                    Step::Keep => continue,
+                    Step::Keep => {
+                        if local.as_ref().is_none_or(|tag| tag.synced) && state.pending_pushes.remove(&key).is_some() {
+                            drop_pending.push(key);
+                        }
+                        continue;
+                    }
                     Step::Adopt(tag) => {
                         // Another device tagged a new message in a conversation the user tagged
                         // by hand here: their category and topics stay, and go back to the
@@ -1065,6 +1138,9 @@ impl Tagging {
                         state.dirty_tags.insert(key.clone());
                         adopted.insert(key.clone(), (tag.clone(), Some(updated_at)));
                         if tag.synced {
+                            if state.pending_pushes.remove(&key).is_some() {
+                                drop_pending.push(key);
+                            }
                             continue;
                         }
                         tag
@@ -1078,18 +1154,23 @@ impl Tagging {
                     continue;
                 }
                 let names = tagsync::names(&tag, at);
-                pushes.push(Push { key, tag, conversation: conversation.clone(), names });
+                let fresh = PendingPush::from_conversation(conversation);
+                let target = match state.pending_pushes.get(&key) {
+                    Some(existing) => PendingPush::merge(existing, fresh),
+                    None => fresh,
+                };
+                pushes.push(Push { key, tag, target, names });
             }
-            // Also push manual edits/undos on non-Inbox conversations (Archive, Search, Sent, etc.).
-            let extra: Vec<(String, Conversation)> = state
+            // Also push manual edits/undos on non-Inbox conversations (Archive, Search, Sent, etc.),
+            // including those restored from `mail.db` after a restart (MS-515).
+            let extra: Vec<(String, PendingPush)> = state
                 .pending_pushes
                 .iter()
                 .filter(|(key, _)| !keys.contains(*key))
-                .map(|(k, c)| (k.clone(), c.clone()))
+                .map(|(k, target)| (k.clone(), target.clone()))
                 .collect();
-            let mut drop_pending = Vec::new();
-            for (key, conversation) in extra {
-                if local_only.contains(&conversation.account.to_lowercase()) {
+            for (key, target) in extra {
+                if local_only.contains(&target.account.to_lowercase()) {
                     drop_pending.push(key);
                     continue;
                 }
@@ -1105,15 +1186,25 @@ impl Tagging {
                     continue;
                 }
                 let names = tagsync::names(&tag, at);
-                pushes.push(Push { key, tag, conversation, names });
+                pushes.push(Push { key, tag, target, names });
             }
-            for key in drop_pending {
-                state.pending_pushes.remove(&key);
+            for key in &drop_pending {
+                state.pending_pushes.remove(key);
             }
             let adopted_any = !adopted.is_empty();
-            if adopted_any {
-                self.save_with_meta(state, adopted);
-                self.events.emit_soon("tags");
+            if adopted_any || !drop_pending.is_empty() {
+                state.edits += 1;
+                self.cache.apply_tag_changes_with_pending(
+                    false,
+                    adopted,
+                    Vec::new(),
+                    HashMap::new(),
+                    drop_pending,
+                    None,
+                );
+                if adopted_any {
+                    self.events.emit_soon("tags");
+                }
             }
             (pushes, adopted_any)
         };
@@ -1128,27 +1219,34 @@ impl Tagging {
         let landed = pusher(pushes).await;
         let mut state = self.state();
         let mut synced = HashMap::new();
+        let mut drop_pending = Vec::new();
         for (key, tag) in sent {
             if !landed.contains(&key) {
                 state.refused.insert(key, (tag, Instant::now()));
                 continue;
             }
             state.refused.remove(&key);
-            state.pending_pushes.remove(&key);
             state.pushed.insert(key.clone(), Instant::now());
-            // A correction made meanwhile is still to go.
+            // A correction made meanwhile is still to go, so keep its pending push target intact.
             if let Some(current) = state.tags.get_mut(&key)
                 && *current == tag
                 && !current.synced
             {
                 current.synced = true;
-                synced.insert(key, current.clone());
+                synced.insert(key.clone(), current.clone());
+                if state.pending_pushes.remove(&key).is_some() {
+                    drop_pending.push(key);
+                }
+            } else if state.tags.get(&key).is_none_or(|current| current.synced)
+                && state.pending_pushes.remove(&key).is_some()
+            {
+                drop_pending.push(key);
             }
         }
         // The listed envelopes now carry the pushed tags.
         state.fresh = false;
-        if !synced.is_empty() {
-            self.save_synced(&mut state, synced);
+        if !synced.is_empty() || !drop_pending.is_empty() {
+            self.save_synced(&mut state, synced, drop_pending);
         }
     }
 
@@ -1278,12 +1376,30 @@ impl Tagging {
         } else {
             None
         };
+        let mut pending_upsert = HashMap::new();
+        let mut pending_remove = Vec::new();
         if !tag.synced && !local_only {
-            state.pending_pushes.insert(key.clone(), conversation.clone());
+            let fresh = PendingPush::from_conversation(conversation);
+            let target = match state.pending_pushes.get(&key) {
+                Some(existing) => PendingPush::merge(existing, fresh),
+                None => fresh,
+            };
+            state.pending_pushes.insert(key.clone(), target.clone());
+            pending_upsert.insert(key.clone(), target);
+        } else if state.pending_pushes.remove(&key).is_some() {
+            pending_remove.push(key.clone());
         }
         state.tags.insert(key.clone(), tag.clone());
         state.attempted.insert(key.clone());
-        self.save_with_meta(&mut state, HashMap::from([(key, (tag.clone(), updated_at))]));
+        state.edits += 1;
+        self.cache.apply_tag_changes_with_pending(
+            false,
+            HashMap::from([(key, (tag.clone(), updated_at))]),
+            Vec::new(),
+            pending_upsert,
+            pending_remove,
+            None,
+        );
         drop(state);
         self.events.emit_soon("tags");
         if changed_for_sync {

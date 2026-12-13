@@ -26,6 +26,7 @@ use crate::model::{Account, Envelope, Mailbox, MailboxKey, MessageContent, Messa
 use crate::peer_sync::Stamped;
 use crate::signal::ProcessSignal;
 use crate::tagging::{ConversationTag, SyncedTag};
+use crate::tagsync::PendingPush;
 
 pub const CONTENT_VERSION: u32 = 3;
 pub const SCHEME: &str = "mscid";
@@ -40,6 +41,7 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS tags (key TEXT PRIMARY KEY, value BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS tag_meta (key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tag_bridged (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value BLOB);
+    CREATE TABLE IF NOT EXISTS tag_pending_pushes (key TEXT PRIMARY KEY, value BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS listings (key TEXT PRIMARY KEY, next TEXT);
     CREATE TABLE IF NOT EXISTS envelopes (
         listing TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, value BLOB NOT NULL,
@@ -92,6 +94,15 @@ struct TagBridgedMeta {
     epoch: u64,
 }
 
+/// All tag state restored from `mail.db` on startup or cross-process reload.
+#[derive(Default)]
+pub struct LoadedTags {
+    pub tags: HashMap<String, ConversationTag>,
+    pub meta: HashMap<String, u64>,
+    pub epoch: u64,
+    pub pending_pushes: HashMap<String, PendingPush>,
+}
+
 enum Write {
     Value { table: Table, key: String, value: Vec<u8> },
     Remove { table: Table, key: String },
@@ -103,6 +114,8 @@ enum Write {
         clear_all: bool,
         upsert: Vec<(String, Vec<u8>, Option<u64>)>,
         remove: Vec<String>,
+        pending_upsert: Vec<(String, Vec<u8>)>,
+        pending_remove: Vec<String>,
         epoch: Option<u64>,
     },
     TagBridged {
@@ -251,7 +264,13 @@ impl MailCache {
             }
             // Tag writes tell every Mailstream process to read the tags again, landed or not,
             // as the Swift engine's `MailCache.saveTags` does.
-            let signals = matches!(write, Write::Tags(_) | Write::ClearTags | Write::TagBatch { .. });
+            let signals = match &write {
+                Write::Tags(_) | Write::ClearTags => true,
+                Write::TagBatch { clear_all, upsert, remove, epoch, .. } => {
+                    *clear_all || !upsert.is_empty() || !remove.is_empty() || epoch.is_some()
+                }
+                _ => false,
+            };
             if connection.is_none() {
                 connection = database.connection().await;
             }
@@ -279,8 +298,8 @@ impl MailCache {
                 Write::Listing { key, listing } => Self::replace_listing(db, key, listing).await,
                 Write::Tags(tags) => Self::set_tags(db, tags).await,
                 Write::ClearTags => Self::clear_tags_tx(db, None).await,
-                Write::TagBatch { clear_all, upsert, remove, epoch } => {
-                    Self::apply_tag_batch(db, clear_all, upsert, remove, epoch).await
+                Write::TagBatch { clear_all, upsert, remove, pending_upsert, pending_remove, epoch } => {
+                    Self::apply_tag_batch(db, clear_all, upsert, remove, pending_upsert, pending_remove, epoch).await
                 }
                 Write::TagBridged { namespace, epoch, clear_existing, upsert, remove } => {
                     Self::write_tag_bridged(db, namespace, epoch, clear_existing, upsert, remove).await
@@ -315,7 +334,7 @@ impl MailCache {
     }
 
     async fn clear_tags_tx(db: &turso::Connection, epoch: Option<u64>) -> turso::Result<()> {
-        Self::apply_tag_batch(db, true, Vec::new(), Vec::new(), epoch).await
+        Self::apply_tag_batch(db, true, Vec::new(), Vec::new(), Vec::new(), Vec::new(), epoch).await
     }
 
     async fn apply_tag_batch(
@@ -323,6 +342,8 @@ impl MailCache {
         clear_all: bool,
         upsert: Vec<(String, Vec<u8>, Option<u64>)>,
         remove: Vec<String>,
+        pending_upsert: Vec<(String, Vec<u8>)>,
+        pending_remove: Vec<String>,
         epoch: Option<u64>,
     ) -> turso::Result<()> {
         db.execute("BEGIN", ()).await?;
@@ -330,13 +351,22 @@ impl MailCache {
             if clear_all {
                 db.execute("DELETE FROM tags", ()).await?;
                 db.execute("DELETE FROM tag_meta", ()).await?;
+                db.execute("DELETE FROM tag_pending_pushes", ()).await?;
             }
             if !remove.is_empty() {
                 let mut del_tag = db.prepare("DELETE FROM tags WHERE key = ?").await?;
                 let mut del_meta = db.prepare("DELETE FROM tag_meta WHERE key = ?").await?;
+                let mut del_pending = db.prepare("DELETE FROM tag_pending_pushes WHERE key = ?").await?;
                 for key in remove {
                     del_tag.execute(vec![SqlValue::Text(key.clone())]).await?;
-                    del_meta.execute(vec![SqlValue::Text(key)]).await?;
+                    del_meta.execute(vec![SqlValue::Text(key.clone())]).await?;
+                    del_pending.execute(vec![SqlValue::Text(key)]).await?;
+                }
+            }
+            if !pending_remove.is_empty() {
+                let mut del_pending = db.prepare("DELETE FROM tag_pending_pushes WHERE key = ?").await?;
+                for key in pending_remove {
+                    del_pending.execute(vec![SqlValue::Text(key)]).await?;
                 }
             }
             if !upsert.is_empty() {
@@ -347,6 +377,12 @@ impl MailCache {
                     if let Some(at) = updated_at {
                         ins_meta.execute(vec![SqlValue::Text(key), SqlValue::Integer(at as i64)]).await?;
                     }
+                }
+            }
+            if !pending_upsert.is_empty() {
+                let mut ins_pending = db.prepare("INSERT OR REPLACE INTO tag_pending_pushes (key, value) VALUES (?, ?)").await?;
+                for (key, value) in pending_upsert {
+                    ins_pending.execute(vec![SqlValue::Text(key), SqlValue::Blob(value)]).await?;
                 }
             }
             if let Some(epoch) = epoch {
@@ -556,8 +592,9 @@ impl MailCache {
         let _ = self.writes.send(Write::ClearTags);
     }
 
-    /// Loads all tags alongside their local edit timestamps (`tag_meta`) and latest retag epoch.
-    pub async fn load_tags_full(&self) -> (HashMap<String, ConversationTag>, HashMap<String, u64>, u64) {
+    /// Loads all tags alongside their local edit timestamps (`tag_meta`), latest retag epoch,
+    /// and any persisted pending non-Inbox server pushes (`tag_pending_pushes`, MS-515).
+    pub async fn load_tags_full(&self) -> LoadedTags {
         self.database
             .read(async |db| {
                 let mut tags = HashMap::new();
@@ -590,7 +627,18 @@ impl MailCache {
                 {
                     epoch = parsed;
                 }
-                Ok((tags, meta, epoch))
+                drop(rows);
+
+                let mut pending_pushes = HashMap::new();
+                let mut rows = db.query("SELECT key, value FROM tag_pending_pushes", ()).await?;
+                while let Some(row) = rows.next().await? {
+                    if let (Some(key), Some(value)) = (text(row.get_value(0)?), blob(row.get_value(1)?))
+                        && let Ok(target) = serde_json::from_slice(&value)
+                    {
+                        pending_pushes.insert(key, target);
+                    }
+                }
+                Ok(LoadedTags { tags, meta, epoch, pending_pushes })
             })
             .await
             .unwrap_or_default()
@@ -605,8 +653,30 @@ impl MailCache {
         remove: Vec<String>,
         epoch: Option<u64>,
     ) {
+        self.apply_tag_changes_with_pending(clear_all, upsert, remove, HashMap::new(), Vec::new(), epoch);
+    }
+
+    /// Like [`Self::apply_tag_changes`], also upserting and/or removing `tag_pending_pushes` rows
+    /// in the same SQLite transaction (MS-515).
+    pub fn apply_tag_changes_with_pending(
+        &self,
+        clear_all: bool,
+        upsert: HashMap<String, (ConversationTag, Option<u64>)>,
+        remove: Vec<String>,
+        pending_upsert: HashMap<String, PendingPush>,
+        pending_remove: Vec<String>,
+        epoch: Option<u64>,
+    ) {
         let rows = upsert.into_iter().map(|(key, (tag, at))| (key, encode(&tag), at)).collect();
-        let _ = self.writes.send(Write::TagBatch { clear_all, upsert: rows, remove, epoch });
+        let pending_rows = pending_upsert.into_iter().map(|(key, target)| (key, encode(&target))).collect();
+        let _ = self.writes.send(Write::TagBatch {
+            clear_all,
+            upsert: rows,
+            remove,
+            pending_upsert: pending_rows,
+            pending_remove,
+            epoch,
+        });
     }
 
     /// Forgets every tag and records the retag epoch `epoch`, then signals every Mailstream process.
@@ -948,6 +1018,85 @@ pub(crate) mod tests {
         assert_eq!(loaded.envelopes.len(), 1);
         assert_eq!(loaded.envelopes[0].id, "c1");
         assert!(db_path.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn persists_and_clears_pending_pushes() {
+        use std::collections::BTreeSet;
+        use crate::tagging::Category;
+        use crate::tagsync::{PendingPush, PendingPushMessage};
+
+        let directory = std::env::temp_dir().join(format!("mailstream-cache-pending-{}-{}", std::process::id(), crate::testkit::unique()));
+        let db_path = directory.join("mail.db");
+        let cache = MailCache::new(db_path.clone(), directory.join("files"));
+        let tag = ConversationTag {
+            category: Category::Notification,
+            to_respond: true,
+            labels: vec!["Finance".into()],
+            waiting_until: None,
+            synced: false,
+            manual: true,
+        };
+        let target = PendingPush {
+            account: "me@gmail.com".into(),
+            messages: vec![PendingPushMessage {
+                account: "me@gmail.com".into(),
+                mailbox: "ALL".into(),
+                id: "a1".into(),
+                tags: BTreeSet::from(["People".to_string(), "Receipts".to_string()]),
+                extra_remove: BTreeSet::from(["Waiting on you".to_string()]),
+            }],
+        };
+        cache.apply_tag_changes_with_pending(
+            false,
+            HashMap::from([("<a1@x>".into(), (tag.clone(), Some(1234)))]),
+            Vec::new(),
+            HashMap::from([("<a1@x>".into(), target.clone())]),
+            Vec::new(),
+            None,
+        );
+        cache.flush().await;
+
+        let reopened = MailCache::new(db_path.clone(), directory.join("files"));
+        let loaded = reopened.load_tags_full().await;
+        assert_eq!(loaded.tags.get("<a1@x>"), Some(&tag));
+        assert_eq!(loaded.meta.get("<a1@x>"), Some(&1234));
+        assert_eq!(loaded.pending_pushes.get("<a1@x>"), Some(&target));
+
+        // Marking synced and dropping pending push removes only the pending row.
+        let mut synced_tag = tag.clone();
+        synced_tag.synced = true;
+        reopened.apply_tag_changes_with_pending(
+            false,
+            HashMap::from([("<a1@x>".into(), (synced_tag.clone(), None))]),
+            Vec::new(),
+            HashMap::new(),
+            vec!["<a1@x>".into()],
+            None,
+        );
+        reopened.flush().await;
+        let loaded = reopened.load_tags_full().await;
+        assert_eq!(loaded.tags.get("<a1@x>"), Some(&synced_tag));
+        assert_eq!(loaded.meta.get("<a1@x>"), Some(&1234));
+        assert!(loaded.pending_pushes.is_empty());
+
+        // `clear_tags_at` clears `tag_pending_pushes` atomically as well.
+        reopened.apply_tag_changes_with_pending(
+            false,
+            HashMap::from([("<a1@x>".into(), (tag, Some(2000)))]),
+            Vec::new(),
+            HashMap::from([("<a1@x>".into(), target)]),
+            Vec::new(),
+            None,
+        );
+        reopened.clear_tags_at(3000);
+        reopened.flush().await;
+        let loaded = reopened.load_tags_full().await;
+        assert!(loaded.tags.is_empty());
+        assert!(loaded.pending_pushes.is_empty());
+        assert_eq!(loaded.epoch, 3000);
+
         std::fs::remove_dir_all(directory).unwrap();
     }
 

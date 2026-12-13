@@ -93,6 +93,10 @@ impl Gmail {
 /// Gmail as the engine calls it: labels listed and made, messages listed, read in batches and
 /// relabelled, and the history of those changes.
 fn server(gmail: Arc<Mutex<Gmail>>) -> FakeServer {
+    server_with_fail(gmail, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
+fn server_with_fail(gmail: Arc<Mutex<Gmail>>, fail_modify: Arc<std::sync::atomic::AtomicBool>) -> FakeServer {
     let tokens = AtomicUsize::new(0);
     FakeServer::start(move |request| {
         let path = request.path.as_str();
@@ -111,10 +115,16 @@ fn server(gmail: Arc<Mutex<Gmail>>) -> FakeServer {
             ("GET", "settings/sendAs") => Reply::json(json!({ "sendAs": [{ "sendAsEmail": "me@gmail.com", "isPrimary": true }] })),
             ("GET", "labels") => {
                 let mut labels = vec![json!({ "id": "INBOX", "name": "INBOX", "type": "system" })];
+                if gmail.messages.values().any(|set| set.contains("SENT")) {
+                    labels.push(json!({ "id": "SENT", "name": "SENT", "type": "system" }));
+                }
                 labels.extend(gmail.labels.iter().map(|(id, name)| json!({ "id": id, "name": name, "type": "user" })));
                 Reply::json(json!({ "labels": labels }))
             }
             ("POST", "labels") => {
+                if fail_modify.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Reply::status(500, json!({ "error": { "message": "Temporary server failure" } }));
+                }
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 let name = body["name"].as_str().unwrap().to_string();
                 if gmail.labels.values().any(|known| known.to_lowercase() == name.to_lowercase()) {
@@ -127,6 +137,9 @@ fn server(gmail: Arc<Mutex<Gmail>>) -> FakeServer {
                 Reply::json(json!({ "id": id, "name": name, "type": "user" }))
             }
             ("POST", "messages/batchModify") => {
+                if fail_modify.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Reply::status(500, json!({ "error": { "message": "Temporary server failure" } }));
+                }
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 let strings = |key: &str| -> Vec<String> {
                     body[key].as_array().unwrap().iter().map(|value| value.as_str().unwrap().to_string()).collect()
@@ -146,8 +159,18 @@ fn server(gmail: Arc<Mutex<Gmail>>) -> FakeServer {
             }
             ("GET", "messages") => {
                 let ids: Vec<Value> = match request.param("labelIds") {
-                    Some("INBOX") => gmail.messages.keys().map(|id| json!({ "id": id })).collect(),
-                    _ => vec![],
+                    Some(label) => gmail
+                        .messages
+                        .iter()
+                        .filter(|(_, labels)| labels.contains(label))
+                        .map(|(id, _)| json!({ "id": id }))
+                        .collect(),
+                    None => gmail
+                        .messages
+                        .iter()
+                        .filter(|(_, labels)| !labels.contains("TRASH") && !labels.contains("SPAM"))
+                        .map(|(id, _)| json!({ "id": id }))
+                        .collect(),
                 };
                 Reply::json(json!({ "messages": ids, "resultSizeEstimate": ids.len() }))
             }
@@ -937,4 +960,288 @@ fn iroh_and_provider_tagsync_coexist_without_loops_or_duplicate_pushes() {
     drop((dev_a, dev_b));
     cleanup(&cfg_a);
     cleanup(&cfg_b);
+}
+
+/// MS-515: manual/CLI tag edits and undos on non-Inbox conversations (Archive / All Mail, Sent)
+/// persist their push targets in `mail.db` and still push to Gmail after an app restart when the
+/// original push failed or the app exited before it landed.
+#[test]
+fn pushes_non_inbox_manual_tags_to_gmail_after_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+    let fail_modify = Arc::new(AtomicBool::new(false));
+    let gmail = Arc::new(Mutex::new(Gmail {
+        labels: BTreeMap::from([
+            ("Label_1".into(), "People".into()),
+            ("Label_2".into(), "Receipts".into()),
+            ("Label_3".into(), "Mailstream/Old".into()),
+        ]),
+        messages: BTreeMap::from([
+            ("i0".into(), BTreeSet::from(["INBOX".into()])),
+            // Archived message: not in INBOX, carries prior server tag + user label Receipts.
+            ("a1".into(), BTreeSet::from(["Label_1".into(), "Label_2".into(), "Label_3".into()])),
+            // Sent-only message: not in INBOX (avoid r/s/t prefix which `metadata()` treats as replies).
+            ("m1".into(), BTreeSet::from(["SENT".into()])),
+        ]),
+        history: Vec::new(),
+        made: 0,
+    }));
+    let srv = server_with_fail(gmail.clone(), fail_modify.clone());
+    let (engine, config) = engine_for(&srv, &[("me@gmail.com", "google")]);
+    let dir = config.support_directory.parent().unwrap().join("omp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let offline = offline_omp(&dir);
+    // Keep AI tagger offline (or device unselected) so only manual/CLI edits touch the server.
+    call(&engine, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": offline.display().to_string() })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.devices", "value": "" })).unwrap();
+
+    // Load Inbox, then list All Mail so archived a1 and sent s1 become known conversations.
+    wait_until("inbox loaded", || {
+        call(&engine, "mail.list", json!({ "limit": 20, "cached": true }))
+            .is_ok_and(|listed| listed["conversations"].as_array().unwrap().len() == 1)
+    });
+    let all_mail = call(&engine, "mail.list", json!({ "mailbox": "all", "limit": 20 })).unwrap();
+    let all_ids: BTreeSet<String> = all_mail["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(all_ids.contains("me@gmail.com|a1@x"), "{all_ids:?}");
+    let sent_mail = call(&engine, "mail.list", json!({ "mailbox": "sent", "limit": 20 })).unwrap();
+    let sent_ids: BTreeSet<String> = sent_mail["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(sent_ids.contains("me@gmail.com|m1@x"), "all={all_ids:?} sent={sent_ids:?}");
+
+    // Simulate server failure so pushes cannot land before restart.
+    fail_modify.store(true, Ordering::SeqCst);
+    let modify_attempts = || {
+        srv.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req.path.ends_with("/labels") && req.method == "POST" || req.path.ends_with("/messages/batchModify"))
+            .count()
+    };
+    let before = modify_attempts();
+
+    // Edit archived a1 twice while offline: first Notification+Finance, then Invitation+Trip.
+    call(
+        &engine,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|a1@x"], "category": "notification", "labels": ["Finance"], "waiting": true }),
+    )
+    .unwrap();
+    wait_until("first push attempt fails", || modify_attempts() > before);
+    call(
+        &engine,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|a1@x"], "category": "invitation", "labels": ["Trip"], "waiting": false }),
+    )
+    .unwrap();
+
+    // Edit sent m1 twice and undo the second edit while offline (exercises `put_back` across restart).
+    call(&engine, "mail.tag", json!({ "ids": ["me@gmail.com|m1@x"], "category": "people", "labels": ["Work"], "waiting": true }))
+        .unwrap();
+    let second = call(
+        &engine,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|m1@x"], "category": "newsletter", "labels": ["Digest"] }),
+    )
+    .unwrap();
+    let step = second["undo"].as_i64().expect("undo step for second edit");
+    call(&engine, "mail.undo", json!({ "step": step })).unwrap();
+
+    // Wait briefly and confirm nothing landed on Gmail while failing.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(gmail.lock().unwrap().names("a1"), names(&["People", "Receipts", "Mailstream/Old"]));
+    assert_eq!(gmail.lock().unwrap().names("m1"), names(&[]));
+
+    // Flush mail.db and shut down Engine #1 (simulated app quit/restart).
+    engine.runtime.block_on(engine.core.mail.flush());
+    drop(engine);
+
+    // Verify mail.db persisted both unsynced tags AND their pending push targets.
+    {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let loaded = rt.block_on(async {
+            crate::cache::MailCache::new(config.support_directory.join("mail.db"), config.cache_directory.clone())
+                .load_tags_full()
+                .await
+        });
+        assert!(!loaded.tags["a1@x"].synced);
+        assert!(!loaded.tags["m1@x"].synced);
+        assert!(loaded.pending_pushes.contains_key("a1@x"));
+        assert!(loaded.pending_pushes.contains_key("m1@x"));
+    }
+
+    // Server recovers; start Engine #2 on the same data folder WITHOUT opening Archive or Sent.
+    fail_modify.store(false, Ordering::SeqCst);
+    let restarted = crate::Engine::start(config.clone());
+    wait_until("restarted engine pushes non-Inbox tags to Gmail", || {
+        let g = gmail.lock().unwrap();
+        g.names("a1") == names(&["Invitations", "Mailstream/Trip", "Receipts"])
+            && g.names("m1") == names(&["People", "Waiting on you", "Mailstream/Work"])
+    });
+
+    // Verify mail.db marks both synced and cleans up `tag_pending_pushes`.
+    wait_until("mail.db marks synced and cleans pending pushes", || {
+        restarted.runtime.block_on(async {
+            restarted.core.mail.flush().await;
+            let loaded = crate::cache::MailCache::new(
+                config.support_directory.join("mail.db"),
+                config.cache_directory.clone(),
+            )
+            .load_tags_full()
+            .await;
+            loaded.tags.get("a1@x").is_some_and(|t| t.synced)
+                && loaded.tags.get("m1@x").is_some_and(|t| t.synced)
+                && loaded.pending_pushes.is_empty()
+        })
+    });
+
+    drop(restarted);
+    cleanup(&config);
+}
+
+/// MS-515: manual/CLI tag edits on non-Inbox Outlook conversations (Archive folder) persist in
+/// `mail.db` and push Outlook categories after an app restart when the original push failed.
+#[test]
+fn pushes_non_inbox_manual_tags_to_outlook_after_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+    let fail_batch = Arc::new(AtomicBool::new(false));
+    let categories = Arc::new(Mutex::new(BTreeMap::from([
+        ("g1".to_string(), names(&[])),
+        ("a1".to_string(), names(&["Red category", "people", "Mailstream/Old"])),
+    ])));
+
+    let srv = {
+        let categories = categories.clone();
+        let fail_batch = fail_batch.clone();
+        let tokens = AtomicUsize::new(0);
+        FakeServer::start(move |request| {
+            let path = request.path.as_str();
+            if path == "/token" {
+                return token_reply(&tokens);
+            }
+            let Some(resource) = path.strip_prefix("/v1.0/") else {
+                return Reply::status(404, json!({ "error": { "message": "No such path" } }));
+            };
+            let mut categories = categories.lock().unwrap();
+            let make_message = |id: &str, conversation: &str, minutes: i64, cats: &[String]| {
+                let mut message = graph_message(id, conversation, ("Bob", "bob@x.com"), &format!("Topic {id}"), minutes);
+                message["categories"] = json!(cats);
+                message
+            };
+            match (request.method.as_str(), resource) {
+                ("GET", "me") => Reply::json(json!({ "displayName": "Me", "mail": "me@outlook.com" })),
+                ("GET", "me/mailFolders") => Reply::json(json!({ "value": [
+                    { "id": "F-inbox", "displayName": "Inbox", "childFolderCount": 0, "unreadItemCount": 0, "totalItemCount": 1 },
+                    { "id": "F-archive", "displayName": "Archive", "childFolderCount": 0, "unreadItemCount": 0, "totalItemCount": 1 },
+                ]})),
+                ("GET", "me/mailFolders/inbox") => Reply::json(json!({ "id": "F-inbox" })),
+                ("GET", "me/mailFolders/archive") => Reply::json(json!({ "id": "F-archive" })),
+                ("GET", "me/mailFolders/F-inbox/messages") => Reply::json(json!({ "value": [
+                    make_message("g1", "c1", 20, &categories["g1"]),
+                ]})),
+                ("GET", "me/mailFolders/F-archive/messages") => Reply::json(json!({ "value": [
+                    make_message("a1", "ca1", 0, &categories["a1"]),
+                ]})),
+                ("POST", "$batch") => {
+                    if fail_batch.load(Ordering::SeqCst) {
+                        return Reply::status(500, json!({ "error": { "message": "Temporary Graph failure" } }));
+                    }
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    let responses: Vec<Value> = body["requests"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|sub| {
+                            let url = sub["url"].as_str().unwrap();
+                            let id = url.trim_start_matches("/me/messages/").split('?').next().unwrap();
+                            match sub["method"].as_str().unwrap() {
+                                "GET" => json!({ "id": sub["id"], "status": 200, "body": { "categories": categories[id] } }),
+                                _ => {
+                                    let names = sub["body"]["categories"].as_array().unwrap();
+                                    categories.insert(
+                                        id.to_string(),
+                                        names.iter().map(|name| name.as_str().unwrap().to_string()).collect(),
+                                    );
+                                    json!({ "id": sub["id"], "status": 200, "body": {} })
+                                }
+                            }
+                        })
+                        .collect();
+                    Reply::json(json!({ "responses": responses }))
+                }
+                ("GET", other) if other.starts_with("me/mailFolders/") && other.ends_with("/messages") => {
+                    Reply::json(json!({ "value": [] }))
+                }
+                _ => Reply::status(404, json!({ "error": { "message": "Not found" } })),
+            }
+        })
+    };
+
+    let (engine, config) = engine_for(&srv, &[("me@outlook.com", "microsoft")]);
+    let dir = config.support_directory.parent().unwrap().join("omp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let offline = offline_omp(&dir);
+    call(&engine, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": offline.display().to_string() })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.devices", "value": "" })).unwrap();
+
+    wait_until("outlook inbox loaded", || {
+        call(&engine, "mail.list", json!({ "limit": 10, "cached": true }))
+            .is_ok_and(|listed| listed["conversations"].as_array().unwrap().len() == 1)
+    });
+    let archived = call(&engine, "mail.list", json!({ "account": "me@outlook.com", "mailbox": "F-archive", "limit": 10 })).unwrap();
+    assert_eq!(archived["conversations"][0]["id"], json!("me@outlook.com|a1@outlook"));
+
+    fail_batch.store(true, Ordering::SeqCst);
+    let batch_calls = || srv.requests.lock().unwrap().iter().filter(|req| req.path.ends_with("/$batch")).count();
+    let before = batch_calls();
+
+    call(
+        &engine,
+        "mail.tag",
+        json!({ "ids": ["me@outlook.com|a1@outlook"], "category": "notification", "labels": ["Bills"], "waiting": true }),
+    )
+    .unwrap();
+    wait_until("outlook batch push fails", || batch_calls() > before);
+    assert_eq!(categories.lock().unwrap()["a1"], names(&["Red category", "people", "Mailstream/Old"]));
+
+    engine.runtime.block_on(engine.core.mail.flush());
+    drop(engine);
+
+    // Server recovers; restart Engine #2 on the same data folder WITHOUT opening Archive.
+    fail_batch.store(false, Ordering::SeqCst);
+    let restarted = crate::Engine::start(config.clone());
+    wait_until("restarted engine pushes non-Inbox categories to Outlook", || {
+        categories.lock().unwrap()["a1"] == names(&["Red category", "Notifications", "Waiting on you", "Mailstream/Bills"])
+    });
+    wait_until("mail.db marks outlook tag synced and cleans pending push", || {
+        restarted.runtime.block_on(async {
+            restarted.core.mail.flush().await;
+            let loaded = crate::cache::MailCache::new(
+                config.support_directory.join("mail.db"),
+                config.cache_directory.clone(),
+            )
+            .load_tags_full()
+            .await;
+            loaded.tags.get("a1@outlook").is_some_and(|t| t.synced) && loaded.pending_pushes.is_empty()
+        })
+    });
+
+    drop(restarted);
+    cleanup(&config);
 }

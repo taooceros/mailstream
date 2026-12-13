@@ -682,6 +682,7 @@ impl Mail {
         if !removed.is_empty() {
             self.cache_reads.lock().expect("cache reads").retain(|key, _| !removed.contains(&key.account));
             self.contents.forget(&removed);
+            self.tagging.forget_pending_pushes(&removed);
             self.events.emit_soon("mailboxes");
             self.conversations_changed();
         }

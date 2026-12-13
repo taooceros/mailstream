@@ -22,7 +22,9 @@
 //! label list), and every label sync doesn't own stays as it is.
 use std::collections::BTreeSet;
 
-use crate::model::{Conversation, Date};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Conversation, Date, MessageRef};
 use crate::tagging::{Category, ConversationTag, label_text};
 
 /// The provider tag of a conversation waiting on the user (the list's "Waiting on you").
@@ -175,6 +177,25 @@ pub fn change(current: &BTreeSet<String>, desired: &[String]) -> (Vec<String>, V
     (add, remove)
 }
 
+/// Like [`change`], also removing any owned tags in `extra_remove` that are absent from `desired`
+/// (from an earlier unconfirmed push that may or may not have landed before a newer edit).
+pub fn change_with_extra(
+    current: &BTreeSet<String>,
+    extra_remove: &BTreeSet<String>,
+    desired: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let (add, mut remove) = change(current, desired);
+    for tag in extra_remove {
+        if owned(tag)
+            && !desired.iter().any(|name| same(tag, name))
+            && !remove.iter().any(|name| same(tag, name))
+        {
+            remove.push(tag.clone());
+        }
+    }
+    (add, remove)
+}
+
 /// `before` with `remove` taken off and `add` put on, names matching in any case; what stays
 /// keeps its place and spelling.
 pub fn retagged(before: &[String], add: &[String], remove: &[String]) -> Vec<String> {
@@ -188,13 +209,98 @@ pub fn retagged(before: &[String], add: &[String], remove: &[String]) -> Vec<Str
     after
 }
 
+/// Locator and last-known server tags of one non-draft message in a pending tag push (MS-515).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPushMessage {
+    pub account: String,
+    pub mailbox: String,
+    pub id: String,
+    /// Provider tags confirmed on the server when the push was queued (skips redundant adds).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub tags: BTreeSet<String>,
+    /// Owned provider tags that may also be on the server from an unconfirmed earlier edit
+    /// (ensures they are removed if absent from the latest desired tag set).
+    #[serde(rename = "extraRemove", default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub extra_remove: BTreeSet<String>,
+}
+
+impl PendingPushMessage {
+    pub fn message_ref(&self) -> MessageRef {
+        MessageRef { account: self.account.clone(), mailbox: self.mailbox.clone(), id: self.id.clone() }
+    }
+}
+
+/// Persisted target of a tag push (`tag_pending_pushes` in `mail.db`, MS-515) so manual or CLI
+/// edits on non-Inbox conversations still reach Gmail / Outlook after a restart or failed push.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPush {
+    pub account: String,
+    pub messages: Vec<PendingPushMessage>,
+}
+
+impl PendingPush {
+    pub fn from_conversation(conversation: &Conversation) -> Self {
+        let messages = conversation
+            .messages
+            .iter()
+            .filter(|message| !message.envelope.is_draft())
+            .map(|message| PendingPushMessage {
+                account: message.account().to_string(),
+                mailbox: message.mailbox().to_string(),
+                id: message.id().to_string(),
+                tags: message.envelope.tags.clone(),
+                extra_remove: BTreeSet::new(),
+            })
+            .collect();
+        Self { account: conversation.account.clone(), messages }
+    }
+
+    /// Merges an earlier unlanded push target with a fresh snapshot of the same conversation so
+    /// edits made while a previous push was in flight (or optimistic envelopes cached before a
+    /// crash) neither skip needed `add`s nor leave stale owned tags behind.
+    pub fn merge(existing: &Self, fresh: Self) -> Self {
+        let messages = fresh
+            .messages
+            .into_iter()
+            .map(|mut next| {
+                let Some(prev) = existing
+                    .messages
+                    .iter()
+                    .find(|msg| msg.account == next.account && msg.id == next.id)
+                else {
+                    return next;
+                };
+                let confirmed: BTreeSet<String> = next
+                    .tags
+                    .iter()
+                    .filter(|tag| prev.tags.iter().any(|old| same(old, tag)))
+                    .cloned()
+                    .collect();
+                let mut extra_remove: BTreeSet<String> = BTreeSet::new();
+                for tag in prev.tags.iter().chain(&prev.extra_remove).chain(&next.tags).chain(&next.extra_remove) {
+                    if owned(tag)
+                        && !confirmed.iter().any(|kept| same(kept, tag))
+                        && !extra_remove.iter().any(|kept| same(kept, tag))
+                    {
+                        extra_remove.insert(tag.clone());
+                    }
+                }
+                next.tags = confirmed;
+                next.extra_remove = extra_remove;
+                next
+            })
+            .collect();
+        Self { account: fresh.account, messages }
+    }
+}
+
 /// A conversation whose tag goes to the server.
 #[derive(Clone, Debug)]
 pub struct Push {
     pub key: String,
     /// The tag pushed; it counts as synced only while the local tag is still this one.
     pub tag: ConversationTag,
-    pub conversation: Conversation,
+    pub target: PendingPush,
     /// The names it puts on every message (`names`).
     pub names: Vec<String>,
 }
@@ -339,5 +445,85 @@ mod tests {
             retagged(&strings(&["Red category", "newsletters"]), &strings(&["People", "red CATEGORY"]), &strings(&["Newsletters"])),
             strings(&["Red category", "People"])
         );
+    }
+
+    #[test]
+    fn merges_unconfirmed_pending_pushes_without_losing_stale_owned_tags() {
+        let msg = |tags: &[&str]| PendingPushMessage {
+            account: "me@gmail.com".into(),
+            mailbox: "[Gmail]/All Mail".into(),
+            id: "a1".into(),
+            tags: set(tags),
+            extra_remove: BTreeSet::new(),
+        };
+        let original = PendingPush { account: "me@gmail.com".into(), messages: vec![msg(&["People", "Receipts", "Mailstream/Old"])] };
+        // Edit 1 optimistically retagged envelope to Notifications + Mailstream/Mid while in flight.
+        let optimistic =
+            PendingPush { account: "me@gmail.com".into(), messages: vec![msg(&["Notifications", "Receipts", "Mailstream/Mid"])] };
+        let merged = PendingPush::merge(&original, optimistic);
+        assert_eq!(merged.messages[0].tags, set(&["Receipts"]));
+        // Edit 2 wants Invitations + Mailstream/New: must add desired and remove BOTH original and optimistic owned tags, never Receipts.
+        let (add, remove) =
+            change_with_extra(&merged.messages[0].tags, &merged.messages[0].extra_remove, &strings(&["Invitations", "Mailstream/New"]));
+        assert_eq!(add, strings(&["Invitations", "Mailstream/New"]));
+        assert_eq!(
+            remove.into_iter().collect::<BTreeSet<_>>(),
+            set(&["People", "Notifications", "Mailstream/Old", "Mailstream/Mid"])
+        );
+        // Reverting back to People + Mailstream/Old still adds People + Mailstream/Old (in case Edit 1 landed) and removes Edit 1's labels.
+        let (add_revert, remove_revert) =
+            change_with_extra(&merged.messages[0].tags, &merged.messages[0].extra_remove, &strings(&["People", "Mailstream/Old"]));
+        assert_eq!(add_revert, strings(&["People", "Mailstream/Old"]));
+        assert_eq!(remove_revert.into_iter().collect::<BTreeSet<_>>(), set(&["Notifications", "Mailstream/Mid"]));
+        // Merging identical snapshots keeps extra_remove empty.
+        let unchanged = PendingPush::merge(&original, original.clone());
+        assert_eq!(unchanged, original);
+    }
+
+    #[test]
+    fn pending_push_from_conversation_skips_drafts_and_roundtrips_json() {
+        use std::sync::Arc;
+        use crate::model::{Envelope, MailMessage, MailboxKey, MailboxRole};
+
+        let make = |id: &str, mailbox: &str, draft: bool, tags: &[&str]| MailMessage {
+            key: Arc::new(MailboxKey::new("me@gmail.com", mailbox)),
+            envelope: Arc::new(Envelope {
+                id: id.into(),
+                thread: Some("t-1".into()),
+                message_id: Some(format!("{id}@x")),
+                in_reply_to: vec![],
+                flags: Envelope::flags(true, false, draft),
+                subject: "Archived thread".into(),
+                from: vec![],
+                to: vec![],
+                date: Some(NOW),
+                size: 0,
+                has_attachment: None,
+                tags: set(tags),
+                provider_category: None,
+                important: false,
+            }),
+            role: if draft { MailboxRole::Drafts } else { MailboxRole::All },
+        };
+        let conv = Conversation::new(
+            "me@gmail.com|a1@x".into(),
+            "me@gmail.com".into(),
+            vec![
+                make("a1", "ALL", false, &["People", "Receipts"]),
+                make("a2", "SENT", false, &["People"]),
+                make("d3", "DRAFT", true, &["People"]),
+            ],
+        );
+        let target = PendingPush::from_conversation(&conv);
+        assert_eq!(target.account, "me@gmail.com");
+        assert_eq!(target.messages.len(), 2);
+        assert_eq!(target.messages[0].id, "a1");
+        assert_eq!(target.messages[0].mailbox, "ALL");
+        assert_eq!(target.messages[0].tags, set(&["People", "Receipts"]));
+        assert_eq!(target.messages[1].id, "a2");
+        assert_eq!(target.messages[1].mailbox, "SENT");
+        let encoded = serde_json::to_vec(&target).unwrap();
+        let decoded: PendingPush = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, target);
     }
 }

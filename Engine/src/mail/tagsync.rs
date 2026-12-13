@@ -34,15 +34,12 @@ impl Mail {
     pub(super) async fn push_tags(self: &Arc<Self>, pushes: Vec<Push>) -> HashSet<String> {
         let mut changes: Vec<Change> = Vec::new();
         for push in &pushes {
-            for message in &push.conversation.messages {
-                if message.envelope.is_draft() {
-                    continue;
-                }
-                let (add, remove) = tagsync::change(&message.envelope.tags, &push.names);
+            for message in &push.target.messages {
+                let (add, remove) = tagsync::change_with_extra(&message.tags, &message.extra_remove, &push.names);
                 if add.is_empty() && remove.is_empty() {
                     continue;
                 }
-                let account = message.account();
+                let account = message.account.as_str();
                 let index = match changes.iter().position(|change| change.account == account && change.add == add && change.remove == remove) {
                     Some(index) => index,
                     None => {
@@ -58,8 +55,8 @@ impl Mail {
                     }
                 };
                 let change = &mut changes[index];
-                if !change.ids.iter().any(|id| id == message.id()) {
-                    change.ids.push(message.id().to_string());
+                if !change.ids.iter().any(|id| id == &message.id) {
+                    change.ids.push(message.id.clone());
                 }
                 change.refs.insert(message.message_ref());
                 change.keys.insert(push.key.clone());
@@ -67,6 +64,10 @@ impl Mail {
         }
         let mut failed: HashSet<String> = HashSet::new();
         for change in &changes {
+            if self.accounts.record(&change.account).is_none() {
+                failed.extend(change.keys.iter().cloned());
+                continue;
+            }
             self.update_envelopes(&change.refs, |envelope| envelope.retag(&change.add, &change.remove));
             let ticket = self.state().overlay.begin_tags(&change.account, &change.refs, &change.add, &change.remove);
             let result = self
