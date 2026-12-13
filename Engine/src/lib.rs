@@ -54,6 +54,7 @@ pub mod model;
 pub mod notifications;
 mod oauth;
 mod omp;
+pub mod otp;
 mod polling;
 mod peer_mail;
 pub mod peer_sync;
@@ -503,6 +504,7 @@ impl Engine {
         let settings = Arc::new(Settings::new(directory));
         let events = Arc::new(Events::default());
         let _entered = runtime.enter();
+        let (foreground, foreground_rx) = tokio::sync::watch::channel(config.initial_foreground);
         let mail = Arc::new(mail::Mail::new(
             directory.join("mail.db"),
             config.cache_directory.clone(),
@@ -513,6 +515,7 @@ impl Engine {
             events.clone(),
             config.tool_environment.clone(),
             config.apple_tagger.clone(),
+            foreground_rx.clone(),
         ));
         let host_push = config.push.socket_configured().then(|| config.push.settings());
         let mut push_config = config.push.clone();
@@ -522,7 +525,6 @@ impl Engine {
         {
             push_config = push_config.with_settings(&synced);
         }
-        let (foreground, foreground_rx) = tokio::sync::watch::channel(config.initial_foreground);
         let push = Arc::new(push::Push::new(
             push_config,
             directory.clone(),
@@ -803,6 +805,7 @@ impl Engine {
         let _entered = self.runtime.enter();
         self.core.push.network_changed();
         self.core.polling.network_changed();
+        self.core.mail.network_changed();
         self.core.chat.network_changed();
         if let Some(sync) = &self.core.device_sync {
             sync.network_changed();

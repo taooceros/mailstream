@@ -31,6 +31,10 @@ pub struct NotificationItem {
     pub account: String,
     pub conversation_id: Option<String>,
     pub chat_space: Option<String>,
+    /// Locally extracted one-time verification code (`otp.rs`), if present and OTP notifications
+    /// are enabled.
+    #[serde(default)]
+    pub otp_code: Option<String>,
 }
 
 /// Whether incoming inbox mail with `(category, waiting)` passes `notifications.mail` (`mode`).
@@ -57,10 +61,19 @@ pub fn format_mail(settings: &Settings, mail: &NewMail) -> Option<NotificationIt
         .as_str()
         .map(String::from)
         .unwrap_or_else(|| "important".into());
-    if !should_notify_mail(&mode, mail.category, mail.waiting) {
+    let otp_enabled = settings.value(Setting::NotificationsOtp).as_bool().unwrap_or(true);
+    let detected_otp = mail
+        .otp_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(String::from)
+        .or_else(|| crate::otp::extract(&mail.subject, mail.snippet.as_deref()));
+    let otp_passthrough = otp_enabled && detected_otp.is_some() && !mode.trim().eq_ignore_ascii_case("off");
+    if !otp_passthrough && !should_notify_mail(&mode, mail.category, mail.waiting) {
         return None;
     }
-    let title = mail
+    let sender = mail
         .from
         .as_ref()
         .map(|addr| {
@@ -69,6 +82,11 @@ pub fn format_mail(settings: &Settings, mail: &NewMail) -> Option<NotificationIt
         })
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| mail.account.clone());
+    let otp_code = if otp_enabled { detected_otp } else { None };
+    let title = match otp_code.as_deref() {
+        Some(code) => format!("验证码 {code} · {sender}"),
+        None => sender,
+    };
     let subject = mail.subject.trim();
     let snippet = mail.snippet.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let body = match (subject.is_empty(), snippet) {
@@ -86,6 +104,7 @@ pub fn format_mail(settings: &Settings, mail: &NewMail) -> Option<NotificationIt
         account: mail.account.clone(),
         conversation_id: Some(mail.conversation_id.clone()),
         chat_space: None,
+        otp_code,
     })
 }
 
@@ -113,6 +132,7 @@ pub fn format_chat(settings: &Settings, chat: &NewChat) -> Option<NotificationIt
         account: chat.account.clone(),
         conversation_id: None,
         chat_space: Some(chat.space.clone()),
+        otp_code: None,
     })
 }
 
@@ -207,6 +227,7 @@ mod tests {
             category: Some(Category::People),
             waiting: false,
             labels: vec![],
+            otp_code: None,
         };
         let item = format_mail(&settings, &msg).expect("important mail notifies");
         assert_eq!(item.tag, "mail:conv-1");
@@ -231,6 +252,75 @@ mod tests {
         assert!(!log1.claim(&item.dedup_id));
         let log2 = NotifiedLog::new(&dir);
         assert!(!log2.claim(&item.dedup_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn otp_mail_bypasses_important_filter_and_respects_notifications_otp_setting() {
+        let dir = std::env::temp_dir().join(format!(
+            "mailstream-notif-otp-test-{}-{}",
+            std::process::id(),
+            crate::testkit::unique()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::new(&dir);
+        let otp_msg = NewMail {
+            conversation_id: "conv-otp".into(),
+            message_id: "m-otp".into(),
+            account: "me@gmail.com".into(),
+            subject: "[GitHub] Please verify your device".into(),
+            date: None,
+            from: Some(Address { name: Some("GitHub".into()), email: "noreply@github.com".into() }),
+            unread: true,
+            starred: false,
+            has_attachment: false,
+            snippet: Some("Verification code: 482910".into()),
+            category: Some(Category::Notification),
+            waiting: false,
+            labels: vec![],
+            otp_code: Some("482910".into()),
+        };
+
+        // Under default `notifications.mail = "important"` and `notifications.otp = true`,
+        // Category::Notification OTP mail still passes through with highlighted title.
+        let item = format_mail(&settings, &otp_msg).expect("OTP bypasses important filter");
+        assert_eq!(item.title, "验证码 482910 · GitHub");
+        assert_eq!(item.otp_code.as_deref(), Some("482910"));
+        assert_eq!(item.dedup_id, "mail:me@gmail.com:m-otp");
+
+        // Deduplication in `notified.json` still applies to OTP notifications.
+        let log = NotifiedLog::new(&dir);
+        assert!(log.claim(&item.dedup_id));
+        assert!(!log.claim(&item.dedup_id));
+
+        // Turning `notifications.otp = false` disables OTP bypass under `important` mode.
+        let mut args = serde_json::Map::new();
+        args.insert("key".into(), json!("notifications.otp"));
+        args.insert("value".into(), json!("false"));
+        settings.run("config.set", &args).unwrap();
+        settings.reload();
+        assert!(format_mail(&settings, &otp_msg).is_none());
+
+        // Under `notifications.mail = "all"`, disabling `notifications.otp` still delivers as a
+        // regular mail notification without OTP title highlight or `otp_code`.
+        let mut mail_all = serde_json::Map::new();
+        mail_all.insert("key".into(), json!("notifications.mail"));
+        mail_all.insert("value".into(), json!("all"));
+        settings.run("config.set", &mail_all).unwrap();
+        settings.reload();
+        let plain = format_mail(&settings, &otp_msg).expect("all mode still notifies");
+        assert_eq!(plain.title, "GitHub");
+        assert_eq!(plain.otp_code, None);
+
+        // `notifications.mail = "off"` suppresses mail notifications even if `notifications.otp = true`.
+        args.insert("value".into(), json!("true"));
+        settings.run("config.set", &args).unwrap();
+        mail_all.insert("value".into(), json!("off"));
+        settings.run("config.set", &mail_all).unwrap();
+        settings.reload();
+        assert!(format_mail(&settings, &otp_msg).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

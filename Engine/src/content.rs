@@ -76,6 +76,12 @@ impl Contents {
         self.state().snippets.get(message).cloned()
     }
 
+    /// Plain-text body of `message` if already held in memory (zero I/O).
+    pub fn body_text(&self, message: &MessageRef) -> Option<String> {
+        let state = self.state();
+        state.held.get(message).or_else(|| state.bodies.get(message)).and_then(|body| body.text.clone())
+    }
+
     /// The message's content, from memory, mail.db or the provider.
     pub async fn load(self: &Arc<Self>, message: &MessageRef, backend: Option<Arc<Backend>>) -> Result<Arc<MessageContent>, String> {
         {
@@ -102,6 +108,39 @@ impl Contents {
         match self.finish(message, load).await {
             Ok(content) => Some(content.snippet.clone()),
             Err(_) => self.snippet(message),
+        }
+    }
+
+    /// Loads `message` at `priority` and returns `(snippet, full_plain_text)` for new-mail
+    /// enrichment and OTP extraction. Uses `Priority::Interactive` for newly arrived inbox mail so
+    /// it never queues behind background list prefetches.
+    pub async fn preview_with_text(
+        self: &Arc<Self>,
+        message: &MessageRef,
+        backend: Option<Arc<Backend>>,
+        priority: Priority,
+    ) -> (Option<String>, Option<String>) {
+        {
+            let state = self.state();
+            if let Some(body) = state.held.get(message).or_else(|| state.bodies.get(message)) {
+                let snippet = (!body.snippet.is_empty()).then(|| body.snippet.clone());
+                return (snippet, body.text.clone());
+            }
+        }
+        let generation = self.state().generation;
+        let load = self.task(message, priority, backend);
+        match self.finish(message, load).await {
+            Ok(content) => {
+                if priority != Priority::Background {
+                    let mut state = self.state();
+                    if state.generation == generation {
+                        remember(&mut state, message, content.clone(), true);
+                    }
+                }
+                let snippet = (!content.snippet.is_empty()).then(|| content.snippet.clone());
+                (snippet, content.text.clone())
+            }
+            Err(_) => (self.snippet(message).filter(|s| !s.is_empty()), None),
         }
     }
 

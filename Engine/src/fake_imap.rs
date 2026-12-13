@@ -42,6 +42,13 @@ pub struct FakeImapConfig {
     pub drop_once_on_search: AtomicBool,
     pub messages: Vec<FakeImapMessage>,
     pub matches: ImapMatcher,
+    /// Enables `IDLE`/`DONE` handling and sets `endpoint.idle = true` (off by default so existing
+    /// pooled-search tests keep deterministic connection counts).
+    pub idle: bool,
+    /// Whether `CAPABILITY` advertises `IDLE` (set to `false` to test unsupported-server fallback).
+    pub advertise_idle: bool,
+    /// RFC 2177 periodic `DONE` + re-`IDLE` interval put on `endpoint.idle_refresh`.
+    pub idle_refresh: Duration,
 }
 
 impl Default for FakeImapConfig {
@@ -57,6 +64,9 @@ impl Default for FakeImapConfig {
             drop_once_on_search: AtomicBool::new(false),
             messages: Vec::new(),
             matches: Box::new(|_, _| true),
+            idle: false,
+            advertise_idle: true,
+            idle_refresh: Duration::from_secs(23 * 60),
         }
     }
 }
@@ -79,6 +89,9 @@ pub struct FakeImapServer {
     pub last_token: Mutex<Option<String>>,
     rejected_once: AtomicBool,
     pub config: FakeImapConfig,
+    pub idle_entries: AtomicUsize,
+    pub idle_dones: AtomicUsize,
+    idle_push: tokio::sync::broadcast::Sender<String>,
 }
 
 impl FakeImapServer {
@@ -86,8 +99,16 @@ impl FakeImapServer {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (idle_push, _) = tokio::sync::broadcast::channel(32);
+        let endpoint = ImapEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            tls: false,
+            idle: config.idle,
+            idle_refresh: config.idle_refresh,
+        };
         let server = Arc::new(Self {
-            endpoint: ImapEndpoint { host: "127.0.0.1".into(), port, tls: false },
+            endpoint,
             connections: AtomicUsize::new(0),
             searches: AtomicUsize::new(0),
             lookups: AtomicUsize::new(0),
@@ -101,6 +122,9 @@ impl FakeImapServer {
             last_user: Mutex::new(None),
             last_token: Mutex::new(None),
             rejected_once: AtomicBool::new(false),
+            idle_entries: AtomicUsize::new(0),
+            idle_dones: AtomicUsize::new(0),
+            idle_push,
             config,
         });
         let shared = server.clone();
@@ -117,6 +141,16 @@ impl FakeImapServer {
             });
         });
         server
+    }
+
+    /// Pushes an untagged `* <count> EXISTS` line to every currently idling client.
+    pub fn push_exists(&self, count: u32) {
+        let _ = self.idle_push.send(format!("* {count} EXISTS\r\n"));
+    }
+
+    /// Pushes a raw untagged IMAP response line (must end in `\r\n`) to idling clients.
+    pub fn push_raw(&self, line: &str) {
+        let _ = self.idle_push.send(line.to_string());
     }
 
     async fn serve(&self, stream: TcpStream) {
@@ -178,14 +212,56 @@ impl FakeImapServer {
                 }
                 let _ = write.write_all(format!("{tag} OK {user} authenticated (Success)\r\n").as_bytes()).await;
             } else if upper == "CAPABILITY" {
+                let idle_cap = if self.config.advertise_idle { " IDLE" } else { "" };
                 let _ = write
                     .write_all(
                         format!(
-                            "* CAPABILITY IMAP4rev1 UNSELECT IDLE X-GM-EXT-1 UIDPLUS ENABLE UTF8=ACCEPT SPECIAL-USE\r\n{tag} OK Success\r\n"
+                            "* CAPABILITY IMAP4rev1 UNSELECT{idle_cap} X-GM-EXT-1 UIDPLUS ENABLE UTF8=ACCEPT SPECIAL-USE\r\n{tag} OK Success\r\n"
                         )
                         .as_bytes(),
                     )
                     .await;
+            } else if upper == "IDLE" {
+                if !self.config.idle {
+                    let _ = write.write_all(format!("{tag} BAD Unsupported command\r\n").as_bytes()).await;
+                    continue;
+                }
+                let mut idle_rx = self.idle_push.subscribe();
+                self.idle_entries.fetch_add(1, Ordering::SeqCst);
+                if write.write_all(b"+ idling\r\n").await.is_err() {
+                    return;
+                }
+                let mut done_line = String::new();
+                loop {
+                    done_line.clear();
+                    tokio::select! {
+                        pushed = idle_rx.recv() => {
+                            match pushed {
+                                Ok(raw) => {
+                                    if write.write_all(raw.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                        read_res = reader.read_line(&mut done_line) => {
+                            match read_res {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {
+                                    if done_line.trim().eq_ignore_ascii_case("DONE") {
+                                        self.idle_dones.fetch_add(1, Ordering::SeqCst);
+                                        if write.write_all(format!("{tag} OK IDLE terminated (Success)\r\n").as_bytes()).await.is_err() {
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else if upper == "ENABLE UTF8=ACCEPT" {
                 let _ = write.write_all(format!("* ENABLED UTF8=ACCEPT\r\n{tag} OK Success\r\n").as_bytes()).await;
             } else if upper.starts_with("LIST ") {

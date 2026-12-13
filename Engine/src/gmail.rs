@@ -33,6 +33,10 @@ pub struct ImapEndpoint {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    /// Maintain a dedicated `IMAP IDLE` connection on `INBOX` for sub-second new-mail wakeups.
+    pub idle: bool,
+    /// RFC 2177 periodic `DONE` + re-`IDLE` interval (23 minutes in production).
+    pub idle_refresh: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -47,7 +51,13 @@ impl Default for GmailEndpoints {
         Self {
             root: "https://gmail.googleapis.com/gmail/v1/users/me/".into(),
             batch: "https://gmail.googleapis.com/batch/gmail/v1".into(),
-            imap: Some(ImapEndpoint { host: "imap.gmail.com".into(), port: 993, tls: true }),
+            imap: Some(ImapEndpoint {
+                host: "imap.gmail.com".into(),
+                port: 993,
+                tls: true,
+                idle: true,
+                idle_refresh: Duration::from_secs(23 * 60),
+            }),
         }
     }
 }
@@ -197,6 +207,18 @@ impl Gmail {
         let file = cache_file(cache_root, &api.account);
         let cache = Arc::new(EnvelopeCache::new(api.clone(), endpoints.clone(), imap.clone(), file));
         Self { api, endpoints, cache, imap }
+    }
+
+    /// Runs a dedicated `IMAP IDLE` watcher on `INBOX` for this account (MS-507), invoking
+    /// `on_exists` whenever `* N EXISTS` announces new mail. Silently backs off if IMAP is
+    /// disabled or unavailable; pauses in background and reconnects on foreground/network/wake.
+    pub async fn run_imap_idle(
+        &self,
+        foreground: tokio::sync::watch::Receiver<bool>,
+        reconnect: tokio::sync::watch::Receiver<u64>,
+        on_exists: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.imap.run_idle_loop(foreground, reconnect, on_exists).await;
     }
 
     pub async fn identity(&self) -> Result<crate::backend::Identity, ApiError> {

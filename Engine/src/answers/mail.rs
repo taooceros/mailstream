@@ -325,4 +325,7 @@ pub struct NewMail {
     /// Existing "waiting on you" flag, if known at arrival.
     pub waiting: bool,
     pub labels: Vec<String>,
+    /// Locally extracted one-time verification code (`otp.rs`), if this message carries one.
+    #[serde(default)]
+    pub otp_code: Option<String>,
 }

@@ -46,6 +46,7 @@ pub enum Setting {
     NotificationsEnabled,
     NotificationsMail,
     NotificationsChat,
+    NotificationsOtp,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +66,7 @@ enum Kind {
 pub type Values = BTreeMap<Setting, Value>;
 
 impl Setting {
-    pub const ALL: [Setting; 26] = [
+    pub const ALL: [Setting; 27] = [
         Self::AiTaggingEnabled,
         Self::AiTaggingDevicesMode,
         Self::AiTaggingDevices,
@@ -92,6 +93,7 @@ impl Setting {
         Self::NotificationsEnabled,
         Self::NotificationsMail,
         Self::NotificationsChat,
+        Self::NotificationsOtp,
     ];
 
     pub fn key(self) -> &'static str {
@@ -122,6 +124,7 @@ impl Setting {
             Self::NotificationsEnabled => "notifications.enabled",
             Self::NotificationsMail => "notifications.mail",
             Self::NotificationsChat => "notifications.chat",
+            Self::NotificationsOtp => "notifications.otp",
         }
     }
 
@@ -239,6 +242,11 @@ impl Setting {
                 Kind::Bool,
                 json!(true),
                 "Show OS notifications on this device for newly arrived Google Chat messages.",
+            ),
+            Self::NotificationsOtp => (
+                Kind::Bool,
+                json!(true),
+                "Always raise OS notifications for incoming verification codes (OTP), even when notifications.mail is important, and highlight the code in the notification title.",
             ),
         }
     }
@@ -855,7 +863,7 @@ mod tests {
         let dir = temp();
         let settings = Settings::new(&dir);
         let list = run(&settings, "config.list", json!({})).unwrap();
-        assert_eq!(list["settings"].as_array().unwrap().len(), 26);
+        assert_eq!(list["settings"].as_array().unwrap().len(), Setting::ALL.len());
         assert_eq!(
             list["settings"][1],
             json!({

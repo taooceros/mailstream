@@ -152,10 +152,17 @@ struct State {
     /// Every account's first load finished: identities are known and a reconnecting push socket
     /// has a list to catch up.
     connected: bool,
-    /// Accounts push reported a change of, waiting out the coalescing delay.
-    account_refreshes: HashSet<String>,
+    /// Accounts push reported a change of, waiting out the coalescing delay (`PUSH_GATHER`);
+    /// notifying the handle wakes the waiter immediately (e.g. on Gmail `IMAP IDLE` `EXISTS`).
+    refresh_waiters: HashMap<String, Arc<tokio::sync::Notify>>,
+    /// Accounts currently running an immediate (`IMAP IDLE`) refresh pass.
+    immediate_running: HashSet<String>,
+    /// Accounts that received another immediate wakeup while a pass was already in flight.
+    immediate_queued: HashSet<String>,
     /// Push passes started per account; only an account's latest one looks again (`PUSH_SETTLE`).
     push_passes: HashMap<String, u64>,
+    /// Dedicated Gmail `INBOX` `IMAP IDLE` watcher task per Google account (MS-507).
+    idle_tasks: HashMap<String, tokio::task::AbortHandle>,
     /// Mailboxes of the latest non-search `mail.list` call, refreshed alongside `default_keys` on
     /// account push/peer nudges so viewing Trash or another folder stays live (MS-444).
     active_keys: Vec<MailboxKey>,
@@ -248,6 +255,10 @@ pub struct Mail {
     new_mail: tokio::sync::broadcast::Sender<answers::NewMail>,
     /// Signaled once cached accounts/mailboxes/listings have been restored from `mail.db`.
     cache_loaded: tokio::sync::watch::Sender<bool>,
+    /// Whether the host app is in the foreground (MS-454; pauses Gmail `IMAP IDLE` in background).
+    foreground: tokio::sync::watch::Receiver<bool>,
+    /// Generation counter bumped on network changes and system wakes to rebuild `IMAP IDLE` sockets.
+    idle_reconnect: tokio::sync::watch::Sender<u64>,
 }
 
 impl Mail {
@@ -264,6 +275,7 @@ impl Mail {
         events: Arc<Events>,
         tool_environment: Option<HashMap<String, String>>,
         apple_tagger: PathBuf,
+        foreground: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
         let cache = Arc::new(MailCache::new(database, cache_root));
         let previews = events.clone();
@@ -273,6 +285,7 @@ impl Mail {
             Tagging::new(cache.clone(), contents.clone(), settings.clone(), events.clone(), tool_environment, apple_tagger);
         let (new_mail, _) = tokio::sync::broadcast::channel(256);
         let (cache_loaded, _) = tokio::sync::watch::channel(false);
+        let (idle_reconnect, _) = tokio::sync::watch::channel(0u64);
         Self {
             cache,
             contents,
@@ -289,6 +302,8 @@ impl Mail {
             undo: undo::Undo::default(),
             new_mail,
             cache_loaded,
+            foreground,
+            idle_reconnect,
         }
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -450,6 +465,8 @@ impl Mail {
             // Nothing to connect: accounts signed in from now on are the user's as they load.
             state.connected = restored.is_empty();
         }
+        self.start_imap_idle_signals();
+        self.sync_gmail_idle_watchers();
         if restored.is_empty() {
             let _ = self.cache_loaded.send(true);
             return;
@@ -461,7 +478,8 @@ impl Mail {
         self.contents.peers().wait_startup(std::time::Duration::from_secs(2)).await;
         let held = Self::default_keys(&self.state());
         self.clone().refresh_keys(held.clone());
-        self.connect(names, held.into_iter().collect()).await;
+        self.clone().connect(names, held.into_iter().collect()).await;
+        self.sync_gmail_idle_watchers();
     }
 
     /// Connects every account of `names` (`connect_account`), all at once; `fetching`: the
@@ -624,6 +642,9 @@ impl Mail {
                     state.apis.remove(name);
                     state.backends.remove(name);
                     state.account_problems.remove(name);
+                    if let Some(handle) = state.idle_tasks.remove(name) {
+                        handle.abort();
+                    }
                 }
                 state.listings.retain(|key, _| !removed.contains(&key.account));
                 state.pending.retain(|pending| !removed.contains(&pending.key.account));
@@ -648,6 +669,7 @@ impl Mail {
             self.events.emit_soon("mailboxes");
             self.conversations_changed();
         }
+        self.sync_gmail_idle_watchers();
         if load.is_empty() {
             return;
         }
@@ -1007,15 +1029,24 @@ impl Mail {
     /// counts. Bursts (a sync touching many messages) coalesce into one pass half a second later,
     /// and the latest pass looks again once the change has settled (`PUSH_SETTLE`).
     pub fn refresh_account(self: &Arc<Self>, account: &str) {
-        if !self.state().account_refreshes.insert(account.to_string()) {
-            return;
-        }
+        let wake = {
+            let mut state = self.state();
+            if state.refresh_waiters.contains_key(account) {
+                return;
+            }
+            let wake = Arc::new(tokio::sync::Notify::new());
+            state.refresh_waiters.insert(account.to_string(), wake.clone());
+            wake
+        };
         let (mail, account) = (self.clone(), account.to_string());
         tokio::spawn(async move {
-            tokio::time::sleep(PUSH_GATHER).await;
+            tokio::select! {
+                () = tokio::time::sleep(PUSH_GATHER) => {}
+                () = wake.notified() => {}
+            }
             let pass = {
                 let mut state = mail.state();
-                state.account_refreshes.remove(&account);
+                state.refresh_waiters.remove(&account);
                 let passes = state.push_passes.entry(account.clone()).or_default();
                 *passes += 1;
                 *passes
@@ -1029,6 +1060,172 @@ impl Mail {
                 mail.refresh_account_now(&account).await;
             }
         });
+    }
+
+    /// Triggers an immediate inbox refresh for `account` without waiting out `PUSH_GATHER`
+    /// (used by Gmail `IMAP IDLE` `* N EXISTS` wakeups, MS-507). If a push-gather timer is
+    /// already pending for `account`, wakes it immediately; rapid bursts while a refresh is in
+    /// flight coalesce into one follow-up pass.
+    pub fn refresh_account_immediately(self: &Arc<Self>, account: &str) {
+        {
+            let mut state = self.state();
+            if let Some(waiter) = state.refresh_waiters.get(account) {
+                waiter.notify_one();
+                return;
+            }
+            if !state.immediate_running.insert(account.to_string()) {
+                state.immediate_queued.insert(account.to_string());
+                return;
+            }
+        }
+        let (mail, account) = (self.clone(), account.to_string());
+        tokio::spawn(async move {
+            let mut last_pass;
+            let mut ok;
+            loop {
+                last_pass = {
+                    let mut state = mail.state();
+                    let passes = state.push_passes.entry(account.clone()).or_default();
+                    *passes += 1;
+                    *passes
+                };
+                ok = mail.refresh_account_now(&account).await;
+                let rerun = {
+                    let mut state = mail.state();
+                    if ok && state.immediate_queued.remove(&account) {
+                        true
+                    } else {
+                        state.immediate_running.remove(&account);
+                        state.immediate_queued.remove(&account);
+                        false
+                    }
+                };
+                if !rerun {
+                    break;
+                }
+            }
+            if !ok {
+                return;
+            }
+            tokio::time::sleep(PUSH_SETTLE).await;
+            if mail.state().push_passes.get(&account) == Some(&last_pass) {
+                mail.refresh_account_now(&account).await;
+            }
+        });
+    }
+
+    /// Rebuilds Gmail `IMAP IDLE` sockets after a platform network transition (MS-507).
+    pub fn network_changed(&self) {
+        if !*self.foreground.borrow() {
+            return;
+        }
+        self.idle_reconnect.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Watches OS wake-from-sleep and network-change signals to rebuild Gmail `IMAP IDLE` sockets.
+    fn start_imap_idle_signals(self: &Arc<Self>) {
+        if !self.endpoints.gmail.imap.as_ref().is_some_and(|ep| ep.idle) {
+            return;
+        }
+        let mail = Arc::downgrade(self);
+        let mut fg = self.foreground.clone();
+        tokio::spawn(async move {
+            loop {
+                if !crate::polling::wait_foreground(&mut fg).await {
+                    return;
+                }
+                tokio::select! {
+                    () = crate::signal::next_wake(std::time::Duration::from_secs(10)) => {
+                        if *fg.borrow() {
+                            if let Some(mail) = mail.upgrade() {
+                                mail.network_changed();
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                    res = fg.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let mail = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let Some(mut changes) = crate::signal::ProcessSignal::NETWORK_CHANGE.posts() else { return };
+            while changes.next().await {
+                let Some(mail) = mail.upgrade() else { return };
+                mail.network_changed();
+            }
+        });
+    }
+
+    /// Ensures every signed-in Gmail account has one dedicated `INBOX` `IMAP IDLE` task when the
+    /// Gmail endpoint enables IDLE, and aborts tasks for accounts no longer signed in.
+    fn sync_gmail_idle_watchers(self: &Arc<Self>) {
+        if !self.endpoints.gmail.imap.as_ref().is_some_and(|ep| ep.idle) {
+            let mut state = self.state();
+            for (_, handle) in state.idle_tasks.drain() {
+                handle.abort();
+            }
+            return;
+        }
+        let to_spawn: Vec<String> = {
+            let mut state = self.state();
+            let gmail_accounts: HashSet<String> = state
+                .accounts
+                .iter()
+                .filter(|account| account.provider == crate::Provider::Google)
+                .map(|account| account.name.clone())
+                .collect();
+            state.idle_tasks.retain(|name, handle| {
+                let keep = gmail_accounts.contains(name);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            gmail_accounts
+                .into_iter()
+                .filter(|name| !state.idle_tasks.contains_key(name))
+                .collect()
+        };
+        for name in to_spawn {
+            let Some(backend) = self.backend(&name) else { continue };
+            if !matches!(*backend, Backend::Gmail(_)) {
+                continue;
+            }
+            let foreground = self.foreground.clone();
+            let reconnect = self.idle_reconnect.subscribe();
+            let weak = Arc::downgrade(self);
+            let account_name = name.clone();
+            let handle = tokio::spawn(async move {
+                if let Backend::Gmail(gmail) = &*backend {
+                    gmail
+                        .run_imap_idle(
+                            foreground,
+                            reconnect,
+                            Arc::new(move || {
+                                if let Some(mail) = weak.upgrade() {
+                                    mail.refresh_account_immediately(&account_name);
+                                }
+                            }),
+                        )
+                        .await;
+                }
+            })
+            .abort_handle();
+            let mut state = self.state();
+            if state.accounts.iter().any(|account| account.name == name)
+                && !state.idle_tasks.contains_key(&name)
+            {
+                state.idle_tasks.insert(name, handle);
+            } else {
+                handle.abort();
+            }
+        }
     }
 
     /// `account`'s mailboxes in the default list (plus any non-default mailbox currently viewed)
@@ -1343,6 +1540,8 @@ impl Mail {
                 envelope.subject.clone()
             };
             let snippet = self.contents.snippet(&msg_ref).filter(|s| !s.is_empty());
+            let body_text = self.contents.body_text(&msg_ref);
+            let otp_code = crate::otp::extract(&subject, body_text.as_deref().or(snippet.as_deref()));
             out.push((
                 msg_ref,
                 answers::NewMail {
@@ -1359,26 +1558,52 @@ impl Mail {
                     category: tag.as_ref().map(|tag| tag.category),
                     waiting: tag.as_ref().is_some_and(|tag| tag.to_respond),
                     labels: tag.map(|tag| tag.labels).unwrap_or_default(),
+                    otp_code,
                 },
             ));
         }
         out
     }
 
-    /// Fetches missing previews (bounded by a short timeout) and broadcasts new-mail events in order.
+    /// Broadcasts subject-matched OTP arrivals immediately without waiting for body download, and
+    /// fetches missing previews/bodies for remaining arrivals at `Priority::Interactive` (bounded
+    /// by a short timeout) before extracting any body OTP and broadcasting in chronological order.
     fn publish_new_mail(self: Arc<Self>, items: Vec<(crate::model::MessageRef, answers::NewMail)>) {
+        let mut pending = Vec::new();
+        for (msg_ref, item) in items {
+            if item.otp_code.is_some() {
+                let _ = self.new_mail.send(item);
+            } else {
+                pending.push((msg_ref, item));
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
         tokio::spawn(async move {
-            let enriched = futures::future::join_all(items.into_iter().map(|(msg_ref, mut item)| {
+            let enriched = futures::future::join_all(pending.into_iter().map(|(msg_ref, mut item)| {
                 let mail = self.clone();
                 async move {
-                    if item.snippet.is_none() {
+                    if item.snippet.is_none() || item.otp_code.is_none() {
                         let backend = mail.backend(&msg_ref.account);
-                        if let Ok(Some(snippet)) =
-                            tokio::time::timeout(std::time::Duration::from_secs(3), mail.contents.preview(&msg_ref, backend))
-                                .await
-                            && !snippet.is_empty()
+                        if let Ok((snippet, full_text)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            mail.contents.preview_with_text(&msg_ref, backend, Priority::Interactive),
+                        )
+                        .await
                         {
-                            item.snippet = Some(snippet);
+                            if item.snippet.is_none()
+                                && let Some(snippet) = snippet
+                                && !snippet.is_empty()
+                            {
+                                item.snippet = Some(snippet);
+                            }
+                            if item.otp_code.is_none() {
+                                item.otp_code = crate::otp::extract(
+                                    &item.subject,
+                                    full_text.as_deref().or(item.snippet.as_deref()),
+                                );
+                            }
                         }
                     }
                     item

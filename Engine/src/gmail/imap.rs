@@ -14,13 +14,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_imap::error::Error as ImapError;
 use async_imap::imap_proto::{AttributeValue, BodyContentCommon, BodyStructure, MailboxDatum, Response, Status};
-use async_imap::types::{Fetch, Flag, Name, NameAttribute};
+use async_imap::types::{Fetch, Flag, Name, NameAttribute, UnsolicitedResponse};
 use async_imap::{Authenticator, Client, Session};
 use base64::Engine as _;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
@@ -52,6 +52,12 @@ const HELD_FOR: Duration = Duration::from_secs(30);
 /// How long IMAP steps aside after a connection, auth, or protocol failure (e.g. Workspace
 /// admin disabled IMAP) before trying IMAP again.
 const DISABLED_COOLDOWN: Duration = Duration::from_secs(300);
+/// How long `DONE` waits for the server's tagged `OK` before assuming a NAT/half-open drop.
+const IDLE_DONE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Initial reconnect backoff for the dedicated `INBOX` `IMAP IDLE` watcher.
+const IDLE_BACKOFF_INITIAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
+/// Cap on exponential reconnect backoff for `IMAP IDLE`, and cooldown when IMAP/IDLE is disabled.
+const IDLE_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 const FETCH_ITEMS: &str = "(UID X-GM-MSGID X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (From To Subject Message-ID In-Reply-To References)])";
 
@@ -405,6 +411,198 @@ impl ImapClient {
         }
         state.held.push(HeldSearch { query: query.to_string(), at: Instant::now(), matches: found });
     }
+
+    /// Dedicated `INBOX` `IMAP IDLE` loop (RFC 2177, MS-507).
+    ///
+    /// Keeps one connection outside `MAX_SESSIONS` watching `EXAMINE INBOX`. Any `* N EXISTS`
+    /// increase fires `on_exists` immediately without leaving `IDLE`; every `endpoint.idle_refresh`
+    /// (23 min in production) it sends `DONE` and re-enters `IDLE` on the same session to prevent
+    /// silent NAT/server drops. Pauses while `foreground` is false and reconnects on `reconnect`
+    /// bumps (network change / system wake). Never raises errors to the user: if IMAP or IDLE is
+    /// disabled on the account, it silently backs off and leaves Push Relay + polling in charge.
+    pub(super) async fn run_idle_loop(
+        &self,
+        mut foreground: watch::Receiver<bool>,
+        mut reconnect: watch::Receiver<u64>,
+        on_exists: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(endpoint) = self.endpoints.imap.as_ref().filter(|ep| ep.idle).cloned() else {
+            return;
+        };
+        let mut backoff = IDLE_BACKOFF_INITIAL;
+        let mut known_exists: Option<u32> = None;
+
+        'outer: loop {
+            if !crate::polling::wait_foreground(&mut foreground).await {
+                return;
+            }
+            // Mark the latest reconnect generation before dialing so only future transitions
+            // interrupt this connection attempt.
+            let _ = reconnect.borrow_and_update();
+
+            let connected = tokio::select! {
+                res = tokio::time::timeout(CONNECT_TIMEOUT, connect_inbox_for_idle(&endpoint, &self.api)) => res,
+                res = foreground.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    continue 'outer;
+                }
+                res = reconnect.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    let _ = reconnect.borrow_and_update();
+                    backoff = IDLE_BACKOFF_INITIAL;
+                    continue 'outer;
+                }
+            };
+
+            let (mut session, initial_exists) = match connected {
+                Ok(Ok(pair)) => {
+                    backoff = IDLE_BACKOFF_INITIAL;
+                    pair
+                }
+                Ok(Err(IdleConnectError::Unsupported)) => {
+                    // Workspace admin disabled IMAP or server lacks IDLE: step aside quietly.
+                    if !sleep_idle_backoff(IDLE_BACKOFF_MAX, &mut foreground, &mut reconnect, &mut backoff).await {
+                        return;
+                    }
+                    continue 'outer;
+                }
+                Ok(Err(IdleConnectError::Transient)) | Err(_) => {
+                    let delay = backoff;
+                    backoff = (backoff * 2).min(IDLE_BACKOFF_MAX);
+                    if !sleep_idle_backoff(delay, &mut foreground, &mut reconnect, &mut backoff).await {
+                        return;
+                    }
+                    continue 'outer;
+                }
+            };
+
+            if let Some(prev) = known_exists {
+                if initial_exists > prev {
+                    on_exists();
+                }
+            }
+            known_exists = Some(initial_exists);
+
+            'idle_cycle: loop {
+                let mut idle = session.idle();
+                let init = tokio::select! {
+                    res = tokio::time::timeout(CONNECT_TIMEOUT, idle.init()) => res,
+                    res = foreground.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        if !*foreground.borrow_and_update() {
+                            drop(idle);
+                            continue 'outer;
+                        }
+                        break 'idle_cycle;
+                    }
+                    res = reconnect.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        let _ = reconnect.borrow_and_update();
+                        backoff = IDLE_BACKOFF_INITIAL;
+                        drop(idle);
+                        continue 'outer;
+                    }
+                };
+                if !matches!(init, Ok(Ok(()))) {
+                    break 'idle_cycle;
+                }
+
+                let refresh_deadline = tokio::time::Instant::now() + endpoint.idle_refresh;
+                loop {
+                    tokio::select! {
+                        item = idle.next() => {
+                            match item {
+                                Some(Ok(resp)) => match resp.parsed() {
+                                    Response::MailboxData(MailboxDatum::Exists(n)) => {
+                                        let prev = known_exists.unwrap_or(0);
+                                        known_exists = Some(*n);
+                                        if *n > prev {
+                                            on_exists();
+                                        }
+                                    }
+                                    Response::Expunge(_) => {
+                                        if let Some(count) = known_exists.as_mut() {
+                                            *count = count.saturating_sub(1);
+                                        }
+                                    }
+                                    Response::Data { status: Status::Bye, .. } => {
+                                        break 'idle_cycle;
+                                    }
+                                    _ => {}
+                                },
+                                Some(Err(_)) | None => {
+                                    break 'idle_cycle;
+                                }
+                            }
+                        }
+                        () = tokio::time::sleep_until(refresh_deadline) => {
+                            match tokio::time::timeout(IDLE_DONE_TIMEOUT, idle.done()).await {
+                                Ok(Ok(next_session)) => {
+                                    while let Ok(unsolicited) = next_session.unsolicited_responses.try_recv() {
+                                        match unsolicited {
+                                            UnsolicitedResponse::Exists(n) => {
+                                                let prev = known_exists.unwrap_or(0);
+                                                known_exists = Some(n);
+                                                if n > prev {
+                                                    on_exists();
+                                                }
+                                            }
+                                            UnsolicitedResponse::Expunge(_) => {
+                                                if let Some(count) = known_exists.as_mut() {
+                                                    *count = count.saturating_sub(1);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    session = next_session;
+                                    continue 'idle_cycle;
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    break 'idle_cycle;
+                                }
+                            }
+                        }
+                        res = foreground.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            if !*foreground.borrow_and_update() {
+                                drop(idle);
+                                continue 'outer;
+                            }
+                        }
+                        res = reconnect.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                            let _ = reconnect.borrow_and_update();
+                            backoff = IDLE_BACKOFF_INITIAL;
+                            drop(idle);
+                            continue 'outer;
+                        }
+                    }
+                }
+            }
+
+            if !*foreground.borrow() {
+                continue 'outer;
+            }
+            let delay = backoff;
+            backoff = (backoff * 2).min(IDLE_BACKOFF_MAX);
+            if !sleep_idle_backoff(delay, &mut foreground, &mut reconnect, &mut backoff).await {
+                return;
+            }
+        }
+    }
 }
 
 enum SearchError {
@@ -435,22 +633,56 @@ async fn open_client(endpoint: &ImapEndpoint) -> Result<Client<Transport>, Strin
     }
 }
 
-async fn connect_and_examine(endpoint: &ImapEndpoint, api: &Api) -> Result<LiveSession, String> {
-    let token = api.token().await.map_err(|error| error.message)?;
-    let client = open_client(endpoint).await?;
-    let mut session = match client.authenticate("XOAUTH2", XOAuth2::new(&api.account, &token)).await {
-        Ok(session) => session,
+enum IdleConnectError {
+    /// IMAP auth was rejected even after a fresh token, or server doesn't advertise `IDLE`.
+    Unsupported,
+    /// Network, TLS, timeout, or transient server error.
+    Transient,
+}
+
+async fn sleep_idle_backoff(
+    delay: Duration,
+    foreground: &mut watch::Receiver<bool>,
+    reconnect: &mut watch::Receiver<u64>,
+    backoff: &mut Duration,
+) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(delay) => true,
+        res = reconnect.changed() => {
+            if res.is_err() {
+                return false;
+            }
+            let _ = reconnect.borrow_and_update();
+            *backoff = IDLE_BACKOFF_INITIAL;
+            true
+        }
+        res = foreground.changed() => res.is_ok(),
+    }
+}
+
+async fn authenticate_session(endpoint: &ImapEndpoint, api: &Api) -> Result<Session<Transport>, (bool, String)> {
+    let token = api.token().await.map_err(|error| (false, error.message))?;
+    let client = open_client(endpoint).await.map_err(|error| (false, error))?;
+    match client.authenticate("XOAUTH2", XOAuth2::new(&api.account, &token)).await {
+        Ok(session) => Ok(session),
         Err((ImapError::No(reason), _)) => {
             api.reject_token(&token);
-            let fresh = api.token().await.map_err(|error| error.message)?;
-            let retry_client = open_client(endpoint).await?;
+            let fresh = api.token().await.map_err(|error| (false, error.message))?;
+            let retry_client = open_client(endpoint).await.map_err(|error| (false, error))?;
             retry_client
                 .authenticate("XOAUTH2", XOAuth2::new(&api.account, &fresh))
                 .await
-                .map_err(|(error, _)| format!("IMAP auth ({reason}): {error}"))?
+                .map_err(|(error, _)| {
+                    let auth_refused = matches!(error, ImapError::No(_));
+                    (auth_refused, format!("IMAP auth ({reason}): {error}"))
+                })
         }
-        Err((error, _)) => return Err(format!("IMAP auth: {error}")),
-    };
+        Err((error, _)) => Err((false, format!("IMAP auth: {error}"))),
+    }
+}
+
+async fn connect_and_examine(endpoint: &ImapEndpoint, api: &Api) -> Result<LiveSession, String> {
+    let mut session = authenticate_session(endpoint, api).await.map_err(|(_, msg)| msg)?;
 
     let utf8 = match session.capabilities().await {
         Ok(caps) if caps.has_str("UTF8=ACCEPT") => session.run_command_and_check_ok("ENABLE UTF8=ACCEPT").await.is_ok(),
@@ -460,6 +692,18 @@ async fn connect_and_examine(endpoint: &ImapEndpoint, api: &Api) -> Result<LiveS
     let all_mail = find_all_mail(&mut session).await?;
     let mailbox = session.examine(&all_mail).await.map_err(|error| format!("IMAP EXAMINE {all_mail}: {error}"))?;
     Ok(LiveSession { session, utf8, uid_validity: mailbox.uid_validity, used: SystemTime::now() })
+}
+
+async fn connect_inbox_for_idle(endpoint: &ImapEndpoint, api: &Api) -> Result<(Session<Transport>, u32), IdleConnectError> {
+    let mut session = authenticate_session(endpoint, api).await.map_err(|(auth_refused, _)| {
+        if auth_refused { IdleConnectError::Unsupported } else { IdleConnectError::Transient }
+    })?;
+    let caps = session.capabilities().await.map_err(|_| IdleConnectError::Transient)?;
+    if !caps.has_str("IDLE") {
+        return Err(IdleConnectError::Unsupported);
+    }
+    let mailbox = session.examine("INBOX").await.map_err(|_| IdleConnectError::Transient)?;
+    Ok((session, mailbox.exists))
 }
 
 async fn find_all_mail(session: &mut Session<Transport>) -> Result<String, String> {

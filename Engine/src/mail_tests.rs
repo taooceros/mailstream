@@ -1802,3 +1802,301 @@ fn refresh_includes_active_non_default_mailbox() {
     drop(engine);
     cleanup(&config);
 }
+
+/// MS-507: Gmail `IMAP IDLE` `* N EXISTS` triggers immediate inbox refresh (skipping `PUSH_GATHER`),
+/// subject-only OTP notifies without waiting for slow body download, body-only OTP extracts via
+/// interactive preview fetch, `notifications.otp` controls bypass of `notifications.mail = "important"`,
+/// periodic RFC 2177 `DONE` + re-`IDLE` reuses the connection, and foreground/network transitions
+/// pause and reconnect IDLE cleanly.
+#[test]
+fn gmail_imap_idle_exists_triggers_immediate_otp_refresh_and_bypasses_important_filter() {
+    use base64::Engine as _;
+    use crate::answers::Category;
+    use crate::fake_imap::{FakeImapConfig, FakeImapMessage, FakeImapServer};
+    use crate::testkit::{mail_account, server_config, sign_in_all};
+
+    let inbox_ids = Arc::new(Mutex::new(vec!["a0".to_string()]));
+    let metadata = Arc::new(Mutex::new(HashMap::from([(
+        "a0".to_string(),
+        json!({
+            "id": "a0",
+            "threadId": "t-a0",
+            "labelIds": ["INBOX"],
+            "internalDate": BASE_MS.to_string(),
+            "sizeEstimate": 100,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "Ann <ann@x.com>"),
+                header("To", "me@gmail.com"),
+                header("Subject", "Initial thread"),
+                header("Message-ID", "<a0@x>"),
+            ]},
+        }),
+    )])));
+    let bodies = Arc::new(Mutex::new(HashMap::<String, String>::from([(
+        "a0".to_string(),
+        "Initial body".to_string(),
+    )])));
+    let slow_body_id = Arc::new(Mutex::new(Option::<String>::None));
+    let tokens = Arc::new(AtomicUsize::new(0));
+
+    let server = {
+        let (inbox_ids, metadata, bodies, slow_body_id, tokens) = (
+            inbox_ids.clone(),
+            metadata.clone(),
+            bodies.clone(),
+            slow_body_id.clone(),
+            tokens.clone(),
+        );
+        FakeServer::start(move |request| {
+            if request.path == "/token" {
+                return token_reply(&tokens);
+            }
+            if request.path == "/batch/gmail/v1" {
+                let snapshot = metadata.lock().unwrap().clone();
+                return gmail_batch(request, &snapshot);
+            }
+            match request.path.strip_prefix("/gmail/v1/users/me/") {
+                Some("profile") => Reply::json(json!({ "emailAddress": "me@gmail.com", "historyId": "100" })),
+                Some("settings/sendAs") => Reply::json(json!({
+                    "sendAs": [{ "sendAsEmail": "me@gmail.com", "displayName": "Me", "isDefault": true, "isPrimary": true, "verificationStatus": "accepted" }]
+                })),
+                Some("labels") => Reply::json(json!({ "labels": [
+                    { "id": "INBOX", "name": "INBOX", "type": "system" },
+                    { "id": "SENT", "name": "SENT", "type": "system" },
+                ]})),
+                Some("history") => Reply::json(json!({ "historyId": "100" })),
+                Some("messages") => {
+                    let ids: Vec<String> = match request.param("labelIds") {
+                        Some("INBOX") => inbox_ids.lock().unwrap().clone(),
+                        _ => Vec::new(),
+                    };
+                    let items: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+                    Reply::json(json!({ "messages": items, "resultSizeEstimate": items.len() }))
+                }
+                Some(rest) if let Some(id) = rest.strip_prefix("messages/") => {
+                    if request.param("format") == Some("full") {
+                        if slow_body_id.lock().unwrap().as_deref() == Some(id) {
+                            std::thread::sleep(Duration::from_secs(2));
+                        }
+                        let text = bodies
+                            .lock()
+                            .unwrap()
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Body of {id}"));
+                        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+                        Reply::json(json!({
+                            "id": id,
+                            "payload": { "mimeType": "text/plain", "body": { "data": encoded } }
+                        }))
+                    } else {
+                        Reply::status(404, json!({}))
+                    }
+                }
+                _ => Reply::status(404, json!({})),
+            }
+        })
+    };
+
+    let imap = FakeImapServer::start(FakeImapConfig {
+        idle: true,
+        idle_refresh: Duration::from_millis(250),
+        messages: vec![FakeImapMessage {
+            uid: 1,
+            msg_id: 0xa0,
+            thr_id: 0xa0,
+            labels: vec!["\\Inbox".into()],
+            flags: vec!["\\Seen".into()],
+            internal_date: "14-Nov-2026 08:00:00 +0000".into(),
+            size: 100,
+            bodystructure: r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 12 1 NIL NIL NIL)"#.into(),
+            headers: vec![
+                ("From".into(), "Ann <ann@x.com>".into()),
+                ("To".into(), "me@gmail.com".into()),
+                ("Subject".into(), "Initial thread".into()),
+                ("Message-ID".into(), "<a0@x>".into()),
+            ],
+            raw: None,
+        }],
+        ..FakeImapConfig::default()
+    });
+
+    let mut config = server_config(&server);
+    config.endpoints.gmail.imap = Some(imap.endpoint.clone());
+    sign_in_all(&config, &[mail_account("me@gmail.com", "google")]);
+    let engine = Engine::start(config.clone());
+    let mut rx = engine.subscribe_new_mail();
+
+    wait_until("initial inbox seeded", || {
+        call(&engine, "mail.list", json!({ "cached": true })).ok().is_some_and(|v| ids(&v).len() == 1)
+    });
+    wait_until("IMAP IDLE entered", || imap.idle_entries.load(Ordering::SeqCst) >= 1);
+
+    // 1. RFC 2177 periodic DONE + re-IDLE happens on the existing IDLE session without leaking connections.
+    let conns_after_idle = imap.connections.load(Ordering::SeqCst);
+    wait_until("RFC 2177 DONE + re-IDLE cycle", || {
+        imap.idle_dones.load(Ordering::SeqCst) >= 1 && imap.idle_entries.load(Ordering::SeqCst) >= 2
+    });
+    // Server keepalive (`* OK Still here`) must not disconnect or emit spurious notifications.
+    imap.push_raw("* OK Still here\r\n");
+    assert_eq!(
+        imap.connections.load(Ordering::SeqCst),
+        conns_after_idle,
+        "periodic DONE + re-IDLE should reuse the same TCP session"
+    );
+
+    // 2. Subject-only OTP: EXISTS triggers immediate refresh (skipping PUSH_GATHER = 500ms) and
+    //    broadcasts without waiting for the 2-second slow body fetch.
+    *slow_body_id.lock().unwrap() = Some("b1".into());
+    metadata.lock().unwrap().insert(
+        "b1".into(),
+        json!({
+            "id": "b1",
+            "threadId": "t-b1",
+            "labelIds": ["INBOX", "UNREAD", "CATEGORY_UPDATES"],
+            "internalDate": (BASE_MS + 60_000).to_string(),
+            "sizeEstimate": 256,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "GitHub <noreply@github.com>"),
+                header("To", "me@gmail.com"),
+                header("Subject", "Your verification code is 482910"),
+                header("Message-ID", "<b1@github.com>"),
+            ]},
+        }),
+    );
+    inbox_ids.lock().unwrap().insert(0, "b1".into());
+
+    let started = std::time::Instant::now();
+    imap.push_exists(2);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let subj_mail = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), rx.recv()).await })
+        .expect("subject OTP arrived promptly via IMAP IDLE")
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "subject OTP should not wait for 2s body download or 500ms PUSH_GATHER (took {elapsed:?})"
+    );
+    assert_eq!(subj_mail.message_id, "b1");
+    assert_eq!(subj_mail.otp_code.as_deref(), Some("482910"));
+    assert_eq!(subj_mail.category, Some(Category::Notification));
+
+    // Default `notifications.mail = "important"` + `notifications.otp = true` bypasses Category::Notification.
+    let item = engine
+        .format_mail_notification(&subj_mail)
+        .expect("OTP bypasses important mode filter");
+    assert_eq!(item.title, "验证码 482910 · GitHub");
+    assert_eq!(item.otp_code.as_deref(), Some("482910"));
+
+    // Turning `notifications.otp = false` disables OTP passthrough.
+    call(&engine, "config.set", json!({ "key": "notifications.otp", "value": "false" })).unwrap();
+    assert!(engine.format_mail_notification(&subj_mail).is_none());
+    call(&engine, "config.set", json!({ "key": "notifications.otp", "value": "true" })).unwrap();
+
+    // 3. Body-only OTP: EXISTS triggers refresh + Priority::Interactive preview fetch + OTP extraction.
+    metadata.lock().unwrap().insert(
+        "b2".into(),
+        json!({
+            "id": "b2",
+            "threadId": "t-b2",
+            "labelIds": ["INBOX", "UNREAD", "CATEGORY_UPDATES"],
+            "internalDate": (BASE_MS + 120_000).to_string(),
+            "sizeEstimate": 256,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "OpenAI <noreply@openai.com>"),
+                header("To", "me@gmail.com"),
+                header("Subject", "Sign in to your account"),
+                header("Message-ID", "<b2@openai.com>"),
+            ]},
+        }),
+    );
+    bodies.lock().unwrap().insert(
+        "b2".into(),
+        "Hello,\n\nPlease use this verification code: 739-201\n\nExpires in 10 minutes.".into(),
+    );
+    inbox_ids.lock().unwrap().insert(0, "b2".into());
+
+    imap.push_exists(3);
+    let body_mail = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
+        .expect("body OTP arrived via IMAP IDLE")
+        .unwrap();
+    assert_eq!(body_mail.message_id, "b2");
+    assert_eq!(body_mail.otp_code.as_deref(), Some("739201"));
+    let body_item = engine
+        .format_mail_notification(&body_mail)
+        .expect("body OTP bypasses important mode filter");
+    assert_eq!(body_item.title, "验证码 739201 · OpenAI");
+    assert_eq!(body_item.otp_code.as_deref(), Some("739201"));
+
+    // 4. Foreground pause/resume and network-change reconnect.
+    engine.set_foreground(false);
+    std::thread::sleep(Duration::from_millis(80));
+    let entries_while_bg = imap.idle_entries.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(
+        imap.idle_entries.load(Ordering::SeqCst),
+        entries_while_bg,
+        "IMAP IDLE must stay paused while backgrounded"
+    );
+
+    engine.set_foreground(true);
+    wait_until("IMAP IDLE reconnects on foreground resume", || {
+        imap.idle_entries.load(Ordering::SeqCst) > entries_while_bg
+    });
+
+    let conns_before_net = imap.connections.load(Ordering::SeqCst);
+    let entries_before_net = imap.idle_entries.load(Ordering::SeqCst);
+    engine.notify_network_change();
+    wait_until("IMAP IDLE reconnects on network change", || {
+        imap.connections.load(Ordering::SeqCst) > conns_before_net
+            && imap.idle_entries.load(Ordering::SeqCst) > entries_before_net
+    });
+
+    drop(engine);
+    cleanup(&config);
+}
+
+/// MS-507: When IMAP is disabled on a Gmail/Workspace account (auth rejected) or server lacks
+/// `IDLE` capability, the IDLE watcher backs off silently without affecting normal REST sync or
+/// reporting account errors.
+#[test]
+fn gmail_imap_idle_silently_backs_off_when_imap_disabled() {
+    use crate::fake_imap::{FakeImapConfig, FakeImapServer};
+    use crate::testkit::{mail_account, server_config, sign_in_all};
+
+    let counters = Arc::new(GmailCounters {
+        tokens: AtomicUsize::new(0),
+        labels: AtomicUsize::new(0),
+        listings: AtomicUsize::new(0),
+    });
+    let server = gmail_server(counters);
+    let disabled_imap = FakeImapServer::start(FakeImapConfig {
+        idle: true,
+        reject_auth: true,
+        ..FakeImapConfig::default()
+    });
+
+    let mut config = server_config(&server);
+    config.endpoints.gmail.imap = Some(disabled_imap.endpoint.clone());
+    sign_in_all(&config, &[mail_account("me@gmail.com", "google")]);
+    let engine = Engine::start(config.clone());
+
+    wait_until("REST inbox loads despite disabled IMAP", || {
+        call(&engine, "mail.list", json!({ "cached": true })).ok().is_some_and(|v| !ids(&v).is_empty())
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    let status = call(&engine, "status", json!({})).unwrap();
+    assert_eq!(status["accounts"][0]["problem"], Value::Null, "disabled IMAP IDLE must not report account problem");
+    assert_eq!(disabled_imap.idle_entries.load(Ordering::SeqCst), 0);
+    // At most initial auth + 1 token refresh retry for IDLE (+ 1 pair if listing tried IMAP), no spin loop.
+    assert!(
+        disabled_imap.connections.load(Ordering::SeqCst) <= 4,
+        "disabled IMAP must back off instead of spinning, got {} connections",
+        disabled_imap.connections.load(Ordering::SeqCst)
+    );
+
+    drop(engine);
+    cleanup(&config);
+}
