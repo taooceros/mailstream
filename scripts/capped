@@ -32,6 +32,11 @@
 set -euo pipefail
 [ $# -gt 0 ] || { echo "usage: scripts/capped CMD [ARG...]" >&2; exit 2; }
 
+# CI runners have their own isolation and no user systemd slice or Ryzen SMT topology.
+if [ -n "${CI:-}" ]; then
+  exec "$@"
+fi
+
 if [ "$(uname -s)" = Linux ] && command -v systemd-run >/dev/null 2>&1; then
   if grep -q '/mailstream-build\.slice/' /proc/self/cgroup; then
     exec "$@"

@@ -58,16 +58,21 @@ jobs:
           path: Mailstream.dmg
           retention-days: 14
 
-  # The GPUI front end, from the same commit, so the prerelease carries both apps. Flutter is
-  # paused (MS-300): no job builds it.
-  gpui:
+  # NSH Windows x64 desktop app + bundled CLI (MS-519).
+  windows:
     if: github.event_name != 'pull_request'
-    runs-on: macos-26
+    runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
+    defaults:
+      run:
+        shell: bash
     steps:
+      - run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: rustup default stable && cargo --version
 
       - uses: actions/cache@v4
         with:
@@ -75,27 +80,100 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: gpui-cargo-workspace-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'GPUI/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
-          restore-keys: gpui-cargo-workspace-${{ runner.os }}-
+          key: nsh-windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
+          restore-keys: nsh-windows-
 
-      - name: GPUI (release)
-        run: cargo build --release -p mailstream-gpui -p mailstream-engine --bin mailstream-gpui --bin mailstream
+      - name: Build NSH and CLI (release, x86_64-pc-windows-msvc)
+        run: cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
 
-      # An app bundle: the binary links the engine. Signed ad hoc, like the other two.
-      - name: App bundle and disk image
+      - name: Package Windows zip
+        shell: pwsh
         run: |
-          APP="build/dmg/Mailstream GPUI.app"
-          ./scripts/gpui-bundle.sh "$APP"
-          ./scripts/sign.sh "$APP"
-          ln -s /Applications build/dmg/Applications
-          hdiutil create -volname "Mailstream GPUI" -srcfolder build/dmg -fs HFS+ -format UDZO -ov Mailstream-GPUI.dmg
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\mailstream-nsh.exe dist\
+          Copy-Item target\release\mailstream.exe dist\
+          Compress-Archive -Path dist\mailstream-nsh.exe, dist\mailstream.exe -DestinationPath Mailstream-NSH-windows-x86_64.zip -Force
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Mailstream-GPUI-${{ github.sha }}
-          path: Mailstream-GPUI.dmg
+          name: Mailstream-Windows-${{ github.sha }}
+          path: Mailstream-NSH-windows-x86_64.zip
           retention-days: 14
 
+  # NSH Android arm64-v8a APK (MS-519). Uses shared release keystore secrets when configured,
+  # and falls back to an ephemeral debug keystore otherwise.
+  android:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Ensure Android SDK and NDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="$SDK"
+          export ANDROID_HOME="$SDK"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if ! ls -d "$SDK"/ndk/* >/dev/null 2>&1; then
+            yes | "$SDKMANAGER" "ndk;27.2.12479018" >/dev/null
+          fi
+          if ! ls -d "$SDK"/build-tools/* >/dev/null 2>&1; then
+            yes | "$SDKMANAGER" "build-tools;35.0.0" >/dev/null
+          fi
+          if ! ls "$SDK"/platforms/android-*/android.jar >/dev/null 2>&1; then
+            yes | "$SDKMANAGER" "platforms;android-35" >/dev/null
+          fi
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/aarch64-linux-android
+            ~/.cache/mailstream-android-deps
+          key: nsh-android-aarch64-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/android/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml', 'AndroidPoc/fetch-fcm-deps.py') }}
+          restore-keys: nsh-android-aarch64-
+
+      - name: Build NSH Android APK (arm64-v8a)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          ANDROID_GOOGLE_SERVICES_JSON_B64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "$ANDROID_GOOGLE_SERVICES_JSON_B64" ]; then
+            printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON_B64" | base64 --decode > "$RUNNER_TEMP/google-services.json"
+            chmod 600 "$RUNNER_TEMP/google-services.json"
+            export ANDROID_GOOGLE_SERVICES_JSON="$RUNNER_TEMP/google-services.json"
+          fi
+          if [ -n "$ANDROID_KEYSTORE_B64" ] && [ -n "$ANDROID_KEYSTORE_PASS" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/android-signing.jks"
+            chmod 600 "$RUNNER_TEMP/android-signing.jks"
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/android-signing.jks"
+            export ANDROID_KEY_ALIAS="${ANDROID_KEY_ALIAS:-mailstream-android}"
+            export ANDROID_KEY_PASS="${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}"
+            ./NSH/build-apk.sh release
+          else
+            echo "::notice::ANDROID_KEYSTORE_B64/ANDROID_KEYSTORE_PASS secrets not configured; signing APK with an ephemeral CI debug keystore."
+            ANDROID_USE_DEBUG_KEYSTORE=1 ./NSH/build-apk.sh release
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Mailstream-Android-${{ github.sha }}
+          path: target/apk-release/mailstream-nsh-arm64-release.apk
+          retention-days: 14
 
   # Headless CLI binary for Linux servers (always-on `mailstream sync daemon`, MS-362).
   # Linked against musl so the single binary runs across Debian, Ubuntu, NixOS and Alpine
@@ -152,7 +230,7 @@ jobs:
           retention-days: 14
   # One rolling prerelease, "nightly", replaced by every build of main.
   prerelease:
-    needs: [build, gpui, cli-linux]
+    needs: [build, windows, android, cli-linux]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
@@ -173,13 +251,17 @@ jobs:
       - name: Publish
         run: |
           SHORT=$(printf '%s' "$GITHUB_SHA" | cut -c1-8)
-          NOTES="Built from $GITHUB_SHA by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID: Mailstream.dmg, Mailstream-GPUI.dmg, mailstream-linux-x86_64.tar.gz, and mailstream-linux-aarch64.tar.gz.
+          NOTES="Built from $GITHUB_SHA by run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID: Mailstream.dmg, Mailstream-NSH-windows-x86_64.zip, mailstream-nsh-arm64-release.apk, mailstream-linux-x86_64.tar.gz, and mailstream-linux-aarch64.tar.gz.
 
-          macOS apps are signed ad hoc and built without OAuth clients or push settings: they open, but signing in needs a build from \`scripts/bundle.sh\` (or each front end's README) on a set-up Mac. After dragging an app to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/<app name>.app\"\` before the first launch.
+          macOS app (\`Mailstream.dmg\`) is signed ad hoc and built without OAuth clients or push settings: it opens, but signing in needs a build from \`scripts/bundle.sh\` on a set-up Mac. After dragging the app to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream.app\"\` before the first launch.
+
+          Windows archive (\`Mailstream-NSH-windows-x86_64.zip\`) contains the unsigned NSH desktop app (\`mailstream-nsh.exe\`) and CLI (\`mailstream.exe\`) for Windows x64.
+
+          Android package (\`mailstream-nsh-arm64-release.apk\`) is the NSH arm64-v8a APK (signed with the shared release keystore when configured in repository secrets, or a CI debug keystore otherwise).
 
           Linux tarballs contain the standalone headless \`mailstream\` CLI (statically linked with musl) for running \`mailstream sync daemon\` on servers."
           # Delete the old release and tag, then publish again at this commit, so the tag,
           # the date and the asset all match the newest build.
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" Mailstream.dmg Mailstream-GPUI.dmg mailstream-linux-x86_64.tar.gz mailstream-linux-aarch64.tar.gz --prerelease --target "$GITHUB_SHA" \
+          gh release create "$TAG" Mailstream.dmg Mailstream-NSH-windows-x86_64.zip mailstream-nsh-arm64-release.apk mailstream-linux-x86_64.tar.gz mailstream-linux-aarch64.tar.gz --prerelease --target "$GITHUB_SHA" \
             --title "Nightly ($SHORT)" --notes "$NOTES"

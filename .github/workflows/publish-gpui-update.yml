@@ -1,28 +1,8 @@
-name: Publish signed GPUI update
+name: Publish signed GPUI update (manual)
 
-# Every push to main that changes the GPUI app or the engine it links builds, signs and
-# publishes a Sparkle update of Mailstream GPUI (MS-219) to the `updates` release, beside
-# Mailstream Flutter's (paused since MS-300) but with its own feed, appcast-gpui.xml
-# (GPUI/README.md). Same environment, keys and checks as publish-update.yml.
+# Automatic GPUI CI releases were removed in MS-519 (NSH is the primary front end).
+# Run by hand (workflow_dispatch) if a signed Sparkle update of Mailstream GPUI is needed.
 on:
-  push:
-    branches: [main]
-    paths:
-      - GPUI/**
-      - Engine/**
-      - FFI/**
-      - Cargo.toml
-      - Cargo.lock
-      - scripts/gpui-bundle.sh
-      - scripts/apple-tagger.py
-      - scripts/sign.sh
-      - scripts/release-sign.sh
-      - scripts/ci-publish.sh
-      - scripts/sparkle.sh
-      - scripts/prepare-update.py
-      - scripts/publish-update.py
-      - scripts/verify-update.swift
-      - .github/workflows/publish-gpui-update.yml
   workflow_dispatch:
     inputs:
       channel:

@@ -409,11 +409,9 @@ Finished fixes reach the machine that did them as signed release builds, never D
 batches (MS-159): `/Applications` on the Mac, `~/.local/opt` on Linux (MS-224, below).
 All testing happens before that (MS-176): each code agent checks its own change in the real app,
 and one cheap agent then installs `main`'s tip for every issue waiting and checks only that the
-install worked. Separately, each push to `main` that touches the GPUI app or the engine
-publishes a signed update of GPUI without approval, which its installed copy installs by itself
-(`GPUI/README.md`); the batch install still runs for each issue. Flutter's signed updates are
-paused with it (MS-300): `.github/workflows/publish-update.yml` runs only by hand, and no CI job
-builds Flutter.
+install worked. Automatic GPUI CI releases and signed Sparkle updates were removed in MS-519
+(`.github/workflows/publish-gpui-update.yml` runs only by hand, like Flutter's
+`.github/workflows/publish-update.yml`, paused since MS-300).
 
 The code agent:
 
