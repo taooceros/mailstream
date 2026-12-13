@@ -8,7 +8,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{Graph, IMMUTABLE_IDS};
-use crate::api::{self, ApiError, ErrorBody, Priority, Request};
+use crate::api::{self, ApiError, Priority, Request};
 use crate::backend::{Flag, SentCopy};
 use crate::mime::{self, OutgoingMessage};
 
@@ -38,7 +38,7 @@ impl Graph {
     /// carries in another case stays as it is.
     pub async fn set_tags(&self, ids: &[String], add: &[String], remove: &[String]) -> Result<(), ApiError> {
         let fetches = ids.iter().map(|id| (id.clone(), "GET", "?$select=categories".to_string(), None)).collect();
-        let current = self.send_batch(fetches).await?;
+        let current = self.send_batch(fetches, true).await?;
         let updates: Vec<Change> = ids
             .iter()
             .filter_map(|id| {
@@ -50,7 +50,7 @@ impl Graph {
                 (after != before).then(|| (id.clone(), "PATCH", String::new(), Some(json!({ "categories": after }))))
             })
             .collect();
-        self.send_batch(updates).await?;
+        self.send_batch(updates, false).await?;
         Ok(())
     }
 
@@ -67,13 +67,13 @@ impl Graph {
     /// time (`Api::batch`: throttled or unanswered sub-requests are sent again); any other
     /// failure fails the whole change.
     async fn batch(&self, method: &str, ids: &[String], path: &str, body: Option<Value>) -> Result<(), ApiError> {
-        self.send_batch(ids.iter().map(|id| (id.clone(), method, path.to_string(), body.clone())).collect()).await?;
+        self.send_batch(ids.iter().map(|id| (id.clone(), method, path.to_string(), body.clone())).collect(), false).await?;
         Ok(())
     }
 
     /// `batch` with a method, path and body of its own per message (`(id, method, path, body)`);
     /// answers each message's successful sub-request's body, by message id.
-    async fn send_batch<'a>(&self, items: Vec<Change<'a>>) -> Result<HashMap<String, Value>, ApiError> {
+    async fn send_batch<'a>(&self, items: Vec<Change<'a>>, repeatable: bool) -> Result<HashMap<String, Value>, ApiError> {
         let send = |pending: Vec<(usize, Change<'a>)>| async move {
             let requests: Vec<Value> = pending
                 .into_iter()
@@ -94,17 +94,22 @@ impl Graph {
                 .collect();
             let payload = serde_json::to_vec(&json!({ "requests": requests })).expect("batch encodes");
             let request = Request::post(self.url("$batch", &[]), "application/json", payload).header("Prefer", IMMUTABLE_IDS);
-            let answer: Value = self.api.decode(request, Priority::Interactive, 0).await?;
+            let answer: Value = if repeatable {
+                self.api.decode_idempotent(request, Priority::Interactive, 0).await?
+            } else {
+                self.api.decode(request, Priority::Interactive, 0).await?
+            };
             Ok(api::json_parts(&answer))
         };
         let mut found = HashMap::new();
         self.api
-            .batch(items, 20, "Microsoft Graph", false, send, |(id, ..), part| {
+            .batch(items, 20, "Microsoft Graph", repeatable, send, |(id, ..), part| {
                 if !(200..300).contains(&part.status) {
-                    let message = ErrorBody::parse(&part.body)
-                        .and_then(|body| body.message())
-                        .unwrap_or_else(|| format!("Microsoft Graph answered {}", part.status));
-                    return Err(ApiError::new(part.status, message));
+                    return Err(if part.body.is_empty() {
+                        ApiError::new(part.status, format!("Microsoft Graph answered {}", part.status))
+                    } else {
+                        ApiError::from_body(part.status, &part.body)
+                    });
                 }
                 found.insert(id, serde_json::from_slice(&part.body).unwrap_or(Value::Null));
                 Ok(())
@@ -112,4 +117,5 @@ impl Graph {
             .await?;
         Ok(found)
     }
+
 }

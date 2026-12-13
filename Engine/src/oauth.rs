@@ -536,12 +536,18 @@ impl OAuth {
         }
         let failure = serde_json::from_slice::<Failure>(&data).ok();
         let error = failure.as_ref().and_then(|failure| failure.error.clone());
-        // Microsoft appends trace and correlation ids on further lines.
+        // Microsoft appends trace and correlation ids on further lines; strip any HTML error page.
         let description = failure
             .as_ref()
             .and_then(|failure| failure.error_description.as_deref())
-            .and_then(|description| description.lines().find(|line| !line.is_empty()))
-            .map(String::from);
+            .and_then(|description| {
+                if crate::api::is_html_text(description) {
+                    Some(crate::api::summarize_html(description, status))
+                } else {
+                    description.lines().find(|line| !line.trim().is_empty()).map(|line| line.trim().to_string())
+                }
+            });
+
         let host = reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(String::from));
         let message = description
             .or_else(|| error.clone())

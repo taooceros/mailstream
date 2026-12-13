@@ -77,6 +77,16 @@ const PUSH_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Hard upper bound for one mailbox's first-page fetch so a single stalled backend call can
 /// never wedge `refresh_keys` (`is_loading()` / `Polling`) or `mailstream mail list`.
 const FIRST_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Quick retry before showing a "can't connect" banner after a single transient background error
+/// on an already-connected account.
+const TRANSIENT_GRACE_RETRY: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 150 } else { 5_000 });
+/// Initial recovery retry delay once an account has a transient connection problem; doubles up to
+/// `TRANSIENT_RECOVERY_MAX` while in the foreground instead of waiting out `sync.pushPollSeconds`.
+const TRANSIENT_RECOVERY_BASE: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
+const TRANSIENT_RECOVERY_MAX: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 800 } else { 120_000 });
 
 /// RAII guard that ensures `state.passes` is always decremented when a refresh pass exits,
 /// even on panic or cancellation, so `is_loading()` never permanently disables `Polling`.
@@ -142,6 +152,12 @@ struct State {
     /// Why each account's mail could not load (`ApiError::cuts_off`), until it loads again: the
     /// account's own "can't connect", which `status` hands every front end.
     account_problems: HashMap<String, AccountProblem>,
+    /// Accounts that have completed at least one live mail load in this session.
+    ever_loaded: HashSet<String>,
+    /// Consecutive transient failures since the last successful load, per account.
+    transient_failures: HashMap<String, u32>,
+    /// Scheduled foreground recovery retry task per account.
+    retry_tasks: HashMap<String, tokio::task::AbortHandle>,
     /// Accounts whose identity and mailboxes are loading (`connect_account`).
     connecting: HashSet<String>,
     /// Refresh passes running (the Swift engine's `isLoading` while any runs): the `sync` event
@@ -493,7 +509,7 @@ impl Mail {
         let _ = self.cache_loaded.send(true);
         self.contents.peers().wait_startup(std::time::Duration::from_secs(2)).await;
         let held = Self::default_keys(&self.state());
-        self.clone().refresh_keys(held.clone());
+        self.clone().refresh_keys(held.clone(), false);
         self.clone().connect(names, held.into_iter().collect()).await;
         self.sync_gmail_idle_watchers();
     }
@@ -525,7 +541,7 @@ impl Mail {
         };
         self.cache.save_accounts(&accounts);
         self.refresh_account_counts(name);
-        self.refresh_keys(keys);
+        self.refresh_keys(keys, false);
     }
 
     /// The default list changed: front ends list again, the tagger looks at it a moment later
@@ -662,6 +678,11 @@ impl Mail {
                     state.apis.remove(name);
                     state.backends.remove(name);
                     state.account_problems.remove(name);
+                    state.ever_loaded.remove(name);
+                    state.transient_failures.remove(name);
+                    if let Some(handle) = state.retry_tasks.remove(name) {
+                        handle.abort();
+                    }
                     if let Some(handle) = state.idle_tasks.remove(name) {
                         handle.abort();
                     }
@@ -751,7 +772,7 @@ impl Mail {
         Some(self.state().backends.entry(account.to_string()).or_insert(backend).clone())
     }
 
-    async fn load_account(&self, name: &str) {
+    async fn load_account(self: &Arc<Self>, name: &str) {
         let Some(backend) = self.backend(name) else { return };
         let started_at = self.state().overlay.clock();
         let (identity, fresh) = tokio::join!(backend.identity(), backend.mailboxes(false));
@@ -785,7 +806,7 @@ impl Mail {
             Err(error) => {
                 self.report(&error, Some(name));
                 if error.cuts_off() {
-                    self.account_failed(name, &error);
+                    self.account_failed(name, &error, false);
                 }
             }
         }
@@ -820,8 +841,11 @@ impl Mail {
             let fresh = match backend.mailboxes(true).await {
                 Ok(fresh) => fresh,
                 Err(error) => {
-                    if error.cuts_off() {
-                        mail.account_failed(&name, &error);
+                    // Background sidebar count polls only surface genuine auth expiry; transient
+                    // gateway/network hiccups on folder counts never mark a working account
+                    // disconnected (MS-522).
+                    if error.needs_reauth() {
+                        mail.account_failed(&name, &error, true);
                     }
                     return;
                 }
@@ -992,13 +1016,23 @@ impl Mail {
         futures::future::join_all(reads).await;
     }
 
-    /// The default list's mailboxes (plus any non-default mailbox currently viewed via
-    /// `active_keys`) fetched afresh, each account's on its own, and accounts whose mailboxes
-    /// never loaded tried again (`connect_account`).
+    /// Explicit refresh (`refresh` command / Try Again): fetches the default list's mailboxes
+    /// (plus any active non-default mailbox) and reports failures immediately.
     pub fn refresh(self: Arc<Self>) {
+        self.refresh_with_mode(false);
+    }
+
+    /// Automatic background refresh (periodic polling, push reconnect, network change): tolerates
+    /// a single transient gateway/network hiccup on an already-connected account by scheduling a
+    /// quick retry before showing a "can't connect" banner (MS-522).
+    pub fn refresh_background(self: Arc<Self>) {
+        self.refresh_with_mode(true);
+    }
+
+    fn refresh_with_mode(self: Arc<Self>, background: bool) {
         let (keys, unloaded) = {
             let mut state = self.state();
-            if state.problem.take().is_some() {
+            if !background && state.problem.take().is_some() {
                 self.events.emit_soon("problems");
             }
             let unloaded: Vec<String> = state
@@ -1022,12 +1056,12 @@ impl Mail {
                 mail.connect_account(name, &none).await;
             });
         }
-        self.refresh_keys(keys);
+        self.refresh_keys(keys, background);
     }
 
     /// One refresh pass: `keys`' first pages fetched afresh, after reading those not loaded yet
     /// from mail.db. `is_loading` holds while any pass runs.
-    fn refresh_keys(self: Arc<Self>, keys: Vec<MailboxKey>) {
+    fn refresh_keys(self: Arc<Self>, keys: Vec<MailboxKey>, background: bool) {
         if keys.is_empty() {
             return;
         }
@@ -1041,7 +1075,7 @@ impl Mail {
         tokio::spawn(async move {
             let mut guard = PassGuard { mail: self.clone(), completed: false };
             self.load_cached_listings(&keys).await;
-            self.fetch_first_pages(&keys).await;
+            self.fetch_first_pages(&keys, background).await;
             guard.completed = true;
         });
     }
@@ -1267,7 +1301,7 @@ impl Mail {
             keys
         };
         self.refresh_account_counts(account.to_string());
-        self.fetch_first_pages(&keys).await;
+        self.fetch_first_pages(&keys, true).await;
         true
     }
 
@@ -1277,7 +1311,7 @@ impl Mail {
     /// (`account_loaded`). A key's page is taken in only if no later request for it was made, so a
     /// slow older pass never overwrites a newer one; its answer still tells whether the account
     /// connects.
-    async fn fetch_first_pages(self: &Arc<Self>, keys: &[MailboxKey]) -> HashMap<MailboxKey, ApiError> {
+    async fn fetch_first_pages(self: &Arc<Self>, keys: &[MailboxKey], background: bool) -> HashMap<MailboxKey, ApiError> {
         let mut tickets = HashMap::new();
         let started_at = {
             let mut state = self.state();
@@ -1373,9 +1407,14 @@ impl Mail {
             if let Err(error) = result {
                 self.report(&error, Some(&key.account));
                 // Said at once: the account's other pages may wait out their own timeouts.
+                // Count at most one transient failure per account per pass so an account with
+                // multiple mailboxes in `keys` still gets its single-pass grace retry.
                 if error.cuts_off() {
+                    let already_failed = tally.1;
                     tally.1 = true;
-                    self.account_failed(&key.account, &error);
+                    if !already_failed || error.needs_reauth() {
+                        self.account_failed(&key.account, &error, background);
+                    }
                 }
                 failures.insert(key.clone(), error);
             }
@@ -1699,7 +1738,7 @@ impl Mail {
                     drop(state);
                     self.report(&error, Some(&key.account));
                     if error.cuts_off() {
-                        self.account_failed(&key.account, &error);
+                        self.account_failed(&key.account, &error, false);
                     }
                     failures.insert(key, error);
                 }
@@ -1750,7 +1789,7 @@ impl Mail {
                     Err(error) => {
                         self.report(&error, Some(&key.account));
                         if error.cuts_off() {
-                            self.account_failed(&key.account, &error);
+                            self.account_failed(&key.account, &error, false);
                         }
                         failures.insert(key, error);
                     }
@@ -1827,7 +1866,7 @@ impl Mail {
         let all: Vec<MailboxKey> = keys.iter().chain(&context).cloned().collect();
         self.load_cached_listings(&all).await;
         if cursor.is_none() && !cached {
-            let failed = self.fetch_first_pages(&all).await;
+            let failed = self.fetch_first_pages(&all, false).await;
             let state = self.state();
             for key in keys {
                 if let Some(error) = failed.get(key) {
@@ -2495,21 +2534,127 @@ impl Mail {
 
     /// `account` can't get its mail (`ApiError::cuts_off`): `status` says so for it alone until
     /// its mail loads again; `problems` announces the change.
-    fn account_failed(&self, account: &str, error: &ApiError) {
-        let mut state = self.state();
-        if !state.accounts.iter().any(|known| known.name == account) {
-            return;
-        }
-        let next = AccountProblem { message: error.message.clone(), needs_reauth: error.needs_reauth() };
-        if state.account_problems.insert(account.into(), next.clone()).as_ref() != Some(&next) {
-            drop(state);
+    ///
+    /// Genuine auth failures (`needs_reauth`) and non-transient errors report immediately. A single
+    /// transient failure during a `background` refresh on an already-connected account schedules a
+    /// quick retry (`TRANSIENT_GRACE_RETRY`) without flipping the account to "can't connect"; if
+    /// the retry also fails (or on explicit refresh / startup), the problem is surfaced and
+    /// foreground recovery retries continue with bounded backoff so the account self-heals without
+    /// waiting out `sync.pushPollSeconds` (MS-522).
+    fn account_failed(self: &Arc<Self>, account: &str, error: &ApiError, background: bool) {
+        let (emit, schedule_delay) = {
+            let mut state = self.state();
+            if !state.accounts.iter().any(|known| known.name == account) {
+                return;
+            }
+            if error.needs_reauth() || !error.is_transient() {
+                state.transient_failures.remove(account);
+                if let Some(handle) = state.retry_tasks.remove(account) {
+                    handle.abort();
+                }
+                let next = AccountProblem { message: error.message.clone(), needs_reauth: error.needs_reauth() };
+                let changed = state.account_problems.insert(account.into(), next.clone()).as_ref() != Some(&next);
+                (changed, None)
+            } else {
+                let count = state.transient_failures.entry(account.into()).or_insert(0);
+                *count = count.saturating_add(1);
+                let count = *count;
+                let suppress = background
+                    && count == 1
+                    && state.ever_loaded.contains(account)
+                    && !state.account_problems.contains_key(account);
+                let changed = if suppress {
+                    false
+                } else {
+                    let next = AccountProblem { message: error.message.clone(), needs_reauth: false };
+                    state.account_problems.insert(account.into(), next.clone()).as_ref() != Some(&next)
+                };
+                let delay = if state.retry_tasks.contains_key(account) {
+                    None
+                } else if suppress {
+                    Some(TRANSIENT_GRACE_RETRY)
+                } else {
+                    let shift = count.saturating_sub(if background { 2 } else { 1 }).min(4);
+                    let base_ms = TRANSIENT_RECOVERY_BASE.as_millis() as u64;
+                    let max_ms = TRANSIENT_RECOVERY_MAX.as_millis() as u64;
+                    Some(std::time::Duration::from_millis((base_ms << shift).min(max_ms)))
+                };
+                (changed, delay)
+            }
+        };
+        if emit {
             self.events.emit_soon("problems");
+        }
+        if let Some(delay) = schedule_delay {
+            self.schedule_transient_retry(account, delay);
         }
     }
 
-    /// `account`'s mail loaded: its problem, if it had one, goes.
+    /// Schedules one foreground-only retry for `account` after `delay`.
+    fn schedule_transient_retry(self: &Arc<Self>, account: &str, delay: std::time::Duration) {
+        let weak = Arc::downgrade(self);
+        let name = account.to_string();
+        let mut fg = self.foreground.clone();
+        let handle = tokio::spawn(async move {
+            if !crate::polling::wait_foreground(&mut fg).await {
+                return;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                res = fg.changed() => {
+                    if res.is_err() || !*fg.borrow() {
+                        if let Some(mail) = weak.upgrade() {
+                            mail.state().retry_tasks.remove(&name);
+                        }
+                        return;
+                    }
+                }
+            }
+            let Some(mail) = weak.upgrade() else { return };
+            let (still_present, needs_connect, already_connecting) = {
+                let mut state = mail.state();
+                state.retry_tasks.remove(&name);
+                let still_present = state.accounts.iter().any(|known| known.name == name);
+                let needs_connect = state.mailboxes.get(&name).is_none_or(Vec::is_empty);
+                let already_connecting = state.connecting.contains(&name);
+                (still_present, needs_connect, already_connecting)
+            };
+            if !still_present || already_connecting {
+                return;
+            }
+            if needs_connect {
+                let none = HashSet::new();
+                mail.connect_account(name, &none).await;
+            } else {
+                mail.refresh_account_now(&name).await;
+            }
+        })
+        .abort_handle();
+        let mut state = self.state();
+        if state.accounts.iter().any(|known| known.name == account) && !state.retry_tasks.contains_key(account) {
+            state.retry_tasks.insert(account.to_string(), handle);
+        } else {
+            handle.abort();
+        }
+    }
+
+    /// `account`'s mail loaded: its problem and transient failure state clear.
     fn account_loaded(&self, account: &str) {
-        if self.state().account_problems.remove(account).is_some() {
+        let cleared = {
+            let mut state = self.state();
+            state.ever_loaded.insert(account.to_string());
+            state.transient_failures.remove(account);
+            if let Some(handle) = state.retry_tasks.remove(account) {
+                handle.abort();
+            }
+            let mut cleared = state.account_problems.remove(account).is_some();
+            if state.problem.as_deref().is_some_and(|msg| msg.starts_with(account)) {
+                state.problem = None;
+                cleared = true;
+            }
+            cleared
+        };
+        if cleared {
             self.events.emit_soon("problems");
         }
     }
@@ -2522,11 +2667,16 @@ impl Mail {
             if !state.accounts.iter().any(|known| known.name == account) {
                 return;
             }
+            state.transient_failures.remove(account);
+            if let Some(handle) = state.retry_tasks.remove(account) {
+                handle.abort();
+            }
             let mut cleared = state.account_problems.remove(account).is_some();
             if state.problem.as_deref().is_some_and(|msg| msg.starts_with(account)) {
                 state.problem = None;
                 cleared = true;
             }
+
             let needs_connect = state.mailboxes.get(account).is_none_or(Vec::is_empty);
             let already_connecting = state.connecting.contains(account);
             (cleared, needs_connect, already_connecting)

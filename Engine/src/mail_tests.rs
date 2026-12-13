@@ -2210,3 +2210,124 @@ fn gmail_imap_idle_silently_backs_off_when_imap_disabled() {
     drop(engine);
     cleanup(&config);
 }
+
+#[test]
+fn outlook_html_errors_are_summarized_and_transient_hiccups_do_not_falsely_disconnect() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Ok,
+        Html502,
+        Html503CountsOnly,
+        Html502Once,
+        Auth401,
+    }
+    let mode = Arc::new(Mutex::new(Mode::Html502));
+    let mode_for_server = mode.clone();
+    let html_502_once_remaining = Arc::new(AtomicUsize::new(0));
+    let once_for_server = html_502_once_remaining.clone();
+    let tokens = AtomicUsize::new(0);
+    let server = FakeServer::start(move |request| {
+        if request.path == "/token" {
+            if *mode_for_server.lock().unwrap() == Mode::Auth401 {
+                return Reply::status(
+                    400,
+                    json!({ "error": "invalid_grant", "error_description": "Token has been expired or revoked." }),
+                );
+            }
+            return token_reply(&tokens);
+        }
+        let current = *mode_for_server.lock().unwrap();
+        let html_502 = "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>";
+        let html_503 = "<!DOCTYPE html><html><head><title>Service Unavailable</title></head><body><h2>Service Unavailable</h2></body></html>";
+        match current {
+            Mode::Html502 => {
+                return Reply::bytes(502, html_502.as_bytes().to_vec()).header("Content-Type", "text/html; charset=utf-8");
+            }
+            Mode::Html503CountsOnly if request.path.contains("/mailFolders") && !request.path.contains("/messages") => {
+                return Reply::bytes(503, html_503.as_bytes().to_vec()).header("Content-Type", "text/html");
+            }
+            Mode::Html502Once if request.path.contains("/messages") => {
+                if once_for_server.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    return Reply::bytes(502, html_502.as_bytes().to_vec()).header("Content-Type", "text/html");
+                }
+            }
+            Mode::Auth401 => {
+                return Reply::status(401, json!({ "error": { "message": "InvalidAuthenticationToken" } }));
+            }
+            _ => {}
+        }
+        graph_reply(request)
+    });
+
+    let (engine, config) = engine_for(&server, &[("codex@outlook.com", "microsoft")]);
+
+    // 1. Startup HTML 502 is summarized cleanly (zero raw HTML markup) and never sets needsReauth.
+    wait_until("clean HTML 502 problem on startup", || {
+        let status = call(&engine, "status", json!({})).unwrap();
+        let line = &status["accounts"][0];
+        line["problem"] == json!("502 Bad Gateway") && line["needsReauth"] == json!(false)
+    });
+
+    // 2. Once Outlook recovers, foreground recovery retry heals the account automatically without
+    //    requiring a manual `refresh`.
+    *mode.lock().unwrap() = Mode::Ok;
+    wait_until("automatic recovery after transient HTML 502", || {
+        account_status(&engine, "codex@outlook.com") == (true, Value::Null)
+            && held(&engine, 25).contains(&"codex@outlook.com|g1@outlook".to_string())
+    });
+
+    // 3. Background folder-count refresh hitting an HTML 503 never flips a connected account to
+    //    "can't connect".
+    *mode.lock().unwrap() = Mode::Html503CountsOnly;
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.refresh_counts();
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(account_status(&engine, "codex@outlook.com"), (true, Value::Null));
+
+    // 4. A single transient HTML 502 during an automatic background refresh (covering all 4
+    //    attempts of the first pass, then recovering before the quick grace retry) does NOT show
+    //    a false "can't connect" banner.
+    html_502_once_remaining.store(4, Ordering::SeqCst);
+    *mode.lock().unwrap() = Mode::Html502Once;
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("grace retry succeeds after transient blip", || html_502_once_remaining.load(Ordering::SeqCst) == 0);
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(account_status(&engine, "codex@outlook.com"), (true, Value::Null));
+
+    // 5. A sustained HTML 502 across the grace retry DOES surface the clean summary (never HTML),
+    //    and auto-recovers once the server returns to normal.
+    *mode.lock().unwrap() = Mode::Html502;
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("sustained HTML 502 surfaces clean problem", || {
+        let status = call(&engine, "status", json!({})).unwrap();
+        let line = &status["accounts"][0];
+        line["problem"] == json!("502 Bad Gateway") && line["needsReauth"] == json!(false)
+    });
+    *mode.lock().unwrap() = Mode::Ok;
+    wait_until("auto-recovers from sustained HTML 502", || {
+        account_status(&engine, "codex@outlook.com") == (true, Value::Null)
+    });
+
+    // 6. Genuine auth failure on a background refresh still flags needsReauth immediately.
+    *mode.lock().unwrap() = Mode::Auth401;
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("genuine auth expiry flags needsReauth immediately", || {
+        let status = call(&engine, "status", json!({})).unwrap();
+        let line = &status["accounts"][0];
+        line["needsReauth"] == json!(true)
+    });
+
+    drop(engine);
+    cleanup(&config);
+}

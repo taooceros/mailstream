@@ -15,11 +15,44 @@ nonisolated struct APIError: LocalizedError, Sendable {
         self.message = message
     }
 
-    /// A refusal from the error answer `body`: its message, else the start of the body.
+    /// A refusal from the error answer `body`: its message, else a clean summary (never raw HTML).
     init(status: Int, body: Data) {
-        let text = String(decoding: body.prefix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         self.status = status
-        message = Body(body)?.message ?? (text.isEmpty ? "The server answered \(status)" : text)
+        let candidate = Body(body)?.message ?? String(decoding: body.prefix(65_536), as: UTF8.self)
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Self.looksLikeHTML(trimmed) {
+            message = Self.summarizeHTML(trimmed, status: status)
+        } else {
+            let collapsed = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if collapsed.isEmpty {
+                message = "The server answered \(status)"
+            } else if collapsed.count > 200 {
+                message = String(collapsed.prefix(200)) + "…"
+            } else {
+                message = collapsed
+            }
+        }
+    }
+
+    private static func looksLikeHTML(_ text: String) -> Bool {
+        guard text.contains("<") else { return false }
+        let lower = text.prefix(512).lowercased()
+        let prefixes = ["<!doctype", "<html", "<head", "<body", "<title", "<meta", "<style", "<script", "<h1", "<h2", "<div", "<p>", "<p ", "<?xml"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        let markers = ["<!doctype html", "<html", "</html>", "</head>", "</body>", "</title>"]
+        return markers.contains(where: { lower.contains($0) })
+    }
+
+    private static func summarizeHTML(_ html: String, status: Int) -> String {
+        let title = html.range(of: #"(?is)<title[^>]*>(.*?)</title>"#, options: .regularExpression)
+            .map { String(html[$0]).replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression) }
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
+        if let title {
+            if title.hasPrefix("\(status)") { return title }
+            return "The server answered \(status) (\(title))"
+        }
+        return "The server answered \(status)"
     }
 
     /// An answer that came back but does not say what it should; the request itself succeeded.

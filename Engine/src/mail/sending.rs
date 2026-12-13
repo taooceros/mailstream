@@ -964,7 +964,8 @@ impl Mail {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             mail.refresh_counts();
             let keys: Vec<_> = Self::default_keys(&mail.state()).into_iter().filter(|key| key.account == account).collect();
-            mail.fetch_first_pages(&keys).await;
+            mail.fetch_first_pages(&keys, true).await;
+
         });
         Ok(())
     }

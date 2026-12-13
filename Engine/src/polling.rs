@@ -51,12 +51,12 @@ impl Polling {
                 &polling.reschedule,
                 || {
                     if !polling.mail.is_loading() {
-                        polling.mail.clone().refresh();
+                        polling.mail.clone().refresh_background();
                     }
                 },
                 || {
                     if polling.mail.is_connected() && !polling.mail.is_loading() {
-                        polling.mail.clone().refresh();
+                        polling.mail.clone().refresh_background();
                     }
                 },
             )
@@ -100,7 +100,7 @@ impl Polling {
                 polling.reschedule.notify_one();
                 if connected && *polling.foreground.borrow() && polling.mail.is_connected() {
                     if !polling.mail.is_loading() {
-                        polling.mail.clone().refresh();
+                        polling.mail.clone().refresh_background();
                     }
                     polling.mail.refresh_counts();
                 }
@@ -119,7 +119,7 @@ impl Polling {
             return;
         }
         if !self.mail.is_loading() {
-            self.mail.clone().refresh();
+            self.mail.clone().refresh_background();
         }
         self.mail.refresh_counts();
     }

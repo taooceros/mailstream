@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use regex::Regex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, Semaphore};
@@ -30,21 +31,47 @@ pub enum Priority {
 pub struct ApiError {
     pub status: u16,
     pub message: String,
+    /// True when the refusal came from an HTML error page (gateway, WAF, reverse proxy, IIS/Front
+    /// Door, Cloudflare) rather than a structured provider API response.
+    html: bool,
 }
 
 impl ApiError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        Self { status, message: message.into(), html: false }
     }
 
-    /// A refusal from the error answer `body`: its message, else the start of the body.
+    /// A refusal from the error answer `body`: its structured provider message, or a clean
+    /// single-line summary when the server returned an HTML error page or plain text.
     pub fn from_body(status: u16, body: &[u8]) -> Self {
-        let message = ErrorBody::parse(body).and_then(|body| body.message()).unwrap_or_else(|| {
-            let head = &body[..body.len().min(300)];
-            let text = String::from_utf8_lossy(head).trim().to_string();
-            if text.is_empty() { format!("The server answered {status}") } else { text }
-        });
-        Self { status, message }
+        Self::from_response(status, None, body)
+    }
+
+    /// Like [`Self::from_body`], also honoring the response's `Content-Type` header so HTML error
+    /// pages are never dumped raw into UI banners.
+    pub fn from_response(status: u16, content_type: Option<&str>, body: &[u8]) -> Self {
+        let content_type_html = is_html_content_type(content_type);
+        if let Some(parsed) = ErrorBody::parse(body) {
+            if let Some(raw) = parsed.message() {
+                if is_html_text(&raw) {
+                    return Self { status, message: summarize_html(&raw, status), html: true };
+                }
+                return Self { status, message: sanitize_plain(&raw, status), html: false };
+            }
+            if let Some(code) = parsed.code() {
+                return Self { status, message: format!("The server answered {status} ({code})"), html: false };
+            }
+        }
+        let raw = if let Ok(unquoted) = serde_json::from_slice::<String>(body) {
+            unquoted
+        } else {
+            let capped = &body[..body.len().min(MAX_ERROR_SCAN_BYTES)];
+            String::from_utf8_lossy(capped).into_owned()
+        };
+        if content_type_html || is_html_text(&raw) {
+            return Self { status, message: summarize_html(&raw, status), html: true };
+        }
+        Self { status, message: sanitize_plain(&raw, status), html: false }
     }
 
     /// An answer that came back but does not say what it should; the request itself succeeded.
@@ -56,6 +83,23 @@ impl ApiError {
         Self::malformed(format!("Unexpected answer from {host}: {error}"))
     }
 
+    /// A 2xx response that returned HTML instead of JSON (e.g. a gateway error page or captive
+    /// portal).
+    pub fn unexpected_html(host: &str, status: u16, body: &[u8]) -> Self {
+        let capped = &body[..body.len().min(MAX_ERROR_SCAN_BYTES)];
+        let text = String::from_utf8_lossy(capped);
+        let message = match extract_html_summary(&text) {
+            Some(summary) => format!("Unexpected HTML response from {host}: {summary}"),
+            None => format!("Unexpected HTML response from {host}"),
+        };
+        Self { status, message, html: true }
+    }
+
+    /// True when this error came from an HTML page rather than a structured provider API reply.
+    pub fn is_html(&self) -> bool {
+        self.html
+    }
+
     /// The account can't get its mail at all, rather than one request being refused: no answer
     /// (timed out, no connection), the provider failing or limiting it, or its sign-in refused.
     /// A 400 or 404 (a stale cursor, a folder gone) concerns that request alone.
@@ -64,10 +108,173 @@ impl ApiError {
     }
 
     /// The provider refused the account's credentials (expired/revoked refresh token or 401 after
-    /// refresh): retrying without signing in again will keep failing.
+    /// refresh): retrying without signing in again will keep failing. An HTML 401 page from a
+    /// proxy/gateway is treated as transient rather than revoked OAuth credentials.
     pub fn needs_reauth(&self) -> bool {
-        self.status == 401
+        self.status == 401 && !self.html
     }
+
+    /// A temporary transport, gateway, rate-limit, or server failure that may clear on its own
+    /// without user re-authentication.
+    pub fn is_transient(&self) -> bool {
+        matches!(self.status, 0 | 429 | 500..=599) || (self.html && matches!(self.status, 401 | 403))
+    }
+}
+
+/// Cap on bytes inspected when summarizing an error body (large enough to reach `<title>` /
+/// `<h1>` past inline `<style>` blocks on Azure Front Door / Cloudflare / IIS pages).
+const MAX_ERROR_SCAN_BYTES: usize = 65_536;
+const MAX_ERROR_CHARS: usize = 200;
+const MAX_HTML_SUMMARY_CHARS: usize = 120;
+
+static HTML_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
+static HTML_HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<h[12][^>]*>(.*?)</h[12]>").unwrap());
+static HTML_TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+
+pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else { return false };
+    let mime = ct.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+pub(crate) fn is_html_text(text: &str) -> bool {
+    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    if !trimmed.contains('<') {
+        return false;
+    }
+    let lower: String = trimmed.chars().take(512).flat_map(char::to_lowercase).collect();
+    if [
+        "<!doctype html",
+        "<!doctype ",
+        "<html",
+        "<head",
+        "<body",
+        "<title",
+        "<meta",
+        "<style",
+        "<script",
+        "<center",
+        "<h1",
+        "<h2",
+        "<div",
+        "<p>",
+        "<p ",
+        "<?xml",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    ["<!doctype html", "<html", "</html>", "</head>", "</body>", "</title>"].iter().any(|marker| lower.contains(marker))
+}
+
+fn collapse_and_cap(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut last_was_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !last_was_space {
+                if count >= max_chars {
+                    out.push('…');
+                    return out;
+                }
+                out.push(' ');
+                count += 1;
+                last_was_space = true;
+            }
+        } else {
+            if count >= max_chars {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+            last_was_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn clean_html_fragment(fragment: &str) -> String {
+    let without_tags = HTML_TAGS.replace_all(fragment, " ");
+    let decoded = crate::text::decode_entities(&without_tags);
+    collapse_and_cap(&decoded, MAX_HTML_SUMMARY_CHARS)
+}
+
+fn is_generic_html_title(title: &str) -> bool {
+    matches!(
+        title.to_ascii_lowercase().as_str(),
+        "error"
+            | "http error"
+            | "runtime error"
+            | "server error"
+            | "untitled"
+            | "microsoft"
+            | "outlook"
+            | "azure"
+            | "iis"
+            | "iis windows server"
+    )
+}
+
+fn extract_html_summary(html: &str) -> Option<String> {
+    let title = HTML_TITLE
+        .captures(html)
+        .and_then(|cap| cap.get(1))
+        .map(|m| clean_html_fragment(m.as_str()))
+        .filter(|s| !s.is_empty());
+    if let Some(t) = title.as_deref()
+        && !is_generic_html_title(t)
+    {
+        return Some(t.to_string());
+    }
+    for cap in HTML_HEADING.captures_iter(html) {
+        if let Some(m) = cap.get(1) {
+            let heading = clean_html_fragment(m.as_str());
+            if !heading.is_empty() && !is_generic_html_title(&heading) {
+                return Some(heading);
+            }
+        }
+    }
+    let visible = collapse_and_cap(&crate::text::strip_html(html), MAX_HTML_SUMMARY_CHARS);
+    if !visible.is_empty() {
+        return Some(visible);
+    }
+    title
+}
+
+pub(crate) fn summarize_html(html: &str, status: u16) -> String {
+    let reason = reqwest::StatusCode::from_u16(status).ok().and_then(|code| code.canonical_reason());
+    match extract_html_summary(html) {
+        Some(summary) if status > 0 => {
+            let code_str = status.to_string();
+            if summary.starts_with(&code_str) {
+                summary
+            } else if reason.is_some_and(|r| summary.eq_ignore_ascii_case(r)) {
+                format!("{status} {summary}")
+            } else {
+                format!("The server answered {status} ({summary})")
+            }
+        }
+        Some(summary) => summary,
+        None => match reason {
+            Some(reason) => format!("The server answered {status} {reason}"),
+            None => format!("The server answered {status}"),
+        },
+    }
+}
+
+fn sanitize_plain(raw: &str, status: u16) -> String {
+    let text = collapse_and_cap(raw, MAX_ERROR_CHARS);
+    if text.is_empty() { format!("The server answered {status}") } else { text }
 }
 
 
@@ -97,6 +304,8 @@ pub struct ErrorBody {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct ErrorDetail {
+    #[serde(default)]
+    code: Option<serde_json::Value>,
     message: Option<String>,
     status: Option<String>,
     errors: Option<Vec<ErrorReason>>,
@@ -113,7 +322,12 @@ impl ErrorBody {
     }
 
     pub fn message(&self) -> Option<String> {
-        self.error.as_ref()?.message.clone().filter(|message| !message.is_empty())
+        self.error.as_ref()?.message.clone().filter(|message| !message.trim().is_empty())
+    }
+
+    pub fn code(&self) -> Option<String> {
+        let code = self.error.as_ref()?.code.as_ref()?.as_str()?.trim();
+        (!code.is_empty() && !code.eq_ignore_ascii_case("UnknownError")).then(|| code.to_string())
     }
 
     /// Google refuses over-quota requests with 403 and one of these reasons; nothing ran.
@@ -364,9 +578,37 @@ impl Api {
         priority: Priority,
         cost: u32,
     ) -> Result<T, ApiError> {
+        self.decode_with(request, priority, None, cost).await
+    }
+
+    /// Like [`Self::decode`], marking the request repeatable on 5xx / connect drops (e.g. a
+    /// read-only Graph `POST $batch`).
+    pub async fn decode_idempotent<T: DeserializeOwned>(
+        &self,
+        request: Request,
+        priority: Priority,
+        cost: u32,
+    ) -> Result<T, ApiError> {
+        self.decode_with(request, priority, Some(true), cost).await
+    }
+
+    async fn decode_with<T: DeserializeOwned>(
+        &self,
+        request: Request,
+        priority: Priority,
+        idempotent: Option<bool>,
+        cost: u32,
+    ) -> Result<T, ApiError> {
         let host = request.host();
-        let response = self.send(request, priority, None, cost).await?;
-        serde_json::from_slice(&response.body).map_err(|error| ApiError::unexpected_answer(&host, error))
+        let response = self.send(request, priority, idempotent, cost).await?;
+        serde_json::from_slice(&response.body).map_err(|error| {
+            let head = &response.body[..response.body.len().min(1024)];
+            if is_html_content_type(response.content_type.as_deref()) || is_html_text(&String::from_utf8_lossy(head)) {
+                ApiError::unexpected_html(&host, response.status, &response.body)
+            } else {
+                ApiError::unexpected_answer(&host, error)
+            }
+        })
     }
 
     /// Sends `request`; any status outside 200–299 fails. `idempotent` defaults to every
@@ -426,7 +668,7 @@ impl Api {
                     let again = (kind == Some(Retry::Throttled) && attempt < RATE_LIMIT_ATTEMPTS)
                         || (kind == Some(Retry::ServerError) && repeatable && attempt < 4);
                     if !again {
-                        return Err(ApiError::from_body(status, &body));
+                        return Err(ApiError::from_response(status, content_type.as_deref(), &body));
                     }
                     // A server error is no sign of load: the budget keeps spending.
                     self.pause(attempt, retry_after, kind == Some(Retry::Throttled)).await;
@@ -657,7 +899,12 @@ pub fn json_parts(answer: &serde_json::Value) -> Vec<Part> {
                 let (_, value) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))?;
                 value.as_str()?.trim().parse::<f64>().ok()
             });
-            let body = if item["body"].is_null() { Vec::new() } else { serde_json::to_vec(&item["body"]).expect("JSON encodes") };
+            let body = match &item["body"] {
+                serde_json::Value::Null => Vec::new(),
+                serde_json::Value::String(text) => text.as_bytes().to_vec(),
+                other => serde_json::to_vec(other).expect("JSON encodes"),
+            };
+
             Some(Part { number, status: item["status"].as_u64().unwrap_or(0) as u16, retry_after, body })
         })
         .collect()
@@ -679,6 +926,98 @@ mod tests {
         assert_eq!(form_encoded([("$select", "id,name"), ("q", "from:a b")]), "$select=id%2Cname&q=from%3Aa%20b");
         assert_eq!(form_encoded([("scope", "openid https://x/y"), ("a", "b~c-d.e_f*")]), "scope=openid%20https%3A%2F%2Fx%2Fy&a=b~c-d.e_f%2A");
     }
+
+    #[test]
+    fn summarizes_html_error_pages_and_distinguishes_transient_from_auth() {
+        // 1. Standard nginx / Azure 502 Bad Gateway HTML.
+        let bad_gateway = b"<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body><center><h1>502 Bad Gateway</h1></center></body></html>";
+        let err = ApiError::from_response(502, Some("text/html; charset=utf-8"), bad_gateway);
+        assert_eq!(err.message, "502 Bad Gateway");
+        assert!(err.is_html() && err.is_transient() && !err.needs_reauth());
+
+        // 2. IIS / Exchange Online 503 Service Unavailable HTML.
+        let iis_503 = b"<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\"><HTML><HEAD><TITLE>Service Unavailable</TITLE></HEAD><BODY><h2>Service Unavailable</h2><p>HTTP Error 503.</p></BODY></HTML>";
+        let err = ApiError::from_body(503, iis_503);
+        assert_eq!(err.message, "503 Service Unavailable");
+        assert!(err.is_html() && err.is_transient() && !err.needs_reauth());
+
+        // 3. Azure Front Door 503 with generic <title>Error</title> and real message in <h2>.
+        let front_door = b"<!DOCTYPE html><html><head><title>Error</title><style>body{margin:0;font-family:sans-serif}</style></head><body><h2>Our services aren&#39;t available right now</h2><p>Ref A: 1234</p></body></html>";
+        let err = ApiError::from_body(503, front_door);
+        assert_eq!(err.message, "The server answered 503 (Our services aren't available right now)");
+        assert!(err.is_html() && err.is_transient());
+
+        // 4. Cloudflare 403 challenge HTML (inline CSS + JS stripped, never raw HTML).
+        let cf_403 = b"<!DOCTYPE html><html lang=\"en-US\"><head><title>Attention Required! | Cloudflare</title><style>body{background:#fff}</style><script>window._cf=1;</script></head><body><h1>Sorry, you have been blocked</h1></body></html>";
+        let err = ApiError::from_response(403, Some("text/html"), cf_403);
+        assert_eq!(err.message, "The server answered 403 (Attention Required! | Cloudflare)");
+        assert!(err.is_html() && err.is_transient() && !err.needs_reauth());
+
+        // 5. Cloudflare 520 HTML error page.
+        let cf_520 = b"<!DOCTYPE html><html><head><title>graph.microsoft.com | 520: Web server is returning an unknown error</title></head><body></body></html>";
+        let err = ApiError::from_body(520, cf_520);
+        assert_eq!(err.message, "The server answered 520 (graph.microsoft.com | 520: Web server is returning an unknown error)");
+        assert!(err.is_html() && err.is_transient());
+
+        // 6. Microsoft Graph JSON error wrapping an HTML error page inside error.message.
+        let wrapped = serde_json::json!({
+            "error": {
+                "code": "UnknownError",
+                "message": "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>"
+            }
+        });
+        let err = ApiError::from_response(502, Some("application/json"), &serde_json::to_vec(&wrapped).unwrap());
+        assert_eq!(err.message, "502 Bad Gateway");
+        assert!(err.is_html() && err.is_transient());
+
+        // 7. HTML 401 from an intermediate gateway is transient and does NOT mark credentials revoked,
+        //    whereas a structured JSON 401 or empty 401 DOES require re-authentication.
+        let html_401 = b"<!DOCTYPE html><html><head><title>401 Unauthorized</title></head><body></body></html>";
+        let gateway_401 = ApiError::from_response(401, Some("text/html"), html_401);
+        assert_eq!(gateway_401.message, "401 Unauthorized");
+        assert!(gateway_401.is_html() && gateway_401.is_transient() && !gateway_401.needs_reauth());
+
+        let json_401 = ApiError::from_body(401, br#"{"error":{"message":"InvalidAuthenticationToken"}}"#);
+        assert_eq!(json_401.message, "InvalidAuthenticationToken");
+        assert!(!json_401.is_html() && !json_401.is_transient() && json_401.needs_reauth());
+
+        let empty_401 = ApiError::from_body(401, b"");
+        assert!(!empty_401.is_html() && empty_401.needs_reauth());
+
+        // 8. Script/style-only HTML falls back to HTTP status reason without leaking tags.
+        let empty_html = b"<html><head><style>.a{color:red}</style></head><body><script>x=1</script></body></html>";
+        let err = ApiError::from_response(504, Some("text/html"), empty_html);
+        assert_eq!(err.message, "The server answered 504 Gateway Timeout");
+        assert!(!err.message.contains('<'));
+
+        // 9. Graph $batch string HTML sub-response body is unwrapped cleanly.
+        let batch_answer = serde_json::json!({
+            "responses": [{ "id": "1", "status": 503, "body": "<html><head><title>503 Service Unavailable</title></head></html>" }]
+        });
+        let parts = json_parts(&batch_answer);
+        let err = ApiError::from_body(parts[0].status, &parts[0].body);
+        assert_eq!(err.message, "503 Service Unavailable");
+        assert!(err.is_html() && err.is_transient());
+
+        // 10. Unexpected 200 HTML response (e.g. captive portal) is summarized cleanly.
+        let portal = b"<!DOCTYPE html><html><head><title>Sign in to Wi-Fi</title></head><body>Login</body></html>";
+        let err = ApiError::unexpected_html("graph.microsoft.com", 200, portal);
+        assert_eq!(err.message, "Unexpected HTML response from graph.microsoft.com: Sign in to Wi-Fi");
+        assert!(err.is_html());
+
+        // 11. Multi-byte UTF-8 plain text is collapsed & capped on char boundaries; angle-bracketed
+        //     addresses in plain text are not misclassified as HTML.
+        let addr_err = ApiError::from_body(400, b"Unknown sender <alice@example.com>\nplease check");
+        assert_eq!(addr_err.message, "Unknown sender <alice@example.com> please check");
+        assert!(!addr_err.is_html());
+
+        let long_zh = "网络网关错误".repeat(50);
+        let capped = ApiError::from_body(500, long_zh.as_bytes());
+        assert!(capped.message.ends_with('…'));
+        assert!(!capped.message.contains('\u{FFFD}'));
+        assert_eq!(capped.message.chars().count(), MAX_ERROR_CHARS + 1);
+    }
+
 
     #[test]
     fn reads_google_and_graph_listings() {

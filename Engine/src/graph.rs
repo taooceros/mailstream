@@ -436,8 +436,9 @@ impl Graph {
                 .collect();
             let payload = serde_json::to_vec(&json!({ "requests": requests })).expect("batch encodes");
             let request = Request::post(self.url("$batch", &[]), "application/json", payload).header("Prefer", IMMUTABLE_IDS);
-            let answer: Value = self.api.decode(request, Priority::Background, 0).await?;
+            let answer: Value = self.api.decode_idempotent(request, Priority::Background, 0).await?;
             Ok(api::json_parts(&answer))
+
         };
         let mut answered = HashSet::new();
         self.api
