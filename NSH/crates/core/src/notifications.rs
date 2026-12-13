@@ -478,7 +478,7 @@ mod macos {
         Some(unsafe { msg_send![class, currentNotificationCenter] })
     }
 
-    fn user_info_string(info: &NSDictionary, key: &str) -> Option<String> {
+    pub(super) fn user_info_string(info: &NSDictionary, key: &str) -> Option<String> {
         let ns_key = NSString::from_str(key);
         // SAFETY: documented NSDictionary lookup by NSString key.
         let val: Option<Retained<AnyObject>> = unsafe { msg_send![info, objectForKey: &*ns_key] };
@@ -501,7 +501,7 @@ mod macos {
         if MainThreadMarker::new().is_some() {
             copy();
         } else {
-            DispatchQueue::main().exec_async(copy);
+            DispatchQueue::main().exec_sync(copy);
         }
     }
 
@@ -772,13 +772,30 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_pasteboard_helper_writes_otp_code_to_isolated_board() {
+    fn macos_pasteboard_and_user_info_helpers_round_trip() {
+        use nsh_platform_macos::objc2::runtime::AnyObject;
         use nsh_platform_macos::objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use nsh_platform_macos::objc2_foundation::{NSDictionary, NSNumber, NSString};
 
         let board = NSPasteboard::pasteboardWithUniqueName();
         assert!(macos::write_pasteboard(&board, "482910"));
         // SAFETY: `NSPasteboardTypeString` is an immutable AppKit constant.
         let read_back = board.stringForType(unsafe { NSPasteboardTypeString });
         assert_eq!(read_back.map(|s| s.to_string()).as_deref(), Some("482910"));
+
+        let key_nsh = NSString::from_str("nsh");
+        let key_tag = NSString::from_str("mailstreamTag");
+        let key_otp = NSString::from_str("otpCode");
+        let val_nsh = NSNumber::new_bool(true);
+        let val_tag = NSString::from_str("mail:conv-otp");
+        let val_otp = NSString::from_str("482910");
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[&*key_nsh, &*key_tag, &*key_otp],
+            &[val_nsh.as_ref(), val_tag.as_ref(), val_otp.as_ref()],
+        );
+        let raw: &NSDictionary = unsafe { &*(&*info as *const _ as *const NSDictionary) };
+        assert_eq!(macos::user_info_string(raw, "mailstreamTag").as_deref(), Some("mail:conv-otp"));
+        assert_eq!(macos::user_info_string(raw, "otpCode").as_deref(), Some("482910"));
+        assert_eq!(macos::user_info_string(raw, "nsh"), None);
     }
 }

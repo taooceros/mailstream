@@ -105,7 +105,7 @@ fn main() -> std::process::ExitCode {
     let mut options = platform::AppOptions {
         title: "Mailstream".to_owned(),
         #[cfg(target_os = "macos")]
-        app_id: "dev.mailstream.MailstreamNSH".to_owned(),
+        app_id: "dev.mailstream.Mailstream".to_owned(),
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         app_id: "dev.mailstream.nsh".to_owned(),
         size: (1240, 800),

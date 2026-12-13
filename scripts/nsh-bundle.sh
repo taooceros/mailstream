@@ -2,9 +2,10 @@
 # Bundles target/release/mailstream-nsh and target/release/mailstream (build them first:
 # cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream)
 # as an unsigned "Mailstream NSH.app" for scripts/install.sh: the Apple Intelligence tagger,
-# the shared Mailstream app icon and an Info.plist with CFBundleIdentifier
-# dev.mailstream.MailstreamNSH. No OAuth clients or push settings: the engine reads those from
-# config.json in the support directory (scripts/app-config.sh).
+# the shared Mailstream app icon and an Info.plist with CFBundleIdentifier dev.mailstream.Mailstream
+# (matching scripts/sign.sh's signing identifier so macOS usernotificationsd allows notifications
+# and the login Keychain item stays shared). No OAuth clients or push settings: the engine reads
+# those from config.json in the support directory (scripts/app-config.sh).
 # Usage: scripts/nsh-bundle.sh [APP]    (default build/Mailstream NSH.app)
 # BUILD_NUMBER (default 1) sets CFBundleVersion.
 set -eu
@@ -41,7 +42,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Mailstream NSH</string>
   <key>CFBundleDisplayName</key><string>Mailstream NSH</string>
   <key>CFBundleExecutable</key><string>mailstream-nsh</string>
-  <key>CFBundleIdentifier</key><string>dev.mailstream.MailstreamNSH</string>
+  <key>CFBundleIdentifier</key><string>dev.mailstream.Mailstream</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>

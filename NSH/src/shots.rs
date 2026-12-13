@@ -139,7 +139,7 @@ fn run_inner(cfg: &ShotsConfig, script_text: &str) -> Result<(), String> {
         mtm,
         AppOptions {
             title: "Mailstream".to_owned(),
-            app_id: "dev.mailstream.MailstreamNSH".to_owned(),
+            app_id: "dev.mailstream.Mailstream".to_owned(),
             size: cfg.size,
             appearance: nsh_appearance,
             background: true,
