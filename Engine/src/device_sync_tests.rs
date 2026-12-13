@@ -1180,6 +1180,101 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
     drop(engine_a);
 }
 
+/// MS-516: a freshly joined device that receives a remote tag over iroh before its server listing
+/// has observed the pre-edit tag must capture the stale server tag as its baseline rather than
+/// adopting it after `PUSH_GRACE`, while still adopting a later genuine external server edit.
+#[test]
+fn freshly_joined_device_preserves_delayed_remote_tag_past_grace() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::tagsync_tests::{Gmail, server_with_fail};
+
+    let fail_modify = Arc::new(AtomicBool::new(false));
+    let gmail = Arc::new(Mutex::new(Gmail {
+        labels: BTreeMap::from([
+            ("L1".into(), "People".into()),
+            ("L2".into(), "Mailstream/Old".into()),
+            ("L3".into(), "Newsletters".into()),
+        ]),
+        messages: BTreeMap::from([("i0".into(), BTreeSet::from(["INBOX".into(), "L1".into(), "L2".into()]))]),
+        history: Vec::new(),
+        made: 0,
+    }));
+    let srv = server_with_fail(gmail.clone(), fail_modify.clone());
+    let lookup = MemoryLookup::new();
+    let make_cfg = || {
+        let mut cfg = crate::testkit::server_config(&srv);
+        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
+        sign_in_all(&cfg, &[mail_account("me@gmail.com", "google")]);
+        cfg
+    };
+    let (cfg_a, cfg_b) = (make_cfg(), make_cfg());
+
+    // Device A starts alone, adopts server tag People/Old, then loses write access to Gmail and
+    // manually edits i0 -> Invitation/Fresh.
+    let engine_a = Engine::start(cfg_a.clone());
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.devices", "value": "" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    until("A loads i0 and adopts People/Old", || {
+        call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).is_ok_and(|l| {
+            l["conversations"].as_array().is_some_and(|c| {
+                c.len() == 1 && c[0]["category"] == json!("people") && c[0]["labels"] == json!(["Old"])
+            })
+        })
+    });
+
+    fail_modify.store(true, Ordering::SeqCst);
+    call(
+        &engine_a,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|i0@x"], "category": "invitation", "labels": ["Fresh"] }),
+    )
+    .unwrap();
+    let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+
+    // Brand-new Device B joins while Gmail STILL holds stale People/Old.
+    let engine_b = Engine::start(cfg_b.clone());
+    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    until("B joins, loads i0, and holds A's remote Invitation/Fresh", || {
+        call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).is_ok_and(|l| {
+            l["conversations"].as_array().is_some_and(|c| {
+                c.len() == 1 && c[0]["category"] == json!("invitation") && c[0]["labels"] == json!(["Fresh"])
+            })
+        })
+    });
+
+    // Wait past PUSH_GRACE (1s in tests) and refresh B repeatedly against stale Gmail People/Old.
+    std::thread::sleep(Duration::from_millis(1200));
+    call(&engine_b, "refresh", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    call(&engine_b, "refresh", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+
+    let a_tag = &call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0];
+    let b_tag = &call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0];
+    assert_eq!(b_tag["category"], json!("invitation"));
+    assert_eq!(b_tag["labels"], json!(["Fresh"]));
+    assert_eq!(a_tag["category"], json!("invitation"));
+    assert_eq!(a_tag["labels"], json!(["Fresh"]));
+
+    // Genuine external server edit (People/Old -> Newsletters on Gmail web UI) IS adopted by B.
+    gmail.lock().unwrap().relabel("i0", &["L3"], &["L1", "L2"]);
+    call(&engine_b, "refresh", json!({})).unwrap();
+    until("genuine external Gmail edit adopted by B and synced to A", || {
+        let a = call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).unwrap();
+        let b = call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap();
+        b["conversations"][0]["category"] == json!("newsletter")
+            && a["conversations"][0]["category"] == json!("newsletter")
+    });
+
+    drop(engine_b);
+    drop(engine_a);
+}
+
 /// MS-509: every `SyncScope::Device` setting (notifications, AI runtime parameters, polling
 /// intervals, renderer and layout preferences) stays strictly local and never enters the group.
 #[test]

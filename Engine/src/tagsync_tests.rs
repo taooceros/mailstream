@@ -16,11 +16,11 @@ use crate::tagging_tests::{counts, fake_omp};
 use crate::testkit::{FakeServer, Reply, call, cleanup, engine_for, token_reply, wait_until};
 
 /// The fake mailbox: user labels by id, each message's label ids, and the history since 100.
-struct Gmail {
-    labels: BTreeMap<String, String>,
-    messages: BTreeMap<String, BTreeSet<String>>,
-    history: Vec<(u64, Value)>,
-    made: usize,
+pub(crate) struct Gmail {
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) messages: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) history: Vec<(u64, Value)>,
+    pub(crate) made: usize,
 }
 
 impl Gmail {
@@ -29,7 +29,7 @@ impl Gmail {
     }
 
     /// A label change, as Gmail records it in the history.
-    fn relabel(&mut self, id: &str, add: &[&str], remove: &[&str]) {
+    pub(crate) fn relabel(&mut self, id: &str, add: &[&str], remove: &[&str]) {
         let labels = self.messages.get_mut(id).unwrap();
         labels.extend(add.iter().map(|label| label.to_string()));
         for label in remove {
@@ -43,12 +43,12 @@ impl Gmail {
         })));
     }
 
-    fn label(&self, name: &str) -> Option<String> {
+    pub(crate) fn label(&self, name: &str) -> Option<String> {
         self.labels.iter().find(|(_, known)| known.as_str() == name).map(|(id, _)| id.clone())
     }
 
     /// The user labels' names on `id`.
-    fn names(&self, id: &str) -> BTreeSet<String> {
+    pub(crate) fn names(&self, id: &str) -> BTreeSet<String> {
         self.messages[id].iter().filter_map(|label| self.labels.get(label).cloned()).collect()
     }
 
@@ -96,7 +96,10 @@ fn server(gmail: Arc<Mutex<Gmail>>) -> FakeServer {
     server_with_fail(gmail, Arc::new(std::sync::atomic::AtomicBool::new(false)))
 }
 
-fn server_with_fail(gmail: Arc<Mutex<Gmail>>, fail_modify: Arc<std::sync::atomic::AtomicBool>) -> FakeServer {
+pub(crate) fn server_with_fail(
+    gmail: Arc<Mutex<Gmail>>,
+    fail_modify: Arc<std::sync::atomic::AtomicBool>,
+) -> FakeServer {
     let tokens = AtomicUsize::new(0);
     FakeServer::start(move |request| {
         let path = request.path.as_str();
@@ -1245,3 +1248,232 @@ fn pushes_non_inbox_manual_tags_to_outlook_after_restart() {
     drop(restarted);
     cleanup(&config);
 }
+
+/// MS-516: when Device A edits a tag and syncs it to Device B over iroh, a server push delayed
+/// past `PUSH_GRACE` (throttled / offline / refused / restarted) must NOT cause Device B to adopt
+/// stale server tags and bounce them back to overwrite Device A — even across Device B restarts or
+/// chained edits — while genuine external server edits (Gmail web UI) are still adopted.
+#[test]
+fn delayed_remote_tag_push_past_grace_survives_stale_server_and_allows_external_edit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::peer_sync::Network;
+    use iroh::address_lookup::MemoryLookup;
+
+    let fail_modify = Arc::new(AtomicBool::new(false));
+    let gmail = Arc::new(Mutex::new(Gmail {
+        labels: BTreeMap::from([
+            ("L1".into(), "People".into()),
+            ("L2".into(), "Mailstream/Work".into()),
+            ("L3".into(), "Mailstream/Old".into()),
+            ("L4".into(), "Notifications".into()),
+        ]),
+        messages: BTreeMap::from([
+            ("i0".into(), BTreeSet::from(["INBOX".into(), "L1".into(), "L2".into()])),
+            ("i1".into(), BTreeSet::from(["INBOX".into(), "L1".into(), "L3".into()])),
+            ("i2".into(), BTreeSet::from(["INBOX".into(), "L4".into()])),
+        ]),
+        history: Vec::new(),
+        made: 0,
+    }));
+    let srv = server_with_fail(gmail.clone(), fail_modify.clone());
+    let lookup = MemoryLookup::new();
+    let make_device = |name: &str| {
+        let mut cfg = crate::testkit::server_config(&srv);
+        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
+        crate::testkit::sign_in_all(&cfg, &[crate::testkit::mail_account("me@gmail.com", "google")]);
+        let omp_dir = cfg.support_directory.parent().unwrap().join(format!("omp-{name}"));
+        std::fs::create_dir_all(&omp_dir).unwrap();
+        let omp = offline_omp(&omp_dir);
+        let engine = crate::Engine::start(cfg.clone());
+        call(&engine, "config.set", json!({ "key": "aiTagging.enabled", "value": "false" })).unwrap();
+        call(&engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": omp.display().to_string() })).unwrap();
+        (engine, cfg)
+    };
+    let (dev_a, cfg_a) = make_device("a");
+    let (dev_b, cfg_b) = make_device("b");
+
+    call(&dev_a, "sync.enable", json!({})).unwrap();
+    let ticket = call(&dev_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+    call(&dev_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    wait_until("both paired", || {
+        call(&dev_a, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+            && call(&dev_b, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+    });
+
+    let list_of = |engine: &crate::Engine| -> Vec<Value> {
+        call(engine, "mail.list", json!({ "limit": 20, "cached": true }))
+            .ok()
+            .and_then(|v| v["conversations"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    let find = |engine: &crate::Engine, id: &str| -> Value {
+        list_of(engine).into_iter().find(|c| c["id"] == json!(id)).unwrap_or(Value::Null)
+    };
+    wait_until("both load inbox", || list_of(&dev_a).len() == 3 && list_of(&dev_b).len() == 3);
+
+    // Enable tagging (with no automatic tagger device selected) so both devices adopt server tags.
+    call(&dev_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&dev_a, "config.set", json!({ "key": "aiTagging.devices", "value": "" })).unwrap();
+    call(&dev_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    wait_until("both adopt initial server tags", || {
+        find(&dev_a, "me@gmail.com|i0@x")["category"] == json!("people")
+            && find(&dev_a, "me@gmail.com|i0@x")["labels"] == json!(["Work"])
+            && find(&dev_b, "me@gmail.com|i0@x")["category"] == json!("people")
+            && find(&dev_b, "me@gmail.com|i0@x")["labels"] == json!(["Work"])
+            && find(&dev_b, "me@gmail.com|i1@x")["labels"] == json!(["Old"])
+            && find(&dev_b, "me@gmail.com|i2@x")["category"] == json!("notification")
+    });
+
+    // 1. Server push on A starts failing (offline / throttled / 500 -> PUSH_RETRY).
+    //    A makes chained edits on i0 (People/Work -> Notification/Mid -> Invitation/Tax/waiting)
+    //    and edits i1 (People/Old -> Newsletter/Digest). B receives them via iroh.
+    fail_modify.store(true, Ordering::SeqCst);
+    call(
+        &dev_a,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|i0@x"], "category": "notification", "labels": ["Mid"] }),
+    )
+    .unwrap();
+    wait_until("B receives intermediate i0 edit via iroh", || {
+        find(&dev_b, "me@gmail.com|i0@x")["category"] == json!("notification")
+            && find(&dev_b, "me@gmail.com|i0@x")["labels"] == json!(["Mid"])
+    });
+    call(
+        &dev_a,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|i0@x"], "category": "invitation", "labels": ["Tax"], "waiting": true }),
+    )
+    .unwrap();
+    call(
+        &dev_a,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|i1@x"], "category": "newsletter", "labels": ["Digest"] }),
+    )
+    .unwrap();
+    wait_until("B receives latest edits via iroh while Gmail stays stale", || {
+        find(&dev_b, "me@gmail.com|i0@x")["category"] == json!("invitation")
+            && find(&dev_b, "me@gmail.com|i0@x")["labels"] == json!(["Tax"])
+            && find(&dev_b, "me@gmail.com|i0@x")["waiting"] == json!(true)
+            && find(&dev_b, "me@gmail.com|i1@x")["category"] == json!("newsletter")
+            && find(&dev_b, "me@gmail.com|i1@x")["labels"] == json!(["Digest"])
+    });
+    assert_eq!(gmail.lock().unwrap().names("i0"), BTreeSet::from(["People".into(), "Mailstream/Work".into()]));
+
+    // Wait past PUSH_GRACE (1s in tests) and force B to refresh + run sync_server against stale Gmail.
+    std::thread::sleep(Duration::from_millis(1200));
+    call(&dev_b, "refresh", json!({})).unwrap();
+    call(&dev_a, "refresh", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+
+    // Neither B nor A may revert to stale People/Work or People/Old!
+    assert_eq!(find(&dev_b, "me@gmail.com|i0@x")["category"], json!("invitation"));
+    assert_eq!(find(&dev_b, "me@gmail.com|i0@x")["labels"], json!(["Tax"]));
+    assert_eq!(find(&dev_b, "me@gmail.com|i0@x")["waiting"], json!(true));
+    assert_eq!(find(&dev_b, "me@gmail.com|i1@x")["category"], json!("newsletter"));
+    assert_eq!(find(&dev_b, "me@gmail.com|i1@x")["labels"], json!(["Digest"]));
+    assert_eq!(find(&dev_a, "me@gmail.com|i0@x")["category"], json!("invitation"));
+    assert_eq!(find(&dev_a, "me@gmail.com|i0@x")["labels"], json!(["Tax"]));
+    assert_eq!(find(&dev_a, "me@gmail.com|i1@x")["category"], json!("newsletter"));
+
+    // 2. Restart Device B while Device A's push is STILL blocked (Gmail still stale).
+    //    Persisted `tag_remote_baselines` must continue protecting A's edits after restart.
+    dev_b.runtime.block_on(dev_b.core.mail.flush());
+    drop(dev_b);
+    let dev_b = crate::Engine::start(cfg_b.clone());
+    wait_until("restarted B reloads inbox and pairs", || {
+        list_of(&dev_b).len() == 3
+            && call(&dev_b, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+    });
+    call(&dev_b, "refresh", json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(find(&dev_b, "me@gmail.com|i0@x")["category"], json!("invitation"));
+    assert_eq!(find(&dev_b, "me@gmail.com|i0@x")["labels"], json!(["Tax"]));
+    assert_eq!(find(&dev_b, "me@gmail.com|i1@x")["category"], json!("newsletter"));
+    assert_eq!(find(&dev_a, "me@gmail.com|i0@x")["category"], json!("invitation"));
+    assert_eq!(find(&dev_a, "me@gmail.com|i1@x")["category"], json!("newsletter"));
+
+    // 3. Server recovers and Device A restarts (clearing in-memory PUSH_RETRY) and finally pushes.
+    //    Device B refreshes, confirms the server matches, and clears `tag_remote_baselines`.
+    fail_modify.store(false, Ordering::SeqCst);
+    dev_a.runtime.block_on(dev_a.core.mail.flush());
+    drop(dev_a);
+    let dev_a = crate::Engine::start(cfg_a.clone());
+    wait_until("restarted A reloads inbox and pushes delayed edits to Gmail", || {
+        let g = gmail.lock().unwrap();
+        list_of(&dev_a).len() == 3
+            && g.names("i0") == BTreeSet::from(["Invitations".into(), "Waiting on you".into(), "Mailstream/Tax".into()])
+            && g.names("i1") == BTreeSet::from(["Newsletters".into(), "Mailstream/Digest".into()])
+    });
+    call(&dev_b, "refresh", json!({})).unwrap();
+    wait_until("B confirms server tags and clears persisted baselines", || {
+        dev_b.runtime.block_on(async {
+            dev_b.core.mail.flush().await;
+            let loaded = crate::cache::MailCache::new(
+                cfg_b.support_directory.join("mail.db"),
+                cfg_b.cache_directory.clone(),
+            )
+            .load_tags_full()
+            .await;
+            !loaded.remote_baselines.contains_key("i0@x") && !loaded.remote_baselines.contains_key("i1@x")
+        })
+    });
+
+    // 4a. After confirmation, even an exact external revert back to original People/Work on Gmail
+    //     web UI is genuinely adopted by B and synced to A.
+    {
+        let mut g = gmail.lock().unwrap();
+        let inv = g.label("Invitations").unwrap();
+        let wait = g.label("Waiting on you").unwrap();
+        let tax = g.label("Mailstream/Tax").unwrap();
+        g.relabel("i0", &["L1", "L2"], &[&inv, &wait, &tax]);
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    call(&dev_b, "refresh", json!({})).unwrap();
+    wait_until("external Gmail web UI revert on i0 adopted by B and synced to A", || {
+        find(&dev_b, "me@gmail.com|i0@x")["category"] == json!("people")
+            && find(&dev_b, "me@gmail.com|i0@x")["labels"] == json!(["Work"])
+            && find(&dev_b, "me@gmail.com|i0@x")["waiting"] == json!(false)
+            && find(&dev_a, "me@gmail.com|i0@x")["category"] == json!("people")
+            && find(&dev_a, "me@gmail.com|i0@x")["labels"] == json!(["Work"])
+    });
+
+    // 4b. External Gmail web UI edit to a third tag BEFORE B ever saw A's push on Gmail:
+    //     A edits i2 (Notifications -> Invitation/Trip) and pushes to Gmail; B receives via iroh
+    //     (baseline = [Notifications]) without refreshing Gmail. User then edits i2 on Gmail web
+    //     UI to Newsletters/Web. Past PUSH_GRACE, B refreshes and adopts Newsletters/Web!
+    call(
+        &dev_a,
+        "mail.tag",
+        json!({ "ids": ["me@gmail.com|i2@x"], "category": "invitation", "labels": ["Trip"] }),
+    )
+    .unwrap();
+    wait_until("A pushes i2 to Gmail and B adopts via iroh", || {
+        gmail.lock().unwrap().names("i2") == BTreeSet::from(["Invitations".into(), "Mailstream/Trip".into()])
+            && find(&dev_b, "me@gmail.com|i2@x")["category"] == json!("invitation")
+            && find(&dev_b, "me@gmail.com|i2@x")["labels"] == json!(["Trip"])
+    });
+    {
+        let mut g = gmail.lock().unwrap();
+        let inv = g.label("Invitations").unwrap();
+        let trip = g.label("Mailstream/Trip").unwrap();
+        let news = g.label("Newsletters").unwrap();
+        let web_id = format!("L{}", 50 + g.made);
+        g.made += 1;
+        g.labels.insert(web_id.clone(), "Mailstream/Web".into());
+        g.relabel("i2", &[&news, &web_id], &[&inv, &trip]);
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    call(&dev_b, "refresh", json!({})).unwrap();
+    wait_until("external Gmail web edit on i2 adopted by B before seeing Trip and synced to A", || {
+        find(&dev_b, "me@gmail.com|i2@x")["category"] == json!("newsletter")
+            && find(&dev_b, "me@gmail.com|i2@x")["labels"] == json!(["Web"])
+            && find(&dev_a, "me@gmail.com|i2@x")["category"] == json!("newsletter")
+            && find(&dev_a, "me@gmail.com|i2@x")["labels"] == json!(["Web"])
+    });
+
+    drop((dev_a, dev_b));
+    cleanup(&cfg_a);
+    cleanup(&cfg_b);
+}
+

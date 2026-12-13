@@ -69,11 +69,38 @@ pub(crate) fn same_topics(a: &[String], b: &[String]) -> bool {
 
 /// What a message's provider tags say: the categories named (in `Category::ALL` order), whether
 /// it waits on the user, and its topic labels (at most two, in the server's order).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerTag {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<Category>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+}
+
+impl ServerTag {
+    /// Same categories, waiting flag, and topic labels (in any order and case).
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.categories == other.categories && self.waiting == other.waiting && same_topics(&self.topics, &other.topics)
+    }
+
+    /// Whether this server tag matches `local` as synced at `now`.
+    pub fn matches_local(&self, local: &ConversationTag, now: Date) -> bool {
+        let waiting = local.is_waiting(now);
+        self.categories == [local.category]
+            && (self.waiting && local.category != Category::Newsletter) == waiting
+            && same_topics(&self.topics, &local.labels)
+    }
+
+    /// The server tag that `local` represents at `now`.
+    pub fn from_local(local: &ConversationTag, now: Date) -> Self {
+        Self {
+            categories: vec![local.category],
+            waiting: local.is_waiting(now),
+            topics: local.labels.clone(),
+        }
+    }
 }
 
 pub fn server_tag(tags: &BTreeSet<String>) -> ServerTag {
@@ -163,6 +190,93 @@ pub fn reconcile(local: Option<&ConversationTag>, server: &BTreeSet<String>, now
     };
     let unchanged = tag.category == local.category && to_respond == waiting && topics_unchanged;
     if unchanged { Step::Keep } else { Step::Adopt(tag) }
+}
+
+/// Maximum number of pre-edit stale server tags retained per conversation while waiting for a
+/// paired device's delayed server push (MS-516).
+const MAX_STALE_BASELINES: usize = 8;
+
+/// Pre-edit server tag baseline persisted in `mail.db` (`tag_remote_baselines`, MS-516) when a
+/// tag is adopted via iroh (`sync_apply_remote`) and has not yet been confirmed on the server.
+///
+/// Prevents a delayed server push on the originating device (> `PUSH_GRACE`, offline, throttled,
+/// or restarted) from causing a paired device to adopt stale server tags and bounce them back
+/// with a newer LWW timestamp, while still adopting genuine external edits made directly on the
+/// server (e.g. Gmail web UI or another non-Mailstream client).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteBaseline {
+    /// Known server tag states that pre-date the remote-adopted tag.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale: Vec<ServerTag>,
+    /// Whether this device has already observed a pre-edit server state for the conversation.
+    /// When false (e.g. iroh synced before the first server listing loaded), the first
+    /// non-matching server tag observed is captured into `stale` rather than adopted.
+    #[serde(rename = "observedServer", default, skip_serializing_if = "std::ops::Not::not")]
+    pub observed_server: bool,
+}
+
+impl RemoteBaseline {
+    pub fn is_stale(&self, server: &ServerTag) -> bool {
+        self.stale.iter().any(|known| known.same_as(server))
+    }
+
+    pub fn add_stale(&mut self, server: ServerTag) {
+        if server.categories.is_empty() || self.is_stale(&server) {
+            return;
+        }
+        if self.stale.len() >= MAX_STALE_BASELINES {
+            // Preserve index 0 (the earliest known pre-edit server baseline) and evict the oldest
+            // intermediate entry so the original server tag is never lost during repeated edits.
+            self.stale.remove(1);
+        }
+        self.stale.push(server);
+    }
+
+    pub fn retain_not_matching(&mut self, local: &ConversationTag, now: Date) {
+        self.stale.retain(|known| !known.matches_local(local, now));
+    }
+}
+
+/// Outcome of checking a remote-adopted tag's [`RemoteBaseline`] against the current server tags
+/// before running [`reconcile`] (MS-516).
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteReconcile {
+    /// The server now matches the local remote-adopted tag: confirm and drop the baseline.
+    Confirmed,
+    /// The server still shows a known stale baseline (or no tag, or we just captured the initial
+    /// server tag): keep the local tag; persist the updated baseline when `Some`.
+    Keep(Option<RemoteBaseline>),
+    /// The server shows a genuinely different tag outside the known stale baseline: drop the
+    /// baseline and let [`reconcile`] decide (`Step::Adopt` or `Step::Push`).
+    Changed,
+}
+
+pub fn reconcile_remote(
+    local: &ConversationTag,
+    server: &BTreeSet<String>,
+    baseline: &RemoteBaseline,
+    in_grace: bool,
+    now: Date,
+) -> RemoteReconcile {
+    let server = server_tag(server);
+    if server.matches_local(local, now) {
+        return RemoteReconcile::Confirmed;
+    }
+    if !baseline.observed_server {
+        let mut updated = baseline.clone();
+        updated.observed_server = true;
+        if !server.categories.is_empty() {
+            updated.add_stale(server);
+        }
+        return RemoteReconcile::Keep(Some(updated));
+    }
+    if in_grace {
+        return RemoteReconcile::Keep(None);
+    }
+    if server.categories.is_empty() || baseline.is_stale(&server) {
+        return RemoteReconcile::Keep(None);
+    }
+    RemoteReconcile::Changed
 }
 
 /// One message's change towards `desired`: the names to add, and those of its tags sync owns
@@ -526,4 +640,88 @@ mod tests {
         let decoded: PendingPush = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, target);
     }
+
+    #[test]
+    fn remote_baseline_blocks_stale_server_tags_past_grace_and_adopts_external_edits() {
+        let remote = ConversationTag {
+            category: Category::Invitation,
+            to_respond: true,
+            labels: strings(&["Tax"]),
+            waiting_until: None,
+            synced: true,
+            manual: true,
+        };
+        let mut baseline = RemoteBaseline { observed_server: true, stale: Vec::new() };
+        baseline.add_stale(server_tag(&set(&["People", "Mailstream/Work"])));
+
+        // Even after PUSH_GRACE expires (`in_grace = false`), stale pre-edit server tags are kept.
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["people", "mailstream/WORK"]), &baseline, false, NOW),
+            RemoteReconcile::Keep(None)
+        );
+        // Empty server tags are also kept without clearing the baseline.
+        assert_eq!(reconcile_remote(&remote, &set(&["INBOX"]), &baseline, false, NOW), RemoteReconcile::Keep(None));
+
+        // Genuine external server edit (different category or topics) is detected once past grace.
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["Newsletters"]), &baseline, true, NOW),
+            RemoteReconcile::Keep(None)
+        );
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["Newsletters"]), &baseline, false, NOW),
+            RemoteReconcile::Changed
+        );
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["People", "Mailstream/Personal"]), &baseline, false, NOW),
+            RemoteReconcile::Changed
+        );
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["People", WAITING, "Mailstream/Work"]), &baseline, false, NOW),
+            RemoteReconcile::Changed
+        );
+
+        // Once the originating device's push lands, server confirms immediately (even inside grace).
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["invitations", WAITING, "mailstream/tax"]), &baseline, true, NOW),
+            RemoteReconcile::Confirmed
+        );
+    }
+
+    #[test]
+    fn remote_baseline_captures_first_unseen_server_tag_and_preserves_original_across_many_edits() {
+        let remote = tag(Category::Invitation, false, true);
+        let unseen = RemoteBaseline::default();
+
+        // First server observation captures the pre-existing stale tag instead of adopting it.
+        let RemoteReconcile::Keep(Some(captured)) =
+            reconcile_remote(&remote, &set(&["People", "Mailstream/Old"]), &unseen, false, NOW)
+        else {
+            panic!("expected initial server tag capture");
+        };
+        assert!(captured.observed_server);
+        assert_eq!(captured.stale, vec![server_tag(&set(&["People", "Mailstream/Old"]))]);
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["People", "Mailstream/Old"]), &captured, false, NOW),
+            RemoteReconcile::Keep(None)
+        );
+        assert_eq!(
+            reconcile_remote(&remote, &set(&["Notifications"]), &captured, false, NOW),
+            RemoteReconcile::Changed
+        );
+
+        // Chained edits past MAX_STALE_BASELINES keep index 0 (original pre-edit tag) intact.
+        let mut many = captured;
+        for i in 0..12 {
+            many.add_stale(server_tag(&set(&["Notifications", &format!("Mailstream/T{i}")])));
+        }
+        assert_eq!(many.stale.len(), MAX_STALE_BASELINES);
+        assert!(many.is_stale(&server_tag(&set(&["People", "Mailstream/Old"]))));
+        assert!(many.is_stale(&server_tag(&set(&["Notifications", "Mailstream/T11"]))));
+
+        // JSON round-trip.
+        let encoded = serde_json::to_vec(&many).unwrap();
+        let decoded: RemoteBaseline = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, many);
+    }
 }
+

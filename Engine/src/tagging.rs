@@ -25,7 +25,7 @@
 //! topics (`carry`), and only whether it waits on the user is judged again, by the tagger or by
 //! another device's tag on the server; until then lists show the user's tag, not waiting.
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,16 +34,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::answers::{BatchFailure, TagResult, Tagged};
-use crate::cache::MailCache;
+use crate::cache::{LoadedTags, MailCache, TagChangeBatch};
 use crate::commands::Arguments;
 use crate::content::Contents;
 use crate::model::{Conversation, Date, MailMessage, MailboxRole, ProviderCategory, now};
 use crate::omp::{self, Backend, Item, Options, Tagger, Tools};
 use crate::peer_sync::Stamped;
-use crate::cache::LoadedTags;
 use crate::settings::{Setting, Settings};
 use crate::signal::ProcessSignal;
-use crate::tagsync::{self, PendingPush, Push, Step};
+use crate::tagsync::{self, PendingPush, Push, RemoteBaseline, RemoteReconcile, ServerTag, Step};
 use crate::{EngineError, Events};
 
 /// Smart Inbox bucket assigned by the AI tagger.
@@ -234,6 +233,10 @@ struct State {
     /// Persisted targets of manual/CLI edits and undos (`tag_pending_pushes`, MS-515) so provider
     /// `tagsync` uploads non-Inbox edits even after an app restart or failed push.
     pending_pushes: HashMap<String, PendingPush>,
+    /// Persisted pre-edit server tag baselines for tags adopted via iroh (`tag_remote_baselines`,
+    /// MS-516), preventing stale server tags from overwriting delayed remote pushes past
+    /// `PUSH_GRACE` or across restarts while still adopting genuine external server edits.
+    remote_baselines: HashMap<String, RemoteBaseline>,
     /// Grace deadline after adopting a remote `tag_epoch` via iroh, preventing `tagsync` from
     /// resurrecting stale pre-retag provider labels before the retagging device updates the server.
     remote_retag_until: Option<Instant>,
@@ -391,7 +394,8 @@ impl Tagging {
     pub async fn restore(&self) {
         self.restored
             .get_or_init(|| async {
-                let LoadedTags { tags: saved, meta, epoch, pending_pushes } = self.cache.load_tags_full().await;
+                let LoadedTags { tags: saved, meta, epoch, pending_pushes, remote_baselines } =
+                    self.cache.load_tags_full().await;
                 let had_tags = !saved.is_empty();
                 {
                     let mut state = self.state();
@@ -422,16 +426,24 @@ impl Tagging {
                             stale_pending.push(key);
                         }
                     }
-                    if !stale_pending.is_empty() {
+                    let mut stale_baselines = Vec::new();
+                    for (key, baseline) in remote_baselines {
+                        if state.remote_baselines.contains_key(&key) {
+                            continue;
+                        }
+                        if state.tags.get(&key).is_some_and(|tag| tag.synced) {
+                            state.remote_baselines.insert(key, baseline);
+                        } else {
+                            stale_baselines.push(key);
+                        }
+                    }
+                    if !stale_pending.is_empty() || !stale_baselines.is_empty() {
                         state.edits += 1;
-                        self.cache.apply_tag_changes_with_pending(
-                            false,
-                            HashMap::new(),
-                            Vec::new(),
-                            HashMap::new(),
-                            stale_pending,
-                            None,
-                        );
+                        self.cache.apply_tag_batch(TagChangeBatch {
+                            pending_remove: stale_pending,
+                            baseline_remove: stale_baselines,
+                            ..Default::default()
+                        });
                     }
                     state.full_sync_needed = true;
                 }
@@ -447,14 +459,16 @@ impl Tagging {
     async fn reload(&self) {
         self.cache.flush().await;
         let edits = self.state().edits;
-        let LoadedTags { tags: saved, meta, epoch, pending_pushes } = self.cache.load_tags_full().await;
+        let LoadedTags { tags: saved, meta, epoch, pending_pushes, remote_baselines } =
+            self.cache.load_tags_full().await;
         let mut state = self.state();
         // A change made meanwhile is still on its way to disk; its save signals another reload.
         if edits != state.edits
             || (saved == state.tags
                 && meta == state.tag_updated_at
                 && epoch == state.tag_epoch
-                && pending_pushes == state.pending_pushes)
+                && pending_pushes == state.pending_pushes
+                && remote_baselines == state.remote_baselines)
         {
             return;
         }
@@ -462,6 +476,7 @@ impl Tagging {
         state.tag_updated_at = meta;
         state.tag_epoch = epoch;
         state.pending_pushes = pending_pushes;
+        state.remote_baselines = remote_baselines;
         state.full_sync_needed = true;
         drop(state);
         self.events.emit_soon("tags");
@@ -484,26 +499,26 @@ impl Tagging {
             state.pending_pushes.remove(key);
         }
         state.edits += 1;
-        self.cache.apply_tag_changes_with_pending(false, HashMap::new(), Vec::new(), HashMap::new(), removed, None);
+        self.cache.apply_tag_batch(TagChangeBatch { pending_remove: removed, ..Default::default() });
     }
 
-    /// Writes `changed` with their edit timestamps to mail.db; the cache then tells every process.
-    fn save_with_meta(&self, state: &mut State, changed: HashMap<String, (ConversationTag, Option<u64>)>) {
-        state.edits += 1;
-        self.cache.apply_tag_changes(false, changed, Vec::new(), None);
-    }
-
-    /// Writes `synced = true` flag updates and deletes landed `tag_pending_pushes` rows atomically
-    /// without altering `tag_meta` or waking `DeviceSync`.
+    /// Writes `synced = true` flag updates and deletes landed `tag_pending_pushes` /
+    /// `tag_remote_baselines` rows atomically without altering `tag_meta` or waking `DeviceSync`.
     fn save_synced(
         &self,
         state: &mut State,
         changed: HashMap<String, ConversationTag>,
         drop_pending: Vec<String>,
+        drop_baselines: Vec<String>,
     ) {
         let upsert = changed.into_iter().map(|(key, tag)| (key, (tag, None))).collect();
         state.edits += 1;
-        self.cache.apply_tag_changes_with_pending(false, upsert, Vec::new(), HashMap::new(), drop_pending, None);
+        self.cache.apply_tag_batch(TagChangeBatch {
+            upsert,
+            pending_remove: drop_pending,
+            baseline_remove: drop_baselines,
+            ..Default::default()
+        });
     }
 
     // MARK: - DeviceSync bridge helpers (MS-503)
@@ -625,6 +640,8 @@ impl Tagging {
         let mut db_upsert: HashMap<String, (ConversationTag, Option<u64>)> = HashMap::new();
         let mut db_remove: Vec<String> = Vec::new();
         let mut db_pending_remove: Vec<String> = Vec::new();
+        let mut db_baseline_upsert: HashMap<String, RemoteBaseline> = HashMap::new();
+        let mut db_baseline_remove: Vec<String> = Vec::new();
         let mut db_epoch: Option<u64> = None;
         let mut visible_changed = false;
         let mut raced = false;
@@ -654,11 +671,23 @@ impl Tagging {
             state.tag_updated_at.remove(&key);
             state.dirty_tags.remove(&key);
             state.pending_pushes.remove(&key);
+            state.remote_baselines.remove(&key);
             state.attempted.remove(&key);
             db_remove.push(key);
         }
 
         let now_inst = Instant::now();
+        let at = now();
+        let candidates = state.candidates.clone();
+        let candidate_tags: HashMap<String, &BTreeSet<String>> = if upsert.is_empty() {
+            HashMap::new()
+        } else {
+            candidates
+                .conversations
+                .iter()
+                .map(|conv| (key(conv), &conv.latest().envelope.tags))
+                .collect()
+        };
         for (key, (synced_tag, remote_at)) in upsert {
             let observed_at = observed_updated.get(&key).copied().unwrap_or(0);
             let current_at = state.tag_updated_at.get(&key).copied().unwrap_or(0);
@@ -671,14 +700,51 @@ impl Tagging {
                 continue;
             }
             let tag = synced_tag.into_tag(true);
-            let changed_value = state.tags.get(&key).map(SyncedTag::from_tag) != Some(SyncedTag::from_tag(&tag));
+            let prev_tag = state.tags.get(&key).cloned();
+            let changed_value = prev_tag.as_ref().map(SyncedTag::from_tag) != Some(SyncedTag::from_tag(&tag));
+            let envelope_server = candidate_tags.get(&key).map(|tags| tagsync::server_tag(tags));
+            let prev_pending = state.pending_pushes.remove(&key);
+            if prev_pending.is_some() {
+                db_pending_remove.push(key.clone());
+            }
+            if envelope_server.as_ref().is_some_and(|server| server.matches_local(&tag, at)) {
+                if state.remote_baselines.remove(&key).is_some() {
+                    db_baseline_remove.push(key.clone());
+                }
+            } else {
+                let mut baseline = state.remote_baselines.get(&key).cloned().unwrap_or_default();
+                if let Some(server) = envelope_server {
+                    baseline.observed_server = true;
+                    baseline.add_stale(server);
+                }
+                if let Some(prev) = prev_tag {
+                    if prev.synced {
+                        baseline.observed_server = true;
+                        baseline.add_stale(ServerTag::from_local(&prev, at));
+                        if prev.to_respond && prev.category != Category::Newsletter && !prev.is_waiting(at) {
+                            baseline.add_stale(ServerTag {
+                                categories: vec![prev.category],
+                                waiting: true,
+                                topics: prev.labels.clone(),
+                            });
+                        }
+                    } else {
+                        baseline.add_stale(ServerTag::from_local(&prev, at));
+                        if let Some(pending) = prev_pending
+                            && let Some(latest) = pending.messages.last()
+                        {
+                            baseline.add_stale(tagsync::server_tag(&latest.tags));
+                        }
+                    }
+                }
+                baseline.retain_not_matching(&tag, at);
+                state.remote_baselines.insert(key.clone(), baseline.clone());
+                db_baseline_upsert.insert(key.clone(), baseline);
+            }
             state.tags.insert(key.clone(), tag.clone());
             state.tag_updated_at.insert(key.clone(), remote_at);
             state.pushed.insert(key.clone(), now_inst);
             state.attempted.insert(key.clone());
-            if state.pending_pushes.remove(&key).is_some() {
-                db_pending_remove.push(key.clone());
-            }
             state.dirty_tags.remove(&key);
             db_upsert.insert(key, (tag, Some(remote_at)));
             if changed_value {
@@ -725,17 +791,23 @@ impl Tagging {
         }
         state.full_sync_needed = raced;
 
-        let wrote_db = !db_upsert.is_empty() || !db_remove.is_empty() || !db_pending_remove.is_empty() || db_epoch.is_some();
+        let wrote_db = !db_upsert.is_empty()
+            || !db_remove.is_empty()
+            || !db_pending_remove.is_empty()
+            || !db_baseline_upsert.is_empty()
+            || !db_baseline_remove.is_empty()
+            || db_epoch.is_some();
         if wrote_db {
             state.edits += 1;
-            self.cache.apply_tag_changes_with_pending(
-                false,
-                db_upsert,
-                db_remove,
-                HashMap::new(),
-                db_pending_remove,
-                db_epoch,
-            );
+            self.cache.apply_tag_batch(TagChangeBatch {
+                upsert: db_upsert,
+                remove: db_remove,
+                pending_remove: db_pending_remove,
+                baseline_upsert: db_baseline_upsert,
+                baseline_remove: db_baseline_remove,
+                epoch: db_epoch,
+                ..Default::default()
+            });
         }
         drop(state);
         if visible_changed {
@@ -994,6 +1066,7 @@ impl Tagging {
                     let batch_at = now_ms().max(state.tag_epoch + 1);
                     // A tag the user set or another device synced meanwhile stays as it is.
                     let mut changed = HashMap::new();
+                    let mut drop_baselines = Vec::new();
                     for (key, verdict) in verdicts {
                         if state.tags.contains_key(&key) {
                             continue;
@@ -1007,12 +1080,20 @@ impl Tagging {
                         state.tags.insert(key.clone(), tag.clone());
                         state.tag_updated_at.insert(key.clone(), at);
                         state.dirty_tags.insert(key.clone());
+                        if state.remote_baselines.remove(&key).is_some() {
+                            drop_baselines.push(key.clone());
+                        }
                         changed.insert(key, (tag, Some(at)));
                     }
                     state.attempted.extend(batch.iter().map(|item| item.id.clone()));
                     let has_changes = !changed.is_empty();
                     if has_changes {
-                        self.save_with_meta(&mut state, changed);
+                        state.edits += 1;
+                        self.cache.apply_tag_batch(TagChangeBatch {
+                            upsert: changed,
+                            baseline_remove: drop_baselines,
+                            ..Default::default()
+                        });
                     }
                     drop(state);
                     if has_changes {
@@ -1101,6 +1182,8 @@ impl Tagging {
             let mut pushes = Vec::new();
             let mut keys = HashSet::new();
             let mut drop_pending = Vec::new();
+            let mut upsert_baselines = HashMap::new();
+            let mut drop_baselines = Vec::new();
             for conversation in &candidates.conversations {
                 if local_only.contains(&conversation.account.to_lowercase()) {
                     continue;
@@ -1110,13 +1193,49 @@ impl Tagging {
                     continue;
                 }
                 let local = state.tags.get(&key).cloned();
-                if local.as_ref().is_some_and(|tag| tag.synced) && state.pushed.contains_key(&key) {
+                let server_tags = &conversation.latest().envelope.tags;
+                if let Some(local_tag) = &local
+                    && local_tag.synced
+                    && let Some(baseline) = state.remote_baselines.get(&key).cloned()
+                {
+
+                    match tagsync::reconcile_remote(
+                        local_tag,
+                        server_tags,
+                        &baseline,
+                        state.pushed.contains_key(&key),
+                        at,
+                    ) {
+                        RemoteReconcile::Confirmed => {
+                            state.remote_baselines.remove(&key);
+                            drop_baselines.push(key.clone());
+                            if state.pending_pushes.remove(&key).is_some() {
+                                drop_pending.push(key);
+                            }
+                            continue;
+                        }
+                        RemoteReconcile::Keep(updated) => {
+                            if let Some(updated) = updated {
+                                state.remote_baselines.insert(key.clone(), updated.clone());
+                                upsert_baselines.insert(key.clone(), updated);
+                            }
+                            if state.pending_pushes.remove(&key).is_some() {
+                                drop_pending.push(key);
+                            }
+                            continue;
+                        }
+                        RemoteReconcile::Changed => {
+                            state.remote_baselines.remove(&key);
+                            drop_baselines.push(key.clone());
+                        }
+                    }
+                } else if local.as_ref().is_some_and(|tag| tag.synced) && state.pushed.contains_key(&key) {
                     if state.pending_pushes.remove(&key).is_some() {
                         drop_pending.push(key);
                     }
                     continue;
                 }
-                let tag = match tagsync::reconcile(local.as_ref(), &conversation.latest().envelope.tags, at, adopt_untagged) {
+                let tag = match tagsync::reconcile(local.as_ref(), server_tags, at, adopt_untagged) {
                     Step::Keep => {
                         if local.as_ref().is_none_or(|tag| tag.synced) && state.pending_pushes.remove(&key).is_some() {
                             drop_pending.push(key);
@@ -1192,16 +1311,15 @@ impl Tagging {
                 state.pending_pushes.remove(key);
             }
             let adopted_any = !adopted.is_empty();
-            if adopted_any || !drop_pending.is_empty() {
+            if adopted_any || !drop_pending.is_empty() || !upsert_baselines.is_empty() || !drop_baselines.is_empty() {
                 state.edits += 1;
-                self.cache.apply_tag_changes_with_pending(
-                    false,
-                    adopted,
-                    Vec::new(),
-                    HashMap::new(),
-                    drop_pending,
-                    None,
-                );
+                self.cache.apply_tag_batch(TagChangeBatch {
+                    upsert: adopted,
+                    pending_remove: drop_pending,
+                    baseline_upsert: upsert_baselines,
+                    baseline_remove: drop_baselines,
+                    ..Default::default()
+                });
                 if adopted_any {
                     self.events.emit_soon("tags");
                 }
@@ -1220,6 +1338,7 @@ impl Tagging {
         let mut state = self.state();
         let mut synced = HashMap::new();
         let mut drop_pending = Vec::new();
+        let mut drop_baselines = Vec::new();
         for (key, tag) in sent {
             if !landed.contains(&key) {
                 state.refused.insert(key, (tag, Instant::now()));
@@ -1235,18 +1354,24 @@ impl Tagging {
                 current.synced = true;
                 synced.insert(key.clone(), current.clone());
                 if state.pending_pushes.remove(&key).is_some() {
-                    drop_pending.push(key);
+                    drop_pending.push(key.clone());
                 }
-            } else if state.tags.get(&key).is_none_or(|current| current.synced)
-                && state.pending_pushes.remove(&key).is_some()
-            {
-                drop_pending.push(key);
+                if state.remote_baselines.remove(&key).is_some() {
+                    drop_baselines.push(key);
+                }
+            } else if state.tags.get(&key).is_none_or(|current| current.synced) {
+                if state.pending_pushes.remove(&key).is_some() {
+                    drop_pending.push(key.clone());
+                }
+                if state.remote_baselines.remove(&key).is_some() {
+                    drop_baselines.push(key);
+                }
             }
         }
         // The listed envelopes now carry the pushed tags.
         state.fresh = false;
-        if !synced.is_empty() || !drop_pending.is_empty() {
-            self.save_synced(&mut state, synced, drop_pending);
+        if !synced.is_empty() || !drop_pending.is_empty() || !drop_baselines.is_empty() {
+            self.save_synced(&mut state, synced, drop_pending, drop_baselines);
         }
     }
 
@@ -1389,17 +1514,20 @@ impl Tagging {
         } else if state.pending_pushes.remove(&key).is_some() {
             pending_remove.push(key.clone());
         }
+        let mut baseline_remove = Vec::new();
+        if state.remote_baselines.remove(&key).is_some() {
+            baseline_remove.push(key.clone());
+        }
         state.tags.insert(key.clone(), tag.clone());
         state.attempted.insert(key.clone());
         state.edits += 1;
-        self.cache.apply_tag_changes_with_pending(
-            false,
-            HashMap::from([(key, (tag.clone(), updated_at))]),
-            Vec::new(),
+        self.cache.apply_tag_batch(TagChangeBatch {
+            upsert: HashMap::from([(key, (tag.clone(), updated_at))]),
             pending_upsert,
             pending_remove,
-            None,
-        );
+            baseline_remove,
+            ..Default::default()
+        });
         drop(state);
         self.events.emit_soon("tags");
         if changed_for_sync {
@@ -1419,6 +1547,7 @@ impl Tagging {
             state.tag_updated_at.clear();
             state.dirty_tags.clear();
             state.pending_pushes.clear();
+            state.remote_baselines.clear();
             state.tag_epoch = epoch;
             state.dirty_epoch = true;
             state.attempted.clear();
