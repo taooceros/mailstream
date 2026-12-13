@@ -1477,3 +1477,114 @@ fn delayed_remote_tag_push_past_grace_survives_stale_server_and_allows_external_
     cleanup(&cfg_b);
 }
 
+/// MS-517: partial tag edits (`--waiting`, `--add-labels`, `--remove-labels`) on non-Inbox
+/// conversations that only have server tags on their envelope (not yet stored in `mail.db`)
+/// adopt those server tags as the edit base instead of erroring or overwriting with provisional.
+#[test]
+fn partial_edits_on_server_tagged_non_inbox_conversations_preserve_server_tags() {
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<_>>();
+    let gmail = Arc::new(Mutex::new(Gmail {
+        labels: BTreeMap::from([
+            ("Label_1".into(), "Notifications".into()),
+            ("Label_2".into(), "Waiting on you".into()),
+            ("Label_3".into(), "Mailstream/Finance".into()),
+            ("Label_4".into(), "Invitations".into()),
+            ("Label_5".into(), "Mailstream/Trip".into()),
+            ("Label_6".into(), "People".into()),
+            ("Label_7".into(), "Mailstream/Work".into()),
+        ]),
+        messages: BTreeMap::from([
+            ("i0".into(), BTreeSet::from(["INBOX".into()])),
+            // Archived, no provisional hint: server has Notifications + Waiting + Finance.
+            ("a1".into(), BTreeSet::from(["Label_1".into(), "Label_2".into(), "Label_3".into()])),
+            // Archived, WITH CATEGORY_PERSONAL (provisional = People): server has Invitations + Waiting + Trip.
+            (
+                "a2".into(),
+                BTreeSet::from(["CATEGORY_PERSONAL".into(), "Label_4".into(), "Label_2".into(), "Label_5".into()]),
+            ),
+            // Archived, no provisional hint: server has People + Work.
+            ("a3".into(), BTreeSet::from(["Label_6".into(), "Label_7".into()])),
+            // Archived, for localOnlyAccounts check: server has Notifications + Finance.
+            ("a4".into(), BTreeSet::from(["Label_1".into(), "Label_3".into()])),
+        ]),
+        history: Vec::new(),
+        made: 0,
+    }));
+    let srv = server(gmail.clone());
+    let (engine, config) = engine_for(&srv, &[("me@gmail.com", "google")]);
+    let dir = config.support_directory.parent().unwrap().join("omp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let offline = offline_omp(&dir);
+    call(&engine, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": offline.display().to_string() })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine, "config.set", json!({ "key": "aiTagging.devices", "value": "" })).unwrap();
+
+    wait_until("inbox loaded", || {
+        call(&engine, "mail.list", json!({ "limit": 20, "cached": true }))
+            .is_ok_and(|listed| listed["conversations"].as_array().unwrap().len() == 1)
+    });
+    let all_mail = call(&engine, "mail.list", json!({ "mailbox": "all", "limit": 20 })).unwrap();
+    let all_ids: BTreeSet<String> = all_mail["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    for id in ["me@gmail.com|a1@x", "me@gmail.com|a2@x", "me@gmail.com|a3@x", "me@gmail.com|a4@x"] {
+        assert!(all_ids.contains(id), "missing {id} in {all_ids:?}");
+    }
+
+    // 1. Partial --waiting false on a1 (no provisional): adopts Notifications + Finance, clears Waiting.
+    let res1 = call(&engine, "mail.tag", json!({ "ids": ["me@gmail.com|a1@x"], "waiting": false })).unwrap();
+    assert_eq!(res1["failed"], json!([]));
+    assert_eq!(res1["done"][0]["category"], json!("notification"));
+    assert_eq!(res1["done"][0]["waiting"], json!(false));
+    assert_eq!(res1["done"][0]["labels"], json!(["Finance"]));
+
+    // 2. Partial --add-labels on a2 (has CATEGORY_PERSONAL provisional = people): must NOT overwrite
+    //    server category Invitations or drop Trip.
+    let res2 = call(&engine, "mail.tag", json!({ "ids": ["me@gmail.com|a2@x"], "add-labels": ["Urgent"] })).unwrap();
+    assert_eq!(res2["failed"], json!([]));
+    assert_eq!(res2["done"][0]["category"], json!("invitation"));
+    assert_eq!(res2["done"][0]["waiting"], json!(true));
+    assert_eq!(res2["done"][0]["labels"], json!(["Urgent", "Trip"]));
+
+    // 3. Partial --remove-labels on a3 (no provisional): adopts People + Work, removes Work;
+    //    undo restores People + Work.
+    let res3 = call(&engine, "mail.tag", json!({ "ids": ["me@gmail.com|a3@x"], "remove-labels": ["Work"] })).unwrap();
+    assert_eq!(res3["failed"], json!([]));
+    assert_eq!(res3["done"][0]["category"], json!("people"));
+    assert_eq!(res3["done"][0]["waiting"], json!(false));
+    assert_eq!(res3["done"][0]["labels"], json!([]));
+
+    wait_until("partial edits pushed to Gmail", || {
+        let g = gmail.lock().unwrap();
+        g.names("a1") == names(&["Notifications", "Mailstream/Finance"])
+            && g.names("a2") == names(&["Invitations", "Waiting on you", "Mailstream/Urgent", "Mailstream/Trip"])
+            && g.names("a3") == names(&["People"])
+    });
+
+    let step = res3["undo"].as_i64().expect("undo step for a3");
+    call(&engine, "mail.undo", json!({ "step": step })).unwrap();
+    let after_undo = call(&engine, "mail.list", json!({ "mailbox": "all", "limit": 20 })).unwrap();
+    let a3 = after_undo["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == json!("me@gmail.com|a3@x"))
+        .expect("a3 in all mail");
+    assert_eq!(a3["category"], json!("people"));
+    assert_eq!(a3["labels"], json!(["Work"]));
+
+    // 4. When account is in aiTagging.localOnlyAccounts, server tags are NOT adopted as edit base.
+    call(&engine, "config.set", json!({ "key": "aiTagging.localOnlyAccounts", "value": "me@gmail.com" })).unwrap();
+    let res4 = call(&engine, "mail.tag", json!({ "ids": ["me@gmail.com|a4@x"], "waiting": true })).unwrap();
+    assert_eq!(res4["done"], json!([]));
+    assert_eq!(res4["failed"].as_array().unwrap().len(), 1);
+    assert!(res4["failed"][0]["message"].as_str().unwrap().contains("has no AI tag yet"));
+
+    drop(engine);
+    cleanup(&config);
+}
+

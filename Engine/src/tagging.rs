@@ -1416,7 +1416,7 @@ impl Tagging {
             return Err(OFF_MESSAGE.into());
         }
         let key = key(conversation);
-        let existing = kept(&state.tags, conversation, &key);
+        let existing = Self::existing_tag(&state, conversation, &key, local_only);
         let Some(mut tag) = existing.clone().or_else(|| {
             category.or_else(|| provisional(conversation).map(|tag| tag.category)).map(|category| ConversationTag {
                 category,
@@ -1460,9 +1460,34 @@ impl Tagging {
         Ok(tag)
     }
 
-    /// The tag kept for the conversation (`kept`), its waiting flag as stored (not lapsed).
+    /// The tag currently held for `conversation`, its waiting flag as stored (not lapsed):
+    /// locally kept (`kept`), else adopted from the envelope's server tags when the account syncs
+    /// and tagging is not in a retag pass or remote retag grace window.
+    fn existing_tag(
+        state: &State,
+        conversation: &Conversation,
+        key: &str,
+        local_only: bool,
+    ) -> Option<ConversationTag> {
+        kept(&state.tags, conversation, key).or_else(|| {
+            if !local_only
+                && !state.retagging
+                && !state.in_remote_retag_grace()
+                && let Step::Adopt(tag) = tagsync::reconcile(None, &conversation.latest().envelope.tags, now(), true)
+            {
+                Some(tag)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// The tag kept for the conversation (`kept`), else adopted from its envelope's server tags,
+    /// its waiting flag as stored (not lapsed).
     fn stored(&self, conversation: &Conversation) -> Option<ConversationTag> {
-        kept(&self.state().tags, conversation, &key(conversation))
+        let local_only = self.local_only_accounts().contains(&conversation.account.to_lowercase());
+        let state = self.state();
+        Self::existing_tag(&state, conversation, &key(conversation), local_only)
     }
 
     /// Puts back `before`, a tag a correction replaced (`mail.undo`, MS-280); for an account that
