@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 use crate::engine::{
     self, Account, CalendarAgenda, CalendarItem, Category, ChatSpaces, ChatThread, ChatUser,
     Conversation, DeviceSyncStatus, Event, InvitationStatus, ListQuery, Mailbox, MailboxRole,
-    Message, RemoteContent, SettingEntry, SettingValue, Settings, Status, Thread,
+    Message, RemoteContent, SettingEntry, SettingValue, Settings, Status, SyncScope, Thread,
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -3511,6 +3511,7 @@ mod tests {
                     minimum: None,
                     maximum: None,
                     choices: Vec::new(),
+                    sync_scope: SyncScope::UserScalar,
                 },
                 SettingEntry {
                     key: "gpui.showFrameRate".into(),
@@ -3521,6 +3522,7 @@ mod tests {
                     minimum: None,
                     maximum: None,
                     choices: Vec::new(),
+                    sync_scope: SyncScope::Device,
                 },
             ],
             issues: Vec::new(),

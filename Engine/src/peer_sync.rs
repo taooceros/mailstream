@@ -41,6 +41,9 @@
 //!   `tag: null` is a tombstone.
 //! - `v1/tag-epoch` (MS-503): `{"at": …}`, latest `mail.retag` clear timestamp; tag entries with
 //!   `at <= epoch` are superseded.
+//! - `v1/state/<domain>/<blake3-32-hex>` (MS-509): `{"domain": …, "key": …, "value": <json>|null, "at": …}`,
+//!   unified user-synced application state (e.g. `started`, `calendar`, `autoread`); `value: null`
+//!   is a tombstone.
 //!
 //! Each device writes with its own author, so a key holds one entry per device that wrote it.
 //! Readers take the entry with the latest `at` (`lastSeen` for devices), on a tie the one of the
@@ -143,6 +146,7 @@ const PUSH_CONFIG: &str = "v1/push/";
 const PUSH_REG: &str = "v1/pushreg/";
 pub(crate) const TAG: &str = "v1/tag/";
 pub(crate) const TAG_EPOCH: &str = "v1/tag-epoch";
+pub(crate) const STATE: &str = "v1/state/";
 /// What the cloud drop's secret is derived from besides the group's write key and the drop key.
 const DROP_SECRET_CONTEXT: &str = "mailstream device sync drop secret v2";
 /// What a device signs to announce its credential key: this, its endpoint id, the key and when.
@@ -233,6 +237,9 @@ pub struct Snapshot {
     /// Latest group-wide `mail.retag` clear timestamp (Unix ms); tag entries with `at <= epoch`
     /// are superseded (MS-503).
     pub tag_epoch: Option<u64>,
+    /// Unified application-owned user state entries (`v1/state/<domain>/<hash>`), grouped by
+    /// domain then logical key; `None` is a tombstone (MS-509).
+    pub states: BTreeMap<String, BTreeMap<String, Stamped<Option<Value>>>>,
     /// Keys left out above because a value is still downloading: what they hold is unknown,
     /// not absent.
     pub pending: BTreeSet<String>,
@@ -254,6 +261,22 @@ pub fn tag_entry_key(tag_key: &str) -> String {
 
 fn tag_key_hash(tag_key: &str) -> String {
     blake3::hash(tag_key.as_bytes()).to_hex()[..32].to_string()
+}
+/// Only the user-state subset of [`Snapshot`] (`v1/state/*`), read without touching other prefixes (MS-509).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatesSnapshot {
+    pub entries: BTreeMap<String, BTreeMap<String, Stamped<Option<Value>>>>,
+    /// `v1/state/...` doc keys whose blobs are still downloading.
+    pub pending: BTreeSet<String>,
+}
+
+/// Stable ASCII key in the sync group document for a user-state entry (`v1/state/<domain>/<hash>`).
+pub fn state_entry_key(domain: &str, key: &str) -> String {
+    format!("{STATE}{domain}/{}", state_key_hash(key))
+}
+
+fn state_key_hash(key: &str) -> String {
+    blake3::hash(key.as_bytes()).to_hex()[..32].to_string()
 }
 
 /// How a device came into the group, or left it.
@@ -431,6 +454,15 @@ struct TagEpochValue {
     at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StateValue {
+    domain: String,
+    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+    at: u64,
+}
+
 /// `sync.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -573,6 +605,10 @@ struct Inner {
     tag_changes: AtomicU64,
     /// Content-addressed cache of parsed `TagValue` blobs (BLAKE3 hashes are immutable).
     parsed_tags: StdMutex<HashMap<Hash, TagValue>>,
+    /// Monotonic counter bumped whenever remote `v1/state/*` entries may have arrived (MS-509).
+    state_changes: AtomicU64,
+    /// Content-addressed cache of parsed `StateValue` blobs (BLAKE3 hashes are immutable).
+    parsed_states: StdMutex<HashMap<Hash, StateValue>>,
 }
 
 /// The group this device is in, if any.
@@ -717,6 +753,8 @@ impl PeerSync {
                 missing_download: tokio::sync::Mutex::new(()),
                 tag_changes: AtomicU64::new(1),
                 parsed_tags: StdMutex::new(HashMap::new()),
+                state_changes: AtomicU64::new(1),
+                parsed_states: StdMutex::new(HashMap::new()),
             }
         });
         let sync = Self { watchers: watch_network(&inner, foreground, reconcile_interval), inner };
@@ -776,6 +814,11 @@ impl PeerSync {
         self.inner.tag_changes.load(Ordering::Acquire)
     }
 
+    /// Monotonic counter bumped whenever remote `v1/state/*` entries may have changed (MS-509).
+    pub fn state_changes(&self) -> u64 {
+        self.inner.state_changes.load(Ordering::Acquire)
+    }
+
     /// Starts a new group with this device in it, carrying over what the current group holds
     /// (trusted senders, settings and account records, at their times; no credential keys or
     /// sealed credentials, which belong to the old group's devices), and leaves the current one:
@@ -810,6 +853,12 @@ impl PeerSync {
                 if tag.at > tag_epoch {
                     let value = TagValue { key: key.clone(), tag: tag.value, at: tag.at };
                     inner.put(&doc, tag_entry_key(&key), &value).await?;
+                }
+            }
+            for (domain, entries) in carried.states {
+                for (key, stamped) in entries {
+                    let value = StateValue { domain: domain.clone(), key: key.clone(), value: stamped.value, at: stamped.at };
+                    inner.put(&doc, state_entry_key(&domain, &key), &value).await?;
                 }
             }
         }
@@ -968,6 +1017,13 @@ impl PeerSync {
         self.inner.read_tags(doc).await
     }
 
+    /// Only the group's unified user-state entries (`v1/state/*`, MS-509).
+    pub async fn states_snapshot(&self) -> Result<StatesSnapshot> {
+        let group = self.inner.group.lock().await;
+        let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
+        self.inner.read_states(doc).await
+    }
+
     /// Records `address` (any case) as trusted or not at `at` (Unix ms); `false` when the group
     /// already holds a value from `at` or later, which stays.
     pub async fn set_trusted(&self, address: &str, trusted: bool, at: u64) -> Result<bool> {
@@ -1084,6 +1140,35 @@ impl PeerSync {
     /// already holds an epoch from `at` or later (MS-503).
     pub async fn set_tag_epoch(&self, at: u64) -> Result<bool> {
         self.set(TAG_EPOCH.to_string(), &TagEpochValue { at }, at).await
+    }
+
+    /// Records one unified user-state entry (`None`: tombstone) under `v1/state/<domain>/<hash>`
+    /// at `at` (Unix ms); `false` when the group already holds an entry from `at` or later (MS-509).
+    pub async fn set_state(&self, domain: &str, key: &str, value: Option<Value>, at: u64) -> Result<bool> {
+        let doc_key = state_entry_key(domain, key);
+        self.set(doc_key, &StateValue { domain: domain.to_string(), key: key.to_string(), value, at }, at).await
+    }
+
+    /// Batch-records multiple unified user-state entries under one group lock; returns `(domain, key)`
+    /// pairs that were written (MS-509).
+    pub async fn set_states(&self, writes: Vec<(String, String, Option<Value>, u64)>) -> Result<Vec<(String, String)>> {
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inner = &self.inner;
+        let group = inner.group.lock().await;
+        let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
+        let mut written = Vec::new();
+        for (domain, key, value, at) in writes {
+            let doc_key = state_entry_key(&domain, &key);
+            let current = inner.collect(doc, Query::key_exact(&doc_key).build()).await?;
+            if current.iter().any(|found| found.record.as_ref().is_some_and(|record| record.at() >= at)) {
+                continue;
+            }
+            inner.put(doc, doc_key, &StateValue { domain: domain.clone(), key: key.clone(), value, at }).await?;
+            written.push((domain, key));
+        }
+        Ok(written)
     }
 
     /// Removes device `id` (an endpoint id) from the group (MS-396): records its removal, so
@@ -1219,6 +1304,26 @@ impl PeerSync {
         if tag_wrote {
             inner.tag_changes.fetch_add(1, Ordering::Release);
         }
+        let mut state_wrote = false;
+        for (domain, entries) in &incoming.states {
+            for (key, stamped) in entries {
+                let have = current.states.get(domain).and_then(|map| map.get(key)).map(|have| have.at);
+                if newer(stamped.at, have) {
+                    let value = StateValue {
+                        domain: domain.clone(),
+                        key: key.clone(),
+                        value: stamped.value.clone(),
+                        at: stamped.at,
+                    };
+                    inner.put(doc, state_entry_key(domain, key), &value).await?;
+                    wrote = true;
+                    state_wrote = true;
+                }
+            }
+        }
+        if state_wrote {
+            inner.state_changes.fetch_add(1, Ordering::Release);
+        }
         Ok(wrote)
     }
 
@@ -1335,6 +1440,7 @@ impl Inner {
         };
         group.doc = Some(doc);
         self.tag_changes.fetch_add(1, Ordering::Release);
+        self.state_changes.fetch_add(1, Ordering::Release);
         if let Some(doc) = active_doc {
             self.spawn_missing_downloads(doc, Vec::new());
         }
@@ -1366,6 +1472,7 @@ impl Inner {
         group.file.namespace = Some(doc.id().to_string());
         group.doc = Some(doc);
         self.tag_changes.fetch_add(1, Ordering::Release);
+        self.state_changes.fetch_add(1, Ordering::Release);
         group.file.write(&self.directory)
     }
 
@@ -1463,6 +1570,7 @@ impl Inner {
         doc.start_sync(nodes).await.map_err(failed)?;
         drop(group);
         self.tag_changes.fetch_add(1, Ordering::Release);
+        self.state_changes.fetch_add(1, Ordering::Release);
         self.services_online();
         self.spawn_missing_downloads(doc, extra_peers);
         Ok(())
@@ -1521,6 +1629,7 @@ impl Inner {
             if download_batch(other_hashes, candidate_peers(&inner)).await {
                 inner.gate.load(&doc).await;
                 inner.tag_changes.fetch_add(1, Ordering::Release);
+                inner.state_changes.fetch_add(1, Ordering::Release);
                 inner.changes.send_modify(|count| *count += 1);
             }
         });
@@ -1546,6 +1655,9 @@ impl Inner {
         snapshot.tags = tags.tags;
         snapshot.tag_epoch = tags.tag_epoch;
         snapshot.pending.extend(tags.pending);
+        let states = self.read_states(doc).await?;
+        snapshot.states = states.entries;
+        snapshot.pending.extend(states.pending);
         Ok(snapshot)
     }
 
@@ -1557,7 +1669,7 @@ impl Inner {
         while let Some(entry) = entries.next().await {
             let entry = entry.map_err(failed)?;
             let Ok(key) = std::str::from_utf8(entry.key()) else { continue };
-            if key.starts_with(TAG) || key == TAG_EPOCH {
+            if key.starts_with(TAG) || key == TAG_EPOCH || key.starts_with(STATE) {
                 continue;
             }
             let hash = entry.content_hash();
@@ -1626,7 +1738,7 @@ impl Inner {
                 Record::PushReg(registration) => {
                     snapshot.push_registrations.insert(key[PUSH_REG.len()..].to_string(), registration);
                 }
-                Record::Tag(_) | Record::TagEpoch(_) => {}
+                Record::Tag(_) | Record::TagEpoch(_) | Record::State(_) => {}
             }
         }
         Ok(snapshot)
@@ -1700,6 +1812,62 @@ impl Inner {
         }
         Ok(out)
     }
+
+    async fn read_states(&self, doc: &Doc) -> Result<StatesSnapshot> {
+        let mut out = StatesSnapshot::default();
+        let blobs = self.blob_store().blobs();
+        let mut entries = pin!(doc.get_many(Query::key_prefix(STATE).build()).await.map_err(failed)?);
+        let mut newest: BTreeMap<String, ((u64, [u8; 32]), StateValue)> = BTreeMap::new();
+        let mut seen_hashes = HashSet::new();
+        while let Some(entry) = entries.next().await {
+            let entry = entry.map_err(failed)?;
+            let Ok(doc_key) = std::str::from_utf8(entry.key()) else { continue };
+            let Some(rest) = doc_key.strip_prefix(STATE) else { continue };
+            let Some((domain, suffix)) = rest.split_once('/') else { continue };
+            let hash = entry.content_hash();
+            seen_hashes.insert(hash);
+            let cached = self.parsed_states.lock().expect("state cache lock").get(&hash).cloned();
+            let value = match cached {
+                Some(val) => {
+                    if val.domain != domain || state_key_hash(&val.key) != suffix {
+                        continue;
+                    }
+                    val
+                }
+                None => {
+                    let data = match blobs.status(hash).await {
+                        Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
+                        _ => None,
+                    };
+                    let Some(data) = data else {
+                        out.pending.insert(doc_key.to_string());
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_slice::<StateValue>(&data) else { continue };
+                    if val.domain != domain || state_key_hash(&val.key) != suffix {
+                        continue;
+                    }
+                    self.parsed_states.lock().expect("state cache lock").insert(hash, val.clone());
+                    val
+                }
+            };
+            let rank = (value.at, *entry.author().as_bytes());
+            if newest.get(doc_key).is_none_or(|(kept, _)| rank > *kept) {
+                newest.insert(doc_key.to_string(), (rank, value));
+            }
+        }
+        self.parsed_states.lock().expect("state cache lock").retain(|hash, _| seen_hashes.contains(hash));
+        for (doc_key, (_, value)) in newest {
+            if out.pending.contains(&doc_key) {
+                continue;
+            }
+            out.entries
+                .entry(value.domain)
+                .or_default()
+                .insert(value.key, Stamped { value: value.value, at: value.at });
+        }
+        Ok(out)
+    }
 }
 
 /// One device's entry for a key: its author's bytes and, once downloaded, its value.
@@ -1724,6 +1892,7 @@ enum Record {
     PushReg(PushRegistration),
     Tag(TagValue),
     TagEpoch(TagEpochValue),
+    State(StateValue),
 }
 
 impl Record {
@@ -1759,6 +1928,10 @@ impl Record {
             (tag_key_hash(&value.key) == hash).then_some(Self::Tag(value))
         } else if key == TAG_EPOCH {
             serde_json::from_slice(data).ok().map(Self::TagEpoch)
+        } else if let Some(rest) = key.strip_prefix(STATE) {
+            let (domain, hash) = rest.split_once('/')?;
+            let value: StateValue = serde_json::from_slice(data).ok()?;
+            (value.domain == domain && state_key_hash(&value.key) == hash).then_some(Self::State(value))
         } else {
             None
         }
@@ -1780,6 +1953,7 @@ impl Record {
             Self::PushReg(registration) => registration.at,
             Self::Tag(value) => value.at,
             Self::TagEpoch(epoch) => epoch.at,
+            Self::State(value) => value.at,
         }
     }
 }
@@ -1815,10 +1989,16 @@ fn follow<E: Send + 'static>(
                 {
                     inner.tag_changes.fetch_add(1, Ordering::Release);
                 }
+                if key.starts_with(STATE.as_bytes())
+                    && let Some(inner) = inner.upgrade()
+                {
+                    inner.state_changes.fetch_add(1, Ordering::Release);
+                }
                 changes.send_modify(|count| *count += 1);
             } else if let Ok(LiveEvent::ContentReady { .. }) = event {
                 if let Some(inner) = inner.upgrade() {
                     inner.tag_changes.fetch_add(1, Ordering::Release);
+                    inner.state_changes.fetch_add(1, Ordering::Release);
                 }
                 changes.send_modify(|count| *count += 1);
             } else if let Ok(LiveEvent::SyncFinished(sync)) = event

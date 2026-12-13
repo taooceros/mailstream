@@ -63,6 +63,7 @@ pub mod settings;
 #[cfg(feature = "shots")]
 pub mod shots;
 pub mod signal;
+mod state_sync;
 mod sync_invite;
 pub mod sync_node;
 pub mod tagging;
@@ -458,6 +459,8 @@ struct Core {
     host_push: Option<push::PushSettings>,
     /// Host foreground state (`true` on desktop/CLI/daemon; toggled on mobile, MS-454).
     foreground: tokio::sync::watch::Sender<bool>,
+    /// Strong handles keeping registered [`state_sync::UserStateHost`]s alive for `DeviceSync`.
+    _state_hosts: Vec<Arc<dyn state_sync::UserStateHost>>,
 }
 
 /// One engine; the FFI host keeps one per process.
@@ -606,6 +609,11 @@ impl Engine {
             }
         });
         let notified = Arc::new(notifications::NotifiedLog::new(directory));
+        let state_hosts: Vec<Arc<dyn state_sync::UserStateHost>> = vec![
+            mail.started_state_host(),
+            calendar.state_host(),
+            mail.auto_read_state_host(),
+        ];
         let core = Arc::new(Core {
             settings,
             accounts,
@@ -623,15 +631,31 @@ impl Engine {
             support_directory: directory.clone(),
             host_push,
             foreground,
+            _state_hosts: state_hosts,
         });
         if let Some(sync) = &core.device_sync {
             let host: std::sync::Weak<dyn account_sync::AccountHost> = Arc::downgrade(&core) as _;
             sync.attach_accounts(host);
             sync.attach_tags(Arc::downgrade(core.mail.tagging()));
+            for host in &core._state_hosts {
+                sync.attach_state_host(Arc::downgrade(host));
+            }
             let sync_weak = Arc::downgrade(sync);
             core.mail.tagging().on_sync_change(move || {
                 if let Some(sync) = sync_weak.upgrade() {
                     sync.tags_changed();
+                }
+            });
+            let sync_weak = Arc::downgrade(sync);
+            core.mail.on_state_change(move || {
+                if let Some(sync) = sync_weak.upgrade() {
+                    sync.states_changed();
+                }
+            });
+            let sync_weak = Arc::downgrade(sync);
+            core.calendar.on_state_change(move || {
+                if let Some(sync) = sync_weak.upgrade() {
+                    sync.states_changed();
                 }
             });
             let sync_weak = Arc::downgrade(sync);

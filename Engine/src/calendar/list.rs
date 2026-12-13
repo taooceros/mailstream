@@ -67,11 +67,17 @@ impl CalendarStore {
             _ => EngineError::new("provider", error.message),
         })?;
         let answer = answers::json(&added);
+        let added_id = added.id.clone();
         self.changed(account, move |copy| {
             copy.calendars.retain(|calendar| calendar.id != added.id);
             copy.choices.insert(added.id.clone(), true);
             copy.calendars.push(added);
         });
+        {
+            let mut state = self.state();
+            self.record_choice_edit(&mut state, account, &added_id);
+        }
+        self.notify_state_change();
         Ok(answer)
     }
 
@@ -108,7 +114,12 @@ impl CalendarStore {
             copy.choices.remove(&id);
             copy.parts.remove(&id);
         });
+        {
+            let mut state = self.state();
+            self.record_choice_removal(&mut state, account, &id);
+        }
         self.cache.remove_calendar_part(account, &id);
+        self.notify_state_change();
         Ok(json!({ "removed": true }))
     }
 }

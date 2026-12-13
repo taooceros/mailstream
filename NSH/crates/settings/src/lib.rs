@@ -24,8 +24,8 @@ use nsh_core::prelude::*;
 use mailstream_nsh_core::design::{Colors, account_color, icon, icon_button, icons, island_shadow, tag_chip};
 use mailstream_nsh_core::engine::{
     self, Account, AutoReadEntry, AutoReadLog, AutoReadReason, Category, DeviceSyncStatus,
-    OAuthClientInfo, Provider, SettingEntry, SettingValue, SyncDevice, SyncMail, SyncTicket,
-    TaggingStatus,
+    OAuthClientInfo, Provider, SettingEntry, SettingValue, SyncDevice, SyncMail, SyncScope,
+    SyncTicket, TaggingStatus,
 };
 use mailstream_nsh_core::notifications;
 use mailstream_nsh_core::store::{self, AppearanceChoice, READER_RENDERER_KEY, ReaderRenderer};
@@ -110,6 +110,7 @@ pub fn setting_title(key: &str) -> &str {
         "notifications.enabled" => "System notifications",
         "notifications.mail" => "Mail notifications",
         "notifications.chat" => "Google Chat notifications",
+        "notifications.otp" => "Verification codes (OTP)",
         "gpui.showFrameRate" => "Show frame rate",
         "gpui.listWidth" => "List width (‰ of the window)",
         "gpui.calendarWidth" => "Calendar width (‰ of the window)",
@@ -1404,10 +1405,18 @@ fn appearance_card() -> View {
                 .border_t_1()
                 .border_color(Colors::line())
                 .child(
-                    text("Theme")
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(Colors::text()),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text("Theme")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text()),
+                        )
+                        .child(sync_scope_badge(SyncScope::Device)),
                 )
                 .child(
                     view()
@@ -1437,10 +1446,18 @@ fn appearance_card() -> View {
                         .min_w(px(160.0))
                         .gap(px(2.0))
                         .child(
-                            text("HTML Mail Renderer")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(Colors::text()),
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text("HTML Mail Renderer")
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Colors::text()),
+                                )
+                                .child(sync_scope_badge(SyncScope::Device)),
                         )
                         .child(
                             text("Blitz draws HTML in Rust for single-scroll reading; WebView uses the platform browser engine.")
@@ -1474,10 +1491,18 @@ fn appearance_card() -> View {
                         .min_w(px(0.0))
                         .gap(px(2.0))
                         .child(
-                            text("Performance Monitor (FPS / Main / Core)")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(Colors::text()),
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text("Performance Monitor (FPS / Main / Core)")
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Colors::text()),
+                                )
+                                .child(sync_scope_badge(SyncScope::Device)),
                         )
                         .child(
                             text("Shows live NSH frame time, drop rate, CPU and memory HUD.")
@@ -2093,7 +2118,7 @@ fn device_sync_card() -> View {
 
     settings_card(
         "Device sync",
-        "Syncs your accounts, trusted senders, auto-read, and AI tagging preferences directly between your devices with iroh; sign-ins travel encrypted for each device. Off until enabled or paired, so Mailstream does not connect to a relay on its own.",
+        "Syncs accounts, synced settings, AI tags, archived started threads, calendar visibility, and auto-read state directly between your devices with iroh; sign-ins travel encrypted for each device. Settings marked \"This device\" stay local. Off until enabled or paired, so Mailstream does not connect to a relay on its own.",
     )
     .test_id("device-sync-card")
     // 1. Loading / Status / Master switch / This device / Paired devices
@@ -3124,6 +3149,23 @@ fn setting_row(entry: SettingEntry) -> View {
     row.child(field_error_line(key_for_err))
 }
 
+fn sync_scope_label(scope: SyncScope) -> &'static str {
+    if scope.is_synced() {
+        "Synced across devices"
+    } else {
+        "This device"
+    }
+}
+
+fn sync_scope_badge(scope: SyncScope) -> View {
+    let (bg, fg, tid) = if scope.is_synced() {
+        (Colors::accent_soft(), Colors::accent(), "setting-scope-synced")
+    } else {
+        (Colors::chip(), Colors::muted(), "setting-scope-device")
+    };
+    tag_chip(sync_scope_label(scope), bg, fg).test_id(tid)
+}
+
 fn setting_label(entry: &SettingEntry, range: Option<String>) -> View {
     let meta_key = match range {
         Some(r) => format!("{} · {r}", entry.key),
@@ -3134,10 +3176,18 @@ fn setting_label(entry: &SettingEntry, range: Option<String>) -> View {
         .min_w(px(0.0))
         .gap(px(2.0))
         .child(
-            text(setting_title(&entry.key).to_owned())
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(Colors::text()),
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(setting_title(&entry.key).to_owned())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(Colors::text()),
+                )
+                .child(sync_scope_badge(entry.sync_scope)),
         )
         .child(
             text(entry.summary.clone())
@@ -4452,6 +4502,28 @@ mod tests {
         assert!(shown.iter().any(|e| e.key == "remoteContent.trustedSenders"));
         assert!(shown.iter().any(|e| e.key == "gpui.listWidth"));
         assert!(shown.iter().any(|e| e.key == "gpui.showFrameRate"));
+    }
+
+    #[test]
+    fn engine_settings_expose_declarative_sync_scope_labels() {
+        let defaults = mailstream::setting_defaults();
+        let scope_of = |key: &str| {
+            defaults
+                .iter()
+                .find(|entry| entry.key == key)
+                .unwrap_or_else(|| panic!("missing setting {key}"))
+                .sync_scope
+        };
+        assert_eq!(scope_of("aiTagging.enabled"), SyncScope::UserScalar);
+        assert_eq!(scope_of("autoRead.enabled"), SyncScope::UserScalar);
+        assert_eq!(scope_of("remoteContent.trustedSenders"), SyncScope::UserSet);
+        assert_eq!(scope_of("notifications.mail"), SyncScope::Device);
+        assert_eq!(scope_of("sync.pollSeconds"), SyncScope::Device);
+        assert_eq!(scope_of("aiTagging.model"), SyncScope::Device);
+        assert_eq!(scope_of("nsh.readerRenderer"), SyncScope::Device);
+        assert_eq!(sync_scope_label(SyncScope::UserScalar), "Synced across devices");
+        assert_eq!(sync_scope_label(SyncScope::UserSet), "Synced across devices");
+        assert_eq!(sync_scope_label(SyncScope::Device), "This device");
     }
 
     #[test]

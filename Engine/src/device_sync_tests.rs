@@ -1179,3 +1179,359 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
     drop(engine_b);
     drop(engine_a);
 }
+
+/// MS-509: every `SyncScope::Device` setting (notifications, AI runtime parameters, polling
+/// intervals, renderer and layout preferences) stays strictly local and never enters the group.
+#[test]
+fn device_local_settings_never_enter_sync_group() {
+    use crate::settings::{Setting, SyncScope};
+
+    let lookup = MemoryLookup::new();
+    let (cfg_a, cfg_b) = (sync_config(&lookup), sync_config(&lookup));
+    let engine_a = Engine::start(cfg_a.clone());
+    let engine_b = Engine::start(cfg_b.clone());
+
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    let ticket = call(&engine_a, "sync.pair_ticket", json!({}))
+        .unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    until("both engines paired", || {
+        call(&engine_a, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+            && call(&engine_b, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+    });
+
+    let local_edits = [
+        ("notifications.enabled", "false"),
+        ("notifications.mail", "off"),
+        ("notifications.chat", "false"),
+        ("notifications.otp", "false"),
+        ("aiTagging.backend", "apple"),
+        ("aiTagging.model", "large"),
+        ("aiTagging.ompPath", "/custom/omp"),
+        ("aiTagging.batchSize", "42"),
+        ("aiTagging.passLimit", "300"),
+        ("aiTagging.backoffSeconds", "600"),
+        ("sync.pollSeconds", "180"),
+        ("sync.pushPollSeconds", "1800"),
+        ("chat.pollSeconds", "30"),
+        ("nsh.readerRenderer", "webview"),
+        ("gpui.showFrameRate", "true"),
+        ("gpui.listWidth", "510"),
+        ("gpui.calendarWidth", "520"),
+        ("flutter.showFrameRate", "true"),
+        ("flutter.listWidth", "530"),
+        ("flutter.calendarWidth", "540"),
+    ];
+    for (key, value) in local_edits {
+        assert_eq!(Setting::named(key).unwrap().sync_scope(), SyncScope::Device, "{key}");
+        call(&engine_a, "config.set", json!({ "key": key, "value": value })).unwrap();
+    }
+    // Also flip one synced setting as a barrier so we know A -> B sync has completed.
+    call(&engine_a, "config.set", json!({ "key": "autoRead.days", "value": "9" })).unwrap();
+    until("B receives barrier synced setting", || setting_value(&engine_b, "autoRead.days") == json!(9));
+
+    // Every device-local setting on B must stay at its default.
+    for (key, _) in local_edits {
+        let setting = Setting::named(key).unwrap();
+        assert_eq!(setting_value(&engine_b, key), setting.default_value(), "{key} leaked to B");
+    }
+
+    // Inspect the raw PeerSync doc on A: zero `SyncScope::Device` keys in `v1/setting/*`.
+    drop(engine_b);
+    drop(engine_a);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let snap = rt.block_on(async {
+        let peer = PeerSync::open_on(&cfg_a.support_directory, Network::Loopback(MemoryLookup::new()))
+            .await
+            .unwrap();
+        let snap = peer.snapshot().await.unwrap();
+        peer.shutdown().await;
+        snap
+    });
+    for key in snap.settings.keys() {
+        let setting = Setting::named(key).unwrap();
+        assert_eq!(setting.sync_scope(), SyncScope::UserScalar, "unexpected setting {key} in sync group");
+    }
+}
+
+/// Combined Gmail + Google Calendar fake server for testing `startedThreads`, `calendar.choices`,
+/// and `autoRead.handled` sync across paired engines (MS-509).
+pub(crate) fn user_state_server(
+    mail_mutations: Arc<std::sync::Mutex<Vec<Value>>>,
+    calendar_fetches: Arc<std::sync::Mutex<Vec<String>>>,
+) -> crate::testkit::FakeServer {
+    use crate::calendar_api::{local_day, local_midnight};
+    use crate::mail_tests::{gmail_batch, header};
+    use crate::model::iso8601;
+    use crate::testkit::{FakeRequest, FakeServer, Reply, token_reply};
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    let day = 86_400_000.0;
+    let cal_at = |days: i64, hour: f64| iso8601(local_midnight(&local_day(days)).unwrap() + hour * 3600.0);
+
+    let mut metadata: std::collections::HashMap<String, Value> = [
+        // Fresh + stale newsletters from the same sender, plus a 5-day-old notification, plus an unanswered started thread.
+        json!({
+            "id": "n1", "threadId": "t-n1", "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": ((now_ms - 0.1 * day) as i64).to_string(), "sizeEstimate": 100,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "Shop <deals@shop.com>"), header("To", "Me <me@gmail.com>"),
+                header("Subject", "Weekend sale"), header("Message-ID", "<n1@x>"),
+            ]},
+        }),
+        json!({
+            "id": "n2", "threadId": "t-n2", "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": ((now_ms - 1.0 * day) as i64).to_string(), "sizeEstimate": 100,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "Shop <deals@shop.com>"), header("To", "Me <me@gmail.com>"),
+                header("Subject", "Flash sale"), header("Message-ID", "<n2@x>"),
+            ]},
+        }),
+        json!({
+            "id": "a1", "threadId": "t-a1", "labelIds": ["INBOX", "UNREAD"],
+            "internalDate": ((now_ms - 5.0 * day) as i64).to_string(), "sizeEstimate": 100,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "Bank <alerts@bank.com>"), header("To", "Me <me@gmail.com>"),
+                header("Subject", "Statement ready"), header("Message-ID", "<a1@x>"),
+            ]},
+        }),
+        json!({
+            "id": "s2", "threadId": "t5", "labelIds": ["SENT"],
+            "internalDate": ((now_ms - 0.05 * day) as i64).to_string(), "sizeEstimate": 100,
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "Me <me@gmail.com>"), header("To", "Ann <ann@x.com>"),
+                header("Subject", "Kickoff"), header("Message-ID", "<s2@x>"),
+            ]},
+        }),
+    ]
+    .into_iter()
+    .map(|msg| (msg["id"].as_str().unwrap().to_string(), msg))
+    .collect();
+    metadata.insert("t5".into(), json!({ "messages": [{ "labelIds": ["SENT"] }] }));
+
+    let tokens = AtomicUsize::new(0);
+    FakeServer::start(move |request: &FakeRequest| {
+        let path = request.path.as_str();
+        if path == "/token" {
+            return token_reply(&tokens);
+        }
+        if path == "/batch/gmail/v1" {
+            return gmail_batch(request, &metadata);
+        }
+        if let Some(cal_path) = path.strip_prefix("/calendar/v3/") {
+            return match cal_path {
+                "users/me/calendarList" => Reply::json(json!({ "items": [
+                    { "id": "me@gmail.com", "summary": "Me", "backgroundColor": "#9fe1e7", "primary": true, "selected": true },
+                    { "id": "holidays@group", "summary": "Holidays", "backgroundColor": "#f83a22", "selected": false },
+                ]})),
+                "calendars/me@gmail.com/events" => {
+                    calendar_fetches.lock().unwrap().push("me@gmail.com".into());
+                    Reply::json(json!({ "items": [
+                        { "id": "standup", "status": "confirmed", "summary": "Standup",
+                          "start": { "dateTime": cal_at(1, 10.0) }, "end": { "dateTime": cal_at(1, 10.5) } },
+                    ]}))
+                }
+                "calendars/holidays@group/events" => {
+                    calendar_fetches.lock().unwrap().push("holidays@group".into());
+                    Reply::json(json!({ "items": [
+                        { "id": "festival", "status": "confirmed", "summary": "Festival",
+                          "start": { "dateTime": cal_at(1, 14.0) }, "end": { "dateTime": cal_at(1, 15.0) } },
+                    ]}))
+                }
+                _ => Reply::status(404, json!({ "error": { "message": "Not found" } })),
+            };
+        }
+        if request.method == "POST" {
+            if let Ok(body) = serde_json::from_slice::<Value>(&request.body) {
+                mail_mutations.lock().unwrap().push(body);
+            }
+            return Reply::json(json!({}));
+        }
+        let Some(resource) = path.strip_prefix("/gmail/v1/users/me/") else {
+            return Reply::status(404, json!({ "error": { "message": "No such path" } }));
+        };
+        match resource {
+            "profile" => Reply::json(json!({ "emailAddress": "me@gmail.com", "historyId": "100" })),
+            "settings/sendAs" => Reply::json(json!({
+                "sendAs": [{ "sendAsEmail": "me@gmail.com", "displayName": "Me", "isPrimary": true }]
+            })),
+            "labels" => Reply::json(json!({ "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "SENT", "name": "SENT", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" },
+            ]})),
+            "history" => Reply::json(json!({ "historyId": "101" })),
+            "messages" => {
+                let ids: Vec<&str> = match request.param("labelIds") {
+                    Some("INBOX") => vec!["n1", "n2", "a1"],
+                    Some("SENT") => vec!["s2"],
+                    _ => vec![],
+                };
+                let items: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+                Reply::json(json!({ "messages": items, "resultSizeEstimate": ids.len() }))
+            }
+            _ => Reply::status(404, json!({ "error": { "message": "Not Found" } })),
+        }
+    })
+}
+
+/// MS-509: live cross-device sync of `startedThreads` (archive + undo tombstone),
+/// `calendar.choices` (visibility + on-demand event fetch), and `autoRead.handled` (dedup set
+/// synced without syncing local `entries`, preventing re-auto-read after undo).
+#[test]
+fn user_state_domains_sync_live_started_calendar_and_autoread() {
+    use crate::oauth::GOOGLE_CALENDARS;
+
+    let mutations = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let cal_fetches = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let server = user_state_server(mutations.clone(), cal_fetches.clone());
+    let lookup = MemoryLookup::new();
+
+    let account = json!({
+        "id": "me@gmail.com",
+        "provider": "google",
+        "label": "Personal",
+        "scopes": ["openid", "https://mail.google.com/", GOOGLE_CALENDARS],
+    });
+    let mut cfg_a = crate::testkit::server_config(&server);
+    cfg_a.device_sync = Some(Network::Loopback(lookup.clone()));
+    sign_in_all(&cfg_a, std::slice::from_ref(&account));
+
+    let mut cfg_b = crate::testkit::server_config(&server);
+    cfg_b.device_sync = Some(Network::Loopback(lookup.clone()));
+    sign_in_all(&cfg_b, std::slice::from_ref(&account));
+
+    let engine_a = Engine::start(cfg_a.clone());
+    let engine_b = Engine::start(cfg_b.clone());
+
+    // Disable real omp and server label writes so only device sync carries tags/states.
+    for engine in [&engine_a, &engine_b] {
+        call(engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": "/nonexistent/omp" })).unwrap();
+        call(engine, "config.set", json!({ "key": "aiTagging.localOnlyAccounts", "value": "[\"me@gmail.com\"]" })).unwrap();
+    }
+
+    // Pair A and B.
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    let ticket = call(&engine_a, "sync.pair_ticket", json!({}))
+        .unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    until("both engines paired", || {
+        call(&engine_a, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+            && call(&engine_b, "sync.status", json!({})).unwrap()["devices"].as_array().unwrap().len() == 2
+    });
+
+    // Wait until both A and B list the started thread "Kickoff" and initial calendar "Standup".
+    let has_subject = |engine: &Engine, subject: &str| -> bool {
+        call(engine, "mail.list", json!({ "limit": 20 }))
+            .ok()
+            .and_then(|l| l["conversations"].as_array().cloned())
+            .is_some_and(|convs| convs.iter().any(|c| c["subject"] == subject))
+    };
+    until("A and B list Kickoff", || has_subject(&engine_a, "Kickoff") && has_subject(&engine_b, "Kickoff"));
+    until("A and B load initial calendar", || {
+        let a = call(&engine_a, "calendar.events", json!({})).unwrap();
+        let b = call(&engine_b, "calendar.events", json!({})).unwrap();
+        a["events"].as_array().is_some_and(|e| e.iter().any(|ev| ev["title"] == "Standup"))
+            && b["events"].as_array().is_some_and(|e| e.iter().any(|ev| ev["title"] == "Standup"))
+    });
+
+    // --- 1. `startedThreads`: archive on A -> disappears from B; undo on A -> returns on B. ---
+    let kickoff_id = call(&engine_a, "mail.list", json!({ "limit": 20, "cached": true }))
+        .unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == "Kickoff")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let archived = call(&engine_a, "mail.archive", json!({ "ids": [kickoff_id] })).unwrap();
+    let undo_step = archived["undo"].as_u64().unwrap();
+    assert!(!has_subject(&engine_a, "Kickoff"));
+    until("B drops archived started thread Kickoff", || !has_subject(&engine_b, "Kickoff"));
+
+    // Undo archive on A -> tombstone syncs -> Kickoff reappears on B.
+    call(&engine_a, "mail.undo", json!({ "step": undo_step })).unwrap();
+    until("B restores Kickoff after undo tombstone", || has_subject(&engine_b, "Kickoff"));
+
+    // --- 2. `calendar.choices`: show hidden calendar & hide primary on A -> B fetches & updates. ---
+    cal_fetches.lock().unwrap().clear();
+    call(&engine_a, "calendar.show", json!({ "account": "me@gmail.com", "calendar": "holidays@group" })).unwrap();
+    call(&engine_a, "calendar.show", json!({ "account": "me@gmail.com", "calendar": "me@gmail.com", "off": true })).unwrap();
+    until("B applies calendar choices and fetches Festival on demand", || {
+        let agenda = call(&engine_b, "calendar.events", json!({})).unwrap();
+        let titles: Vec<&str> = agenda["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| ev["title"].as_str())
+            .collect();
+        let cals = agenda["accounts"][0]["calendars"].as_array().unwrap();
+        let primary_shown = cals.iter().find(|c| c["id"] == "me@gmail.com").and_then(|c| c["shown"].as_bool());
+        let holidays_shown = cals.iter().find(|c| c["id"] == "holidays@group").and_then(|c| c["shown"].as_bool());
+        primary_shown == Some(false) && holidays_shown == Some(true) && titles == vec!["Festival"]
+    });
+
+    // --- 3. `autoRead.handled`: A auto-reads & undoes; B receives handled set without local log
+    //        and never re-marks those conversations read. ---
+    let cid = |m: &str| format!("me@gmail.com|{m}@x");
+    for (m, cat) in [("n1", "newsletter"), ("n2", "newsletter"), ("a1", "notification")] {
+        call(&engine_a, "mail.tag", json!({ "ids": [cid(m)], "category": cat, "waiting": false })).unwrap();
+    }
+    until("B receives tags for n1/n2/a1", || {
+        let list = call(&engine_b, "mail.list", json!({ "limit": 20, "cached": true })).unwrap();
+        let convs = list["conversations"].as_array().unwrap();
+        convs.iter().any(|c| c["id"] == cid("n2") && c["category"] == "newsletter")
+            && convs.iter().any(|c| c["id"] == cid("a1") && c["category"] == "notification")
+    });
+
+    // Pause B while A runs auto-read and undoes `n2`, so B doesn't race A's 2s debounce timer
+    // locally; A keeps `a1` in its local `entries` display log while both `n2@x` and `a1@x` live
+    // in `handled`. When B resumes, B must receive `handled` (and `autoRead.enabled = true`)
+    // WITHOUT syncing A's local `entries` log, and must never re-mark `n2` or `a1` read.
+    call(&engine_b, "sync.disable", json!({})).unwrap();
+    mutations.lock().unwrap().clear();
+    call(&engine_a, "config.set", json!({ "key": "autoRead.enabled", "value": "true" })).unwrap();
+    until("A auto-reads n2 and a1", || {
+        call(&engine_a, "mail.autoread", json!({})).unwrap()["entries"].as_array().unwrap().len() == 2
+    });
+    // Undo only `n2` on A: A's local display log still keeps `a1`, while both keys stay in `handled`.
+    call(&engine_a, "mail.autoread.undo", json!({ "ids": [cid("n2")] })).unwrap();
+    assert_eq!(call(&engine_a, "mail.autoread", json!({})).unwrap()["entries"].as_array().unwrap().len(), 1);
+
+    // Resume sync on B and wait for B to receive both `autoRead.enabled = true` and `handled`.
+    call(&engine_b, "sync.enable", json!({})).unwrap();
+    until("B receives autoRead.enabled and synced handled keys", || {
+        if setting_value(&engine_b, "autoRead.enabled") != json!(true) {
+            return false;
+        }
+        let saved: Option<Value> = engine_b.runtime.block_on(async {
+            let c = crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone());
+            c.load_auto_read().await
+        });
+        saved
+            .and_then(|v| v["handled"].as_array().cloned())
+            .is_some_and(|h| h.contains(&json!("n2@x")) && h.contains(&json!("a1@x")))
+    });
+    // Local display log `entries` must NOT be synced to B (A still has `a1` in its log, B has none).
+    assert_eq!(call(&engine_b, "mail.autoread", json!({})).unwrap()["entries"], json!([]));
+    // Trigger a fresh auto-read pass on B with `autoRead.days = 1`: B must NOT re-mark n2/a1 read.
+    mutations.lock().unwrap().clear();
+    call(&engine_b, "config.set", json!({ "key": "autoRead.days", "value": "1" })).unwrap();
+    std::thread::sleep(Duration::from_millis(2600));
+    let after = mutations.lock().unwrap().clone();
+    assert!(after.is_empty(), "B must not re-auto-read undone keys synced from A; got {after:?}");
+
+    drop(engine_b);
+    drop(engine_a);
+}

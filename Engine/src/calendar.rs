@@ -12,8 +12,9 @@
 //! a Google account are added to its list and removed in [`list`].
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -25,8 +26,8 @@ use crate::cache::MailCache;
 use crate::commands::Arguments;
 use crate::mail::Mail;
 use crate::model::{Date, iso8601, now};
+use crate::state_sync::{LocalState, RemoteStateUpdate, UserStateHost};
 use crate::{EngineError, Events};
-
 mod edit;
 mod invitation;
 mod list;
@@ -110,6 +111,12 @@ struct State {
     /// Events asked of the provider for invitations the fetched window does not hold, by
     /// account and meeting, with when they were asked.
     lookups: HashMap<(String, String), (Date, Option<CalendarEvent>)>,
+    /// Local edit timestamps (Unix ms) for calendar choices, used by device sync (MS-509).
+    edited_at: HashMap<(String, String), u64>,
+    /// Calendar choices explicitly removed locally (`calendar.remove`), awaiting tombstone sync.
+    tombstones: HashMap<(String, String), u64>,
+    /// Synced calendar visibility choices received before an account's `CalendarCopy` was loaded.
+    pending_choices: HashMap<String, BTreeMap<String, bool>>,
 }
 
 pub struct CalendarStore {
@@ -123,6 +130,10 @@ pub struct CalendarStore {
     /// Wakes the timer: accounts changed.
     wake: tokio::sync::Notify,
     foreground: tokio::sync::watch::Receiver<bool>,
+    /// Signaled once `sync_accounts` has loaded cached copies from `mail.db` at least once.
+    accounts_loaded: tokio::sync::watch::Sender<bool>,
+    /// Callback invoked when local `calendar.choices` changes, waking `DeviceSync` (MS-509).
+    on_state_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl CalendarStore {
@@ -134,6 +145,7 @@ impl CalendarStore {
         events: Arc<Events>,
         foreground: tokio::sync::watch::Receiver<bool>,
     ) -> Self {
+        let (accounts_loaded, _) = tokio::sync::watch::channel(false);
         Self {
             cache: mail.cache(),
             mail,
@@ -144,9 +156,39 @@ impl CalendarStore {
             state: Mutex::new(State::default()),
             wake: tokio::sync::Notify::new(),
             foreground,
+            accounts_loaded,
+            on_state_change: Mutex::new(None),
         }
     }
 
+    /// Registers a listener invoked whenever local synced `calendar.choices` changes (MS-509).
+    pub(crate) fn on_state_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *self.on_state_change.lock().expect("calendar state change lock") = Some(Arc::new(listener));
+    }
+
+    fn notify_state_change(&self) {
+        let cb = self.on_state_change.lock().expect("calendar state change lock").clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn record_choice_edit(&self, state: &mut State, account: &str, calendar: &str) {
+        let pair = (account.to_lowercase(), calendar.to_string());
+        state.tombstones.remove(&pair);
+        state.edited_at.insert(pair, now_ms());
+    }
+
+    fn record_choice_removal(&self, state: &mut State, account: &str, calendar: &str) {
+        let pair = (account.to_lowercase(), calendar.to_string());
+        state.edited_at.remove(&pair);
+        state.tombstones.insert(pair, now_ms());
+    }
+
+    /// Unified device-sync state host for `calendar.choices` (`v1/state/calendar/*`, MS-509).
+    pub(crate) fn state_host(self: &Arc<Self>) -> Arc<dyn UserStateHost> {
+        Arc::new(CalendarStateHost(self.clone()))
+    }
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("calendar lock")
     }
@@ -211,18 +253,30 @@ impl CalendarStore {
             (gone.len(), names.iter().filter(|name| !state.accounts.contains_key(*name)).cloned().collect())
         };
         if gone == 0 && added.is_empty() {
+            let _ = self.accounts_loaded.send(true);
             return;
         }
         for name in added {
-            let copy = self.cache.load_calendar(&name).await;
+            let mut copy = self.cache.load_calendar(&name).await;
             let mut state = self.state();
             if names.contains(&name) && !state.accounts.contains_key(&name) {
+                if let Some(loaded) = &mut copy
+                    && let Some(pending) = state.pending_choices.remove(&name)
+                {
+                    for (cal_id, shown) in pending {
+                        loaded.choices.insert(cal_id.clone(), shown);
+                        if let Some(info) = loaded.calendars.iter_mut().find(|c| c.id == cal_id) {
+                            info.shown = shown;
+                        }
+                    }
+                    self.cache.save_calendar_list(loaded, &name);
+                }
                 state.accounts.insert(name, AccountState { copy, ..AccountState::default() });
             }
         }
+        let _ = self.accounts_loaded.send(true);
         self.events.emit_soon("calendar");
     }
-
     /// Fetches every account whose copy is missing, older than [`FRESH`] or lacks a shown
     /// calendar's events of today's window, and those `force` picks whatever their age.
     fn fetch_due(self: &Arc<Self>, force: impl Fn(&str) -> bool) {
@@ -264,9 +318,18 @@ impl CalendarStore {
 
     async fn fetch(&self, name: String, provider: crate::Provider, interactive: bool) {
         loop {
-            let Some((writes, choices, mut parts)) = self.state().accounts.get(&name).map(|account| {
-                let copy = account.copy.as_ref();
-                (account.writes, copy.map(|copy| copy.choices.clone()).unwrap_or_default(), copy.map(|copy| copy.parts.clone()).unwrap_or_default())
+            let Some((writes, choices, mut parts)) = ({
+                let state = self.state();
+                state.accounts.get(&name).map(|account| {
+                    let copy = account.copy.as_ref();
+                    let mut choices = copy.map(|copy| copy.choices.clone()).unwrap_or_default();
+                    if let Some(pending) = state.pending_choices.get(&name) {
+                        for (cal_id, &shown) in pending {
+                            choices.insert(cal_id.clone(), shown);
+                        }
+                    }
+                    (account.writes, choices, copy.map(|copy| copy.parts.clone()).unwrap_or_default())
+                })
             }) else {
                 return;
             };
@@ -309,6 +372,7 @@ impl CalendarStore {
                     }
                     account.copy = Some(copy);
                     account.problem = None;
+                    state.pending_choices.remove(&name);
                 }
                 Err(message) => account.problem = Some(message),
             }
@@ -400,9 +464,11 @@ impl CalendarStore {
             // A fetch under way asks again with this choice.
             entry.writes += 1;
             self.cache.save_calendar_list(copy, account);
+            self.record_choice_edit(&mut state, account, calendar);
         }
         self.events.emit_soon("calendar");
         self.fetch_due(|_| false);
+        self.notify_state_change();
         Ok(json!({ "calendar": calendar, "shown": shown }))
     }
 
@@ -508,4 +574,144 @@ async fn fetch_calendars(
 /// to, and its sign-in lets it change events.
 fn editable(record: &AccountRecord, calendar: Option<&CalendarInfo>, event: &CalendarEvent) -> bool {
     event.mine && calendar.is_some_and(|calendar| calendar.writable) && record.can_edit_calendars()
+}
+
+struct CalendarStateHost(Arc<CalendarStore>);
+
+fn encode_calendar_key(account: &str, calendar_id: &str) -> String {
+    format!("{}\u{1F}{calendar_id}", account.to_lowercase())
+}
+
+fn decode_calendar_key(key: &str) -> Option<(String, String)> {
+    let (account, calendar_id) = key.split_once('\u{1F}')?;
+    if account.is_empty() || calendar_id.is_empty() {
+        return None;
+    }
+    Some((account.to_lowercase(), calendar_id.to_string()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+impl UserStateHost for CalendarStateHost {
+    fn domain(&self) -> &'static str {
+        "calendar"
+    }
+
+    fn can_tombstone(&self, key: &str) -> bool {
+        let Some((account, _)) = decode_calendar_key(key) else { return false };
+        self.0.state().accounts.get(&account).is_some_and(|entry| entry.copy.is_some())
+    }
+
+    fn prepare(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if !*self.0.accounts_loaded.borrow() {
+                self.0.sync_accounts().await;
+            }
+        })
+    }
+
+    fn local_snapshot(&self) -> BoxFuture<'_, LocalState> {
+        Box::pin(async move {
+            let state = self.0.state();
+            let mut local = LocalState::default();
+            for (account, entry) in &state.accounts {
+                let Some(copy) = &entry.copy else { continue };
+                for (cal_id, &shown) in &copy.choices {
+                    let pair = (account.to_lowercase(), cal_id.clone());
+                    let at = state.edited_at.get(&pair).copied().unwrap_or(0);
+                    local.entries.insert(encode_calendar_key(account, cal_id), (Value::Bool(shown), at));
+                }
+            }
+            for (account, pending) in &state.pending_choices {
+                for (cal_id, &shown) in pending {
+                    let pair = (account.to_lowercase(), cal_id.clone());
+                    let at = state.edited_at.get(&pair).copied().unwrap_or(0);
+                    local
+                        .entries
+                        .entry(encode_calendar_key(account, cal_id))
+                        .or_insert((Value::Bool(shown), at));
+                }
+            }
+            for ((account, cal_id), &at) in &state.tombstones {
+                let key = encode_calendar_key(account, cal_id);
+                if !local.entries.contains_key(&key) {
+                    local.tombstones.insert(key, at);
+                }
+            }
+            local
+        })
+    }
+
+    fn apply_remote(&self, updates: Vec<RemoteStateUpdate>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut state = self.0.state();
+            let mut changed = false;
+            let mut need_fetch = false;
+            for update in updates {
+                let Some((account, cal_id)) = decode_calendar_key(&update.key) else { continue };
+                let pair = (account.clone(), cal_id.clone());
+                match update.value {
+                    Some(Value::Bool(shown)) => {
+                        state.tombstones.remove(&pair);
+                        state.edited_at.insert(pair, update.at);
+                        if let Some(entry) = state.accounts.get_mut(&account) {
+                            if let Some(copy) = entry.copy.as_mut() {
+                                let prev = copy.choices.insert(cal_id.clone(), shown);
+                                let mut cal_changed = prev != Some(shown);
+                                if let Some(info) = copy.calendars.iter_mut().find(|c| c.id == cal_id)
+                                    && info.shown != shown
+                                {
+                                    info.shown = shown;
+                                    cal_changed = true;
+                                }
+                                if cal_changed {
+                                    entry.writes += 1;
+                                    self.0.cache.save_calendar_list(copy, &account);
+                                    changed = true;
+                                    if shown {
+                                        need_fetch = true;
+                                    }
+                                }
+                            } else {
+                                let prev = state.pending_choices.entry(account).or_default().insert(cal_id, shown);
+                                if prev != Some(shown) {
+                                    changed = true;
+                                    if shown {
+                                        need_fetch = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            state.pending_choices.entry(account).or_default().insert(cal_id, shown);
+                        }
+                    }
+                    None => {
+                        state.edited_at.remove(&pair);
+                        state.tombstones.remove(&pair);
+                        if let Some(entry) = state.accounts.get_mut(&account)
+                            && let Some(copy) = entry.copy.as_mut()
+                        {
+                            if copy.choices.remove(&cal_id).is_some() {
+                                entry.writes += 1;
+                                self.0.cache.save_calendar_list(copy, &account);
+                                changed = true;
+                            }
+                        } else if let Some(pending) = state.pending_choices.get_mut(&account) {
+                            pending.remove(&cal_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            drop(state);
+            if changed {
+                self.0.events.emit_soon("calendar");
+            }
+            if need_fetch {
+                self.0.fetch_due(|_| false);
+            }
+        })
+    }
 }

@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+pub use crate::answers::SyncScope;
 use crate::answers::{self, SettingEntry, SettingValue};
 use crate::EngineError;
 use crate::files;
@@ -128,124 +129,170 @@ impl Setting {
         }
     }
 
-    /// What the key holds, its default and its description: the one place a setting is described.
-    fn descriptor(self) -> (Kind, Value, &'static str) {
+    /// What the key holds, its default, its cross-device sync scope and its description: the one
+    /// place a setting is described.
+    fn descriptor(self) -> (Kind, Value, SyncScope, &'static str) {
         match self {
             Self::AiTaggingEnabled => (
                 Kind::Bool,
                 json!(true),
+                SyncScope::UserScalar,
                 "Sort the inbox into People, Notifications, Newsletters and Invitations with AI, and flag mail waiting on your reply or action. Synced across paired devices when Device sync is on.",
             ),
             Self::AiTaggingDevicesMode => (
                 Kind::Choice(&["all", "selected"]),
                 json!("selected"),
+                SyncScope::UserScalar,
                 "Which paired devices run AI tagging: all lets every device tag; selected runs AI tagging only on the devices in aiTagging.devices (other devices still show and sync tags from the server). The default is selected with no device, so no device runs AI tagging until you pick one or choose all. Synced across paired devices when Device sync is on.",
             ),
             Self::AiTaggingDevices => (
                 Kind::Strings,
                 json!([]),
+                SyncScope::UserScalar,
                 "Paired device IDs allowed to run AI tagging when aiTagging.devicesMode is selected. Empty means no device runs AI tagging automatically while tags still display and sync. Synced across paired devices when Device sync is on.",
             ),
             Self::AiTaggingBackend => (
                 Kind::Choice(&["omp", "apple"]),
                 json!("omp"),
+                SyncScope::Device,
                 "Who tags: omp runs the model aiTagging.model names; apple runs Apple Intelligence's on-device model (macOS 26 or later, Apple Intelligence on).",
             ),
-            Self::AiTaggingModel => {
-                (Kind::Text, json!("smol"), "omp model role or model id the tagger runs (`omp --model`).")
-            }
+            Self::AiTaggingModel => (
+                Kind::Text,
+                json!("smol"),
+                SyncScope::Device,
+                "omp model role or model id the tagger runs (`omp --model`).",
+            ),
             Self::AiTaggingOmpPath => (
                 Kind::Text,
                 json!(""),
+                SyncScope::Device,
                 "Path of the omp executable; empty picks the newest omp on the login shell's PATH.",
             ),
-            Self::AiTaggingBatchSize => (Kind::Int(1, 100), json!(20), "Conversations sent to the model per run."),
-            Self::AiTaggingPassLimit => {
-                (Kind::Int(1, 2000), json!(150), "Most conversations one tagging pass looks at, newest first.")
-            }
+            Self::AiTaggingBatchSize => (
+                Kind::Int(1, 100),
+                json!(20),
+                SyncScope::Device,
+                "Conversations sent to the model per run.",
+            ),
+            Self::AiTaggingPassLimit => (
+                Kind::Int(1, 2000),
+                json!(150),
+                SyncScope::Device,
+                "Most conversations one tagging pass looks at, newest first.",
+            ),
             Self::AiTaggingBackoffSeconds => (
                 Kind::Int(0, 86_400),
                 json!(300),
+                SyncScope::Device,
                 "Wait after a failed tagging run before tagging automatically again.",
             ),
             Self::AiTaggingLocalOnlyAccounts => (
                 Kind::Addresses,
                 json!([]),
+                SyncScope::UserScalar,
                 "Accounts whose AI tags stay on this device. Every other Gmail and Outlook account's tags sync with the server both ways, so your other devices show them and don't tag that mail again: as labels or categories named People, Notifications, Newsletters, Invitations and Waiting on you (an existing one of that name is used, in any case), and topic labels as Mailstream/<topic>. Labels are never deleted. Synced across paired devices when Device sync is on.",
             ),
             Self::TrustedSenders => (
                 Kind::Addresses,
                 json!([]),
+                SyncScope::UserSet,
                 "Senders whose remote images and fonts always load, besides your own addresses and people you wrote to. Synced across paired devices when Device sync is on.",
             ),
-            Self::PollSeconds => (Kind::Int(15, 3600), json!(90), "Mail polling interval while push is not connected."),
-            Self::PushPollSeconds => {
-                (Kind::Int(60, 86_400), json!(900), "Safety-net polling interval while push is connected.")
-            }
-            Self::ChatPollSeconds => (Kind::Int(5, 3600), json!(10), "Google Chat polling interval."),
+            Self::PollSeconds => (
+                Kind::Int(15, 3600),
+                json!(90),
+                SyncScope::Device,
+                "Mail polling interval while push is not connected.",
+            ),
+            Self::PushPollSeconds => (
+                Kind::Int(60, 86_400),
+                json!(900),
+                SyncScope::Device,
+                "Safety-net polling interval while push is connected.",
+            ),
+            Self::ChatPollSeconds => (
+                Kind::Int(5, 3600),
+                json!(10),
+                SyncScope::Device,
+                "Google Chat polling interval.",
+            ),
             Self::FlutterShowFrameRate => (
                 Kind::Bool,
                 json!(false),
+                SyncScope::Device,
                 "Show the frame rate and the slowest recent frame in a corner of Mailstream Flutter's window (also View ▸ Show Frame Rate).",
             ),
             Self::FlutterListWidth => (
                 Kind::Int(100, 900),
                 json!(400),
+                SyncScope::Device,
                 "Width of the mail or chat list beside an open conversation in Mailstream Flutter, in thousandths of the window's width beside the sidebar. Drag the gap between them to change it; double-click the gap to reset.",
             ),
             Self::FlutterCalendarWidth => (
                 Kind::Int(100, 900),
                 json!(500),
+                SyncScope::Device,
                 "Width of the calendar beside an open event in Mailstream Flutter, in thousandths of the window's width beside the sidebar. Drag the gap between them to change it; double-click the gap to reset.",
             ),
             Self::GpuiShowFrameRate => (
                 Kind::Bool,
                 json!(false),
+                SyncScope::Device,
                 "Show the frame rate and the slowest recent frame in a corner of Mailstream GPUI's window (also Ctrl+Alt+P, ⌥⌘P on the Mac).",
             ),
             Self::GpuiListWidth => (
                 Kind::Int(100, 900),
                 json!(400),
+                SyncScope::Device,
                 "Width of the mail list beside an open conversation in Mailstream GPUI, in thousandths of the window's width beside the sidebar. Drag the gap between them to change it; double-click the gap to reset.",
             ),
             Self::GpuiCalendarWidth => (
                 Kind::Int(100, 900),
                 json!(400),
+                SyncScope::Device,
                 "Width of the calendar beside an open event in Mailstream GPUI, in thousandths of the window's width beside the sidebar. Drag the gap between them to change it; double-click the gap to reset.",
             ),
             Self::NshReaderRenderer => (
                 Kind::Choice(&["blitz", "webview"]),
                 json!("blitz"),
+                SyncScope::Device,
                 "HTML mail renderer in Mailstream NSH: blitz draws mail in Rust for fast single-scroll reading; webview uses the platform WebView (WKWebView on macOS, MailWebView on Android).",
             ),
             Self::AutoReadEnabled => (
                 Kind::Bool,
                 json!(false),
+                SyncScope::UserScalar,
                 "Mark stale notifications and newsletters (ads, promotions) read on their own, as AI tagging sorts them: unread ones older than autoRead.days, and a newsletter once its sender sends a newer one. Never mail waiting on you, starred mail, people, invitations or threads you wrote in. Mailstream Flutter offers Undo. Synced across paired devices when Device sync is on.",
             ),
             Self::AutoReadDays => (
                 Kind::Int(1, 90),
                 json!(3),
+                SyncScope::UserScalar,
                 "Days an unread notification or newsletter waits before auto-read marks it read. Synced across paired devices when Device sync is on.",
             ),
             Self::NotificationsEnabled => (
                 Kind::Bool,
                 json!(true),
+                SyncScope::Device,
                 "Show OS notifications on this device for newly arrived mail and Google Chat messages.",
             ),
             Self::NotificationsMail => (
                 Kind::Choice(&["important", "all", "off"]),
                 json!("important"),
+                SyncScope::Device,
                 "Which incoming inbox mail raises OS notifications: important (People, Waiting on you and untagged mail; skips Newsletters and Notifications), all, or off.",
             ),
             Self::NotificationsChat => (
                 Kind::Bool,
                 json!(true),
+                SyncScope::Device,
                 "Show OS notifications on this device for newly arrived Google Chat messages.",
             ),
             Self::NotificationsOtp => (
                 Kind::Bool,
                 json!(true),
+                SyncScope::Device,
                 "Always raise OS notifications for incoming verification codes (OTP), even when notifications.mail is important, and highlight the code in the notification title.",
             ),
         }
@@ -257,6 +304,25 @@ impl Setting {
 
     pub fn default_value(self) -> Value {
         self.descriptor().1
+    }
+
+    pub fn sync_scope(self) -> SyncScope {
+        self.descriptor().2
+    }
+
+    /// Every setting synced across paired devices (`UserScalar` or `UserSet`).
+    pub fn synced() -> impl Iterator<Item = Setting> {
+        Self::ALL.into_iter().filter(|setting| setting.sync_scope().is_synced())
+    }
+
+    /// Every setting synced as a scalar value under `v1/setting/<key>`.
+    pub fn user_scalars() -> impl Iterator<Item = Setting> {
+        Self::ALL.into_iter().filter(|setting| setting.sync_scope() == SyncScope::UserScalar)
+    }
+
+    /// Every setting synced as an element-level set with tombstones.
+    pub fn user_sets() -> impl Iterator<Item = Setting> {
+        Self::ALL.into_iter().filter(|setting| setting.sync_scope() == SyncScope::UserSet)
     }
 
     pub fn named(key: &str) -> Option<Setting> {
@@ -371,10 +437,11 @@ impl Setting {
 
     /// JSON Schema of this setting.
     fn schema(self) -> Value {
-        let (kind, default, summary) = self.descriptor();
+        let (kind, default, sync_scope, summary) = self.descriptor();
         let mut out = Map::new();
         out.insert("description".into(), json!(summary));
         out.insert("default".into(), default);
+        out.insert("x-syncScope".into(), json!(sync_scope));
         match kind {
             Kind::Bool => {
                 out.insert("type".into(), json!("boolean"));
@@ -421,7 +488,7 @@ impl Setting {
 
     /// The setting as `config` commands answer it, given the file's valid `values`.
     pub fn entry(self, values: &Values) -> SettingEntry {
-        let (kind, default, summary) = self.descriptor();
+        let (kind, default, sync_scope, summary) = self.descriptor();
         let name = match kind {
             Kind::Bool => "boolean",
             Kind::Int(..) => "integer",
@@ -446,6 +513,7 @@ impl Setting {
                 Kind::Choice(words) => words.iter().map(|word| word.to_string()).collect(),
                 _ => Vec::new(),
             },
+            sync_scope,
         }
     }
 
@@ -656,7 +724,7 @@ impl Settings {
         if before != after {
             let at = now_ms();
             let mut edits = self.edited_at.lock().expect("settings edits lock");
-            if setting == Setting::TrustedSenders {
+            if setting.sync_scope() == SyncScope::UserSet {
                 let norm = |value: &Value| -> Vec<String> {
                     strings(value).into_iter().map(|a| a.trim().to_lowercase()).collect()
                 };
@@ -868,21 +936,24 @@ mod tests {
             list["settings"][1],
             json!({
                 "key": "aiTagging.devicesMode", "value": "selected", "default": "selected", "changed": false,
-                "summary": Setting::AiTaggingDevicesMode.descriptor().2, "type": "string", "choices": ["all", "selected"],
+                "summary": Setting::AiTaggingDevicesMode.descriptor().3, "type": "string", "choices": ["all", "selected"],
+                "syncScope": "userScalar",
             })
         );
         assert_eq!(
             list["settings"][2],
             json!({
                 "key": "aiTagging.devices", "value": [], "default": [], "changed": false,
-                "summary": Setting::AiTaggingDevices.descriptor().2, "type": "array of strings",
+                "summary": Setting::AiTaggingDevices.descriptor().3, "type": "array of strings",
+                "syncScope": "userScalar",
             })
         );
         assert_eq!(
             list["settings"][3],
             json!({
                 "key": "aiTagging.backend", "value": "omp", "default": "omp", "changed": false,
-                "summary": Setting::AiTaggingBackend.descriptor().2, "type": "string", "choices": ["omp", "apple"],
+                "summary": Setting::AiTaggingBackend.descriptor().3, "type": "string", "choices": ["omp", "apple"],
+                "syncScope": "device",
             })
         );
         assert_eq!(
@@ -890,14 +961,40 @@ mod tests {
             json!({
                 "key": "aiTagging.batchSize", "value": 20, "default": 20, "changed": false,
                 "summary": "Conversations sent to the model per run.", "type": "integer", "minimum": 1, "maximum": 100,
+                "syncScope": "device",
             })
         );
         assert_eq!(run(&settings, "config.path", json!({})).unwrap()["exists"], json!(false));
         let schema = run(&settings, "config.schema", json!({})).unwrap();
         assert_eq!(schema["properties"]["remoteContent.trustedSenders"]["items"]["format"], json!("email"));
+        assert_eq!(schema["properties"]["remoteContent.trustedSenders"]["x-syncScope"], json!("userSet"));
         assert_eq!(schema["properties"]["aiTagging.backend"]["enum"], json!(["omp", "apple"]));
+        assert_eq!(schema["properties"]["aiTagging.backend"]["x-syncScope"], json!("device"));
         assert_eq!(schema["properties"]["aiTagging.devicesMode"]["enum"], json!(["all", "selected"]));
         assert_eq!(schema["properties"]["aiTagging.devices"]["items"]["type"], json!("string"));
+        assert_eq!(
+            Setting::user_scalars().collect::<Vec<_>>(),
+            vec![
+                Setting::AiTaggingEnabled,
+                Setting::AiTaggingDevicesMode,
+                Setting::AiTaggingDevices,
+                Setting::AiTaggingLocalOnlyAccounts,
+                Setting::AutoReadEnabled,
+                Setting::AutoReadDays,
+            ]
+        );
+        assert_eq!(Setting::user_sets().collect::<Vec<_>>(), vec![Setting::TrustedSenders]);
+        for setting in Setting::ALL {
+            if setting.key().starts_with("notifications.")
+                || setting.key().starts_with("sync.")
+                || setting.key().starts_with("chat.")
+                || setting.key().starts_with("gpui.")
+                || setting.key().starts_with("flutter.")
+                || setting.key().starts_with("nsh.")
+            {
+                assert_eq!(setting.sync_scope(), SyncScope::Device, "{}", setting.key());
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -259,6 +259,26 @@ impl SettingValue {
     }
 }
 
+/// Whether a setting syncs across paired devices in a sync group or stays on this device (MS-509).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncScope {
+    /// Synced as one LWW scalar value under `v1/setting/<key>`.
+    UserScalar,
+    /// Synced as an element-level set with per-element tombstones (e.g. `v1/trusted/<email>`).
+    UserSet,
+    /// Stays strictly local to this device; never enters the sync group or CloudDrop.
+    #[default]
+    Device,
+}
+
+impl SyncScope {
+    /// Whether this setting participates in cross-device sync.
+    pub const fn is_synced(self) -> bool {
+        !matches!(self, Self::Device)
+    }
+}
+
 /// One setting of settings.json, the file Mailstream.app and every front end share. In the JSON
 /// the values are bare, with the setting's `type` beside them.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -275,6 +295,8 @@ pub struct SettingEntry {
     pub maximum: Option<i64>,
     /// The words a text setting accepts; empty when it takes any text.
     pub choices: Vec<String>,
+    /// Whether this setting syncs across paired devices or stays local to this device.
+    pub sync_scope: SyncScope,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,6 +314,8 @@ struct SettingJson {
     maximum: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     choices: Vec<String>,
+    #[serde(default, rename = "syncScope")]
+    sync_scope: SyncScope,
 }
 
 impl Serialize for SettingEntry {
@@ -306,6 +330,7 @@ impl Serialize for SettingEntry {
             minimum: self.minimum,
             maximum: self.maximum,
             choices: self.choices.clone(),
+            sync_scope: self.sync_scope,
         }
         .serialize(serializer)
     }
@@ -327,6 +352,7 @@ impl<'de> Deserialize<'de> for SettingEntry {
             minimum: raw.minimum,
             maximum: raw.maximum,
             choices: raw.choices,
+            sync_scope: raw.sync_scope,
         })
     }
 }

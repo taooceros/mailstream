@@ -589,3 +589,90 @@ async fn foreground_periodic_reconcile_reconnects_and_pauses_in_background() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+/// MS-509: unified `v1/state/<domain>/<hash>` channel supports arbitrary logical keys, LWW writes,
+/// tombstones, `merge`, and `create_group` carryover without affecting `core_snapshot`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unified_user_state_channel_syncs_lww_tombstones_merge_and_reset_carryover() {
+    let lookup = MemoryLookup::new();
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let a = open(&folder_a, &lookup).await;
+    let b = open(&folder_b, &lookup).await;
+
+    a.create_group().await.unwrap();
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+
+    let started_key = "me@gmail.com\u{1F}thread/with+slashes==";
+    let cal_key = "me@gmail.com\u{1F}en.usa#holiday@group.v.calendar.google.com";
+    let auto_key = "<msg/42@mail.example.com>";
+
+    let written = a
+        .set_states(vec![
+            ("started".into(), started_key.into(), Some(json!(true)), 1_000),
+            ("calendar".into(), cal_key.into(), Some(json!(false)), 1_100),
+            ("autoread".into(), auto_key.into(), Some(json!(true)), 1_200),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(written.len(), 3);
+    // Older write is rejected by LWW.
+    assert!(!a.set_state("calendar", cal_key, Some(json!(true)), 1_050).await.unwrap());
+    // `core_snapshot` stays O(1) and skips `v1/state/*`.
+    assert!(a.core_snapshot().await.unwrap().states.is_empty());
+
+    until("B to receive all three v1/state domains", &b, |snapshot| {
+        snapshot.states.get("started").and_then(|m| m.get(started_key))
+            == Some(&Stamped { value: Some(json!(true)), at: 1_000 })
+            && snapshot.states.get("calendar").and_then(|m| m.get(cal_key))
+                == Some(&Stamped { value: Some(json!(false)), at: 1_100 })
+            && snapshot.states.get("autoread").and_then(|m| m.get(auto_key))
+                == Some(&Stamped { value: Some(json!(true)), at: 1_200 })
+    })
+    .await;
+
+    // B writes a newer tombstone for `started` and toggles `calendar` back to true.
+    assert!(b.set_state("started", started_key, None, 2_000).await.unwrap());
+    assert!(b.set_state("calendar", cal_key, Some(json!(true)), 2_100).await.unwrap());
+
+    until("A to observe B's tombstone and newer calendar choice", &a, |snapshot| {
+        snapshot.states.get("started").and_then(|m| m.get(started_key))
+            == Some(&Stamped { value: None, at: 2_000 })
+            && snapshot.states.get("calendar").and_then(|m| m.get(cal_key))
+                == Some(&Stamped { value: Some(json!(true)), at: 2_100 })
+    })
+    .await;
+
+    // `merge` applies newer incoming states and ignores older ones.
+    let mut incoming = Snapshot::default();
+    incoming.states.entry("calendar".into()).or_default().insert(
+        cal_key.into(),
+        Stamped { value: Some(json!(false)), at: 1_500 }, // older than 2_100 -> ignored
+    );
+    incoming.states.entry("autoread".into()).or_default().insert(
+        "<merged@example.com>".into(),
+        Stamped { value: Some(json!(true)), at: 2_500 },
+    );
+    assert!(a.merge(&incoming).await.unwrap());
+    let states_a = a.states_snapshot().await.unwrap();
+    assert_eq!(
+        states_a.entries["calendar"].get(cal_key),
+        Some(&Stamped { value: Some(json!(true)), at: 2_100 })
+    );
+    assert_eq!(
+        states_a.entries["autoread"].get("<merged@example.com>"),
+        Some(&Stamped { value: Some(json!(true)), at: 2_500 })
+    );
+
+    // `create_group` (sync.reset) carries over `v1/state/*`.
+    a.create_group().await.unwrap();
+    let carried = a.states_snapshot().await.unwrap();
+    assert_eq!(carried.entries["started"].get(started_key), Some(&Stamped { value: None, at: 2_000 }));
+    assert_eq!(carried.entries["calendar"].get(cal_key), Some(&Stamped { value: Some(json!(true)), at: 2_100 }));
+    assert_eq!(
+        carried.entries["autoread"].get("<merged@example.com>"),
+        Some(&Stamped { value: Some(json!(true)), at: 2_500 })
+    );
+
+    a.shutdown().await;
+    b.shutdown().await;
+}

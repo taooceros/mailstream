@@ -600,11 +600,20 @@ fn send_scroll(
     let main_h = NSScreen::screens(mtm)
         .firstObject()
         .map_or(0.0, |s| s.frame().size.height);
-    CGEvent::set_location(Some(&cg), CGPoint::new(loc_win.x, main_h - loc_win.y));
+    let frame = window.frame();
+    CGEvent::set_location(
+        Some(&cg),
+        CGPoint::new(frame.origin.x + loc_win.x, main_h - (frame.origin.y + loc_win.y)),
+    );
     CGEvent::set_integer_value_field(Some(&cg), CGEventField::ScrollWheelEventIsContinuous, 1);
     let ev = NSEvent::eventWithCGEvent(&cg).ok_or("cannot convert CGEvent to NSEvent")?;
-    app.sendEvent(&ev);
-    let _ = window;
+    if let Some(content) = window.contentView()
+        && let Some(hit) = content.hitTest(loc_win)
+    {
+        hit.scrollWheel(&ev);
+    } else {
+        app.sendEvent(&ev);
+    }
     Ok(())
 }
 

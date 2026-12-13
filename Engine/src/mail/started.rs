@@ -14,12 +14,15 @@
 //! lists them before any request.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{Mail, State};
-use crate::model::{Conversation, Date, MailboxKey, MailboxRole, now};
-
+use crate::model::{Conversation, Date, MailboxKey, MailboxRole, date_from_unix, now, unix_seconds};
+use crate::state_sync::{LocalState, RemoteStateUpdate, UserStateHost};
 /// How long a thread found unanswered lists before the provider is asked again.
 const RECHECK: f64 = 10.0 * 60.0;
 /// How long after a failed request the provider is asked again.
@@ -54,8 +57,13 @@ pub(super) struct Started {
     checking: bool,
     /// No request before this, after one failed.
     retry_at: Option<Date>,
+    /// Whether `startedThreads` has been loaded from `mail.db` at least once.
+    restored: bool,
+    /// Local edit timestamps (Unix ms) for archived threads, used by device sync (MS-509).
+    edited_at: HashMap<ThreadKey, u64>,
+    /// Threads explicitly unarchived locally (undo), awaiting tombstone sync (MS-509).
+    tombstones: HashMap<ThreadKey, u64>,
 }
-
 impl Started {
     /// Whether the inbox lists the conversation of `key`; `due` gets it when the provider is to
     /// be asked about it, which it can't be while the thread is still this engine's own
@@ -97,6 +105,13 @@ impl Mail {
         let mut state = self.state();
         for item in saved {
             state.started.threads.entry((item.account, item.thread)).or_insert((item.status, item.checked));
+        }
+        state.started.restored = true;
+    }
+
+    async fn ensure_started_restored(&self) {
+        if !self.state().started.restored {
+            self.restore_started().await;
         }
     }
 
@@ -182,10 +197,15 @@ impl Mail {
     pub(super) fn archive_started(&self, conversation: &Conversation) -> Marked {
         let mut state = self.state();
         let mut before = Vec::new();
+        let at = now_ms();
+        let mut changed = false;
         for message in &conversation.messages {
             if let Some(thread) = &message.envelope.thread {
                 let key = (message.account().to_string(), thread.clone());
                 let known = state.started.threads.insert(key.clone(), (Status::Archived, now()));
+                state.started.tombstones.remove(&key);
+                state.started.edited_at.insert(key.clone(), at);
+                changed = true;
                 if !before.iter().any(|(marked, _)| *marked == key) {
                     before.push((key, known));
                 }
@@ -194,23 +214,47 @@ impl Mail {
         self.save_started(&state);
         drop(state);
         self.conversations_changed();
+        if changed {
+            self.notify_state_change();
+        }
         Marked(before)
     }
 
     /// Undoes `archive_started`: the threads it marked are known as they were before.
     pub(super) fn unarchive_started(&self, marked: &Marked) {
         let mut state = self.state();
+        let at = now_ms();
+        let mut changed = false;
         for (key, known) in &marked.0 {
             match known {
-                Some(known) => state.started.threads.insert(key.clone(), *known),
-                None => state.started.threads.remove(key),
+                Some(known) => {
+                    state.started.threads.insert(key.clone(), *known);
+                    if known.0 != Status::Archived {
+                        state.started.edited_at.remove(key);
+                        state.started.tombstones.insert(key.clone(), at);
+                        changed = true;
+                    }
+                }
+                None => {
+                    state.started.threads.remove(key);
+                    state.started.edited_at.remove(key);
+                    state.started.tombstones.insert(key.clone(), at);
+                    changed = true;
+                }
             };
         }
         self.save_started(&state);
         drop(state);
         self.conversations_changed();
+        if changed {
+            self.notify_state_change();
+        }
     }
 
+    /// Unified device-sync state host for archived started threads (`v1/state/started/*`, MS-509).
+    pub(crate) fn started_state_host(self: &Arc<Self>) -> Arc<dyn UserStateHost> {
+        Arc::new(StartedStateHost(self.clone()))
+    }
     /// Writes what is known to mail.db: archived threads, and the others still in a loaded Sent
     /// listing.
     pub(super) fn save_started(&self, state: &State) {
@@ -237,5 +281,97 @@ impl Mail {
             })
             .collect();
         self.cache.save_started_threads(&saved);
+    }
+}
+
+struct StartedStateHost(Arc<Mail>);
+
+fn encode_started_key(account: &str, thread: &str) -> String {
+    format!("{}\u{1F}{thread}", account.to_lowercase())
+}
+
+fn decode_started_key(key: &str) -> Option<ThreadKey> {
+    let (account, thread) = key.split_once('\u{1F}')?;
+    if account.is_empty() || thread.is_empty() {
+        return None;
+    }
+    Some((account.to_lowercase(), thread.to_string()))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+impl UserStateHost for StartedStateHost {
+    fn domain(&self) -> &'static str {
+        "started"
+    }
+
+    fn prepare(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.0.ensure_started_restored().await;
+        })
+    }
+
+    fn local_snapshot(&self) -> BoxFuture<'_, LocalState> {
+        Box::pin(async move {
+            let state = self.0.state();
+            let mut local = LocalState::default();
+            for ((account, thread), (status, checked)) in &state.started.threads {
+                if *status != Status::Archived {
+                    continue;
+                }
+                let tkey = (account.clone(), thread.clone());
+                let at = state
+                    .started
+                    .edited_at
+                    .get(&tkey)
+                    .copied()
+                    .unwrap_or_else(|| (unix_seconds(*checked).max(0.0) * 1000.0) as u64);
+                local.entries.insert(encode_started_key(account, thread), (Value::Bool(true), at));
+            }
+            for ((account, thread), &at) in &state.started.tombstones {
+                let key = encode_started_key(account, thread);
+                if !local.entries.contains_key(&key) {
+                    local.tombstones.insert(key, at);
+                }
+            }
+            local
+        })
+    }
+
+    fn apply_remote(&self, updates: Vec<RemoteStateUpdate>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut state = self.0.state();
+            let mut changed = false;
+            for update in updates {
+                let Some(tkey) = decode_started_key(&update.key) else { continue };
+                match update.value {
+                    Some(Value::Bool(true)) => {
+                        state.started.tombstones.remove(&tkey);
+                        state.started.edited_at.insert(tkey.clone(), update.at);
+                        if state.started.threads.get(&tkey).map(|(s, _)| *s) != Some(Status::Archived) {
+                            let checked = date_from_unix(update.at as f64 / 1000.0);
+                            state.started.threads.insert(tkey, (Status::Archived, checked));
+                            changed = true;
+                        }
+                    }
+                    None | Some(Value::Bool(false)) => {
+                        state.started.edited_at.remove(&tkey);
+                        state.started.tombstones.remove(&tkey);
+                        if state.started.threads.get(&tkey).map(|(s, _)| *s) == Some(Status::Archived) {
+                            state.started.threads.remove(&tkey);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if changed {
+                self.0.save_started(&state);
+                drop(state);
+                self.0.conversations_changed();
+            }
+        })
     }
 }

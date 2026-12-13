@@ -1,10 +1,13 @@
-//! Bridges [`PeerSync`] (`peer-sync/`) to the whitelisted cross-device keys in `settings.json`
-//! without feedback loops (MS-360) and to the signed-in accounts (`account_sync.rs`, MS-376),
-//! runs the optional cloud drop (`cloud_drop.rs`, MS-374), and answers the `sync.*` commands.
+//! Bridges [`PeerSync`] (`peer-sync/`) to the `SyncScope::User*` settings in `settings.json`
+//! without feedback loops (MS-360, MS-509), to signed-in accounts (`account_sync.rs`, MS-376),
+//! to conversation tags (`v1/tag/*`, MS-503), and to unified user state domains (`state_sync.rs`,
+//! `v1/state/<domain>/*`, MS-509), runs the optional cloud drop (`cloud_drop.rs`, MS-374), and
+//! answers the `sync.*` commands.
 //! Sync is open only while this device syncs a group, or a command needs it: opening binds an
 //! iroh endpoint, which reaches number 0's relays (MS-370).
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +24,7 @@ use crate::peer_mail::PeerMail;
 use crate::peer_sync::{self, CloudConfig, Network, PeerSync, PeerSyncError, Service, Snapshot, Stamped, Stored};
 use crate::settings::{Setting, Settings, Values};
 use crate::signal::{ProcessSignal, next_wake};
+use crate::state_sync::{self, StateBridgedState, UserStateHost};
 use crate::tagging::{SyncedTag, Tagging};
 use crate::{EngineError, Events, files, model};
 
@@ -41,19 +45,6 @@ const IDLE_CHECK: Duration = Duration::from_secs(30);
 /// switches and OAuth browser handoffs stay warm while long background sessions use zero QUIC
 /// traffic (MS-454).
 pub(crate) const BACKGROUND_SUSPEND_DELAY: Duration = Duration::from_secs(15);
-
-/// Scalar whitelisted settings synced under `v1/setting/<key>`.
-/// `remoteContent.trustedSenders` is synced per address under `v1/trusted/<email>`.
-/// Machine-local keys (`aiTagging.backend`/`model`/`ompPath`/`batchSize`/`passLimit`/
-/// `backoffSeconds`, `sync.*`, `chat.pollSeconds`, `gpui.*`, `flutter.*`) stay local.
-const SCALAR_SETTINGS: [Setting; 6] = [
-    Setting::AutoReadEnabled,
-    Setting::AutoReadDays,
-    Setting::AiTaggingEnabled,
-    Setting::AiTaggingDevicesMode,
-    Setting::AiTaggingDevices,
-    Setting::AiTaggingLocalOnlyAccounts,
-];
 
 /// Last reconciled group state, persisted in `peer-sync/bridged.json` so offline edits to
 /// `settings.json` (e.g. via `mailstream config`) are detected on the next start.
@@ -176,6 +167,7 @@ struct BridgeState {
     loaded: bool,
     bridged: Bridged,
     tag_bridged: TagBridgedState,
+    state_bridged: StateBridgedState,
     last_at: u64,
 }
 impl BridgeState {
@@ -198,6 +190,7 @@ impl BridgeState {
         bridged.write(support_directory)?;
         self.bridged = bridged;
         self.tag_bridged = TagBridgedState::default();
+        self.state_bridged.reset();
         Ok(())
     }
 
@@ -241,6 +234,10 @@ pub struct DeviceSync {
     accounts: OnceLock<Weak<dyn AccountHost>>,
     /// Conversation tags to bridge over iroh (`v1/tag/*`, `v1/tag-epoch`), once attached (MS-503).
     tags: OnceLock<Weak<Tagging>>,
+    /// Application-owned user-state domains bridged over `v1/state/<domain>/*` (MS-509).
+    state_hosts: Mutex<Vec<Weak<dyn UserStateHost>>>,
+    /// Monotonic counter bumped whenever any local user-state domain reports a change (MS-509).
+    local_state_gen: AtomicU64,
     /// Mail bodies served to and asked of the group's devices (MS-394); `None` on a sync node,
     /// which holds no mail.
     mail: Option<Arc<PeerMail>>,
@@ -324,6 +321,8 @@ impl DeviceSync {
             tasks: Mutex::new(Vec::new()),
             accounts: OnceLock::new(),
             tags: OnceLock::new(),
+            state_hosts: Mutex::new(Vec::new()),
+            local_state_gen: AtomicU64::new(1),
             mail,
             drop_key: Mutex::new(None),
             foreground,
@@ -387,6 +386,19 @@ impl DeviceSync {
 
     /// Wakes the bridge after local tags or the retag epoch changed (MS-503).
     pub fn tags_changed(&self) {
+        let _ = self.wake_tx.send(());
+    }
+
+    /// Registers an application-owned user-state domain to sync under `v1/state/<domain>/*` (MS-509).
+    pub(crate) fn attach_state_host(&self, host: Weak<dyn UserStateHost>) {
+        self.state_hosts.lock().expect("state hosts lock").push(host);
+        self.local_state_gen.fetch_add(1, Ordering::Release);
+        let _ = self.wake_tx.send(());
+    }
+
+    /// Wakes the bridge after any local user-state domain changed (MS-509).
+    pub fn states_changed(&self) {
+        self.local_state_gen.fetch_add(1, Ordering::Release);
         let _ = self.wake_tx.send(());
     }
 
@@ -785,9 +797,10 @@ impl DeviceSync {
         let accounts_problem = self.reconcile_accounts(sync, &mut bridge, &status.endpoint_id, &namespace, &snapshot, joining).await;
         let cloud_changed = self.reconcile_cloud(sync, &mut bridge, &namespace, &mut snapshot, joining).await?;
         let tags_pending = self.reconcile_tags(sync, &mut bridge, &namespace, joining).await?;
+        let states_pending = self.reconcile_states(sync, &mut bridge, &namespace, joining).await?;
 
         // Invalid keys or still-downloading remote entries sat out: keep joining until they settle.
-        bridge.bridged.joining = joining && (!invalid.is_empty() || !snapshot.pending.is_empty() || tags_pending);
+        bridge.bridged.joining = joining && (!invalid.is_empty() || !snapshot.pending.is_empty() || tags_pending || states_pending);
         if bridge.bridged != persisted {
             bridge.bridged.write(&self.support_directory)?;
         }
@@ -818,7 +831,7 @@ impl DeviceSync {
             let trusted_valid = !invalid.contains_key(&Setting::TrustedSenders);
             let mut pushed = false;
 
-            for setting in SCALAR_SETTINGS {
+            for setting in Setting::user_scalars() {
                 let key = setting.key();
                 if invalid.contains_key(&setting) || snapshot.pending.contains(&format!("v1/setting/{key}")) {
                     continue;
@@ -842,7 +855,7 @@ impl DeviceSync {
             }
 
             let local_trusted = addresses(&local_values);
-            if trusted_valid {
+            if Setting::user_sets().any(|setting| setting == Setting::TrustedSenders) && trusted_valid {
                 let mut all_addresses: BTreeSet<String> = local_trusted.clone();
                 all_addresses.extend(bridge.bridged.trusted.keys().cloned());
                 for address in all_addresses {
@@ -877,7 +890,7 @@ impl DeviceSync {
             let mut pending_updates: Vec<(Setting, Value)> = Vec::new();
             let still_joining = joining && (!invalid.is_empty() || !snapshot.pending.is_empty());
 
-            for setting in SCALAR_SETTINGS {
+            for setting in Setting::user_scalars() {
                 let key = setting.key();
                 if snapshot.pending.contains(&format!("v1/setting/{key}")) || invalid.contains_key(&setting) {
                     if let Some(prev) = bridge.bridged.settings.get(key) {
@@ -904,7 +917,7 @@ impl DeviceSync {
                 }
             }
 
-            let next_trusted = if trusted_valid {
+            let next_trusted = if Setting::user_sets().any(|setting| setting == Setting::TrustedSenders) && trusted_valid {
                 let mut next = BTreeMap::new();
                 let mut desired = local_trusted.clone();
                 for (address, stamped) in &snapshot.trusted {
@@ -1316,6 +1329,34 @@ impl DeviceSync {
         Ok(!remote.pending.is_empty())
     }
 
+    /// Reconciles all attached [`UserStateHost`] domains against `v1/state/<domain>/*` (MS-509).
+    async fn reconcile_states(
+        &self,
+        sync: &PeerSync,
+        bridge: &mut BridgeState,
+        namespace: &str,
+        joining: bool,
+    ) -> Result<bool, EngineError> {
+        let hosts: Vec<Arc<dyn UserStateHost>> = {
+            let mut guard = self.state_hosts.lock().expect("state hosts lock");
+            let live: Vec<Arc<dyn UserStateHost>> = guard.iter().filter_map(Weak::upgrade).collect();
+            guard.retain(|weak| weak.strong_count() > 0);
+            live
+        };
+        let local_gen = self.local_state_gen.load(Ordering::Acquire);
+        state_sync::reconcile(
+            sync,
+            &self.support_directory,
+            namespace,
+            joining,
+            local_gen,
+            &hosts,
+            &mut bridge.state_bridged,
+            &mut bridge.last_at,
+        )
+        .await
+    }
+
     pub(crate) async fn run(&self, command: &str, args: &Arguments) -> Result<Value, EngineError> {
         match command {
             "sync.status" => {
@@ -1629,7 +1670,7 @@ fn addresses(values: &Values) -> BTreeSet<String> {
 fn synced_values(raw: &Map<String, Value>) -> (Values, BTreeMap<Setting, String>) {
     let mut values = Values::new();
     let mut invalid = BTreeMap::new();
-    for setting in SCALAR_SETTINGS.into_iter().chain([Setting::TrustedSenders]) {
+    for setting in Setting::synced() {
         let Some(value) = raw.get(setting.key()) else {
             continue;
         };

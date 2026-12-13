@@ -165,6 +165,8 @@ struct Contents {
     tags: BTreeMap<String, TagEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tag_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    states: BTreeMap<String, BTreeMap<String, StateDropEntry>>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -189,6 +191,13 @@ struct SettingEntry {
 struct TagEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tag: Option<SyncedTag>,
+    at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StateDropEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
     at: u64,
 }
 
@@ -224,23 +233,72 @@ impl Contents {
                 .map(|(key, stamped)| (key, TagEntry { tag: stamped.value, at: stamped.at }))
                 .collect(),
             tag_epoch: snapshot.tag_epoch,
+            states: snapshot
+                .states
+                .into_iter()
+                .map(|(domain, entries)| {
+                    let mapped = entries
+                        .into_iter()
+                        .map(|(key, stamped)| (key, StateDropEntry { value: stamped.value, at: stamped.at }))
+                        .collect();
+                    (domain, mapped)
+                })
+                .collect(),
         }
     }
 
-    /// Serializes `self`, trimming the oldest `tags` entries if needed so the payload stays
-    /// within `SyncDrop/worker.js`'s 256 KiB slot cap without dropping core settings or accounts.
+    /// Serializes `self`, trimming the oldest trimmable `tags` and `states` entries if needed so
+    /// the payload stays within `SyncDrop/worker.js`'s 256 KiB slot cap without dropping core
+    /// settings, accounts, credentials, or devices.
     fn encode_bounded(mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
         let plain = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
-        if plain.len() <= max_bytes || self.tags.is_empty() {
+        if plain.len() <= max_bytes || (self.tags.is_empty() && self.states.is_empty()) {
             return Ok(plain);
         }
-        let mut ranked: Vec<(String, TagEntry)> = std::mem::take(&mut self.tags).into_iter().collect();
-        ranked.sort_by(|(ka, a), (kb, b)| b.at.cmp(&a.at).then_with(|| kb.cmp(ka)));
+        #[derive(Clone)]
+        enum Trimmable {
+            Tag(String, TagEntry),
+            State(String, String, StateDropEntry),
+        }
+        impl Trimmable {
+            fn rank(&self) -> (u8, u64, &str, &str) {
+                match self {
+                    // Small high-value user choices (`calendar`, `started`, …) stay ahead of
+                    // high-volume history sets (`tags`, `autoread`).
+                    Self::State(domain, key, entry) => {
+                        let priority = if domain == "autoread" { 1 } else { 2 };
+                        (priority, entry.at, domain.as_str(), key.as_str())
+                    }
+                    Self::Tag(key, entry) => (1, entry.at, "", key.as_str()),
+                }
+            }
+        }
+        let mut ranked: Vec<Trimmable> = Vec::new();
+        for (key, entry) in std::mem::take(&mut self.tags) {
+            ranked.push(Trimmable::Tag(key, entry));
+        }
+        for (domain, entries) in std::mem::take(&mut self.states) {
+            for (key, entry) in entries {
+                ranked.push(Trimmable::State(domain.clone(), key, entry));
+            }
+        }
+        ranked.sort_by(|a, b| b.rank().cmp(&a.rank()));
         let mut best = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
         let (mut lo, mut hi) = (0usize, ranked.len());
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            self.tags = ranked[..mid].iter().cloned().collect();
+            self.tags.clear();
+            self.states.clear();
+            for item in &ranked[..mid] {
+                match item {
+                    Trimmable::Tag(key, entry) => {
+                        self.tags.insert(key.clone(), entry.clone());
+                    }
+                    Trimmable::State(domain, key, entry) => {
+                        self.states.entry(domain.clone()).or_default().insert(key.clone(), entry.clone());
+                    }
+                }
+            }
             let candidate = serde_json::to_vec(&self).map_err(|error| error.to_string())?;
             if candidate.len() <= max_bytes {
                 best = candidate;
@@ -287,6 +345,17 @@ impl Contents {
                 .map(|(key, entry)| (key, Stamped { value: entry.tag, at: entry.at }))
                 .collect(),
             tag_epoch: self.tag_epoch,
+            states: self
+                .states
+                .into_iter()
+                .map(|(domain, entries)| {
+                    let mapped = entries
+                        .into_iter()
+                        .map(|(key, entry)| (key, Stamped { value: entry.value, at: entry.at }))
+                        .collect();
+                    (domain, mapped)
+                })
+                .collect(),
             pending: Default::default(),
         }
     }
@@ -727,5 +796,37 @@ mod tests {
         // Newest tags are kept; oldest tags are trimmed first.
         assert!(decoded.tags.contains_key("<msg-0200@example.com>"));
         assert!(!decoded.tags.contains_key("<msg-0001@example.com>"));
+    }
+
+    #[test]
+    fn encode_bounded_preserves_user_states_ahead_of_bulk_sets() {
+        let mut contents = Contents::default();
+        contents.trusted.insert("alice@example.com".into(), TrustedEntry { trusted: true, at: 100 });
+        contents.states.entry("calendar".into()).or_default().insert(
+            "me@gmail.com\u{1F}holidays".into(),
+            StateDropEntry { value: Some(serde_json::json!(false)), at: 500 },
+        );
+        contents.states.entry("started".into()).or_default().insert(
+            "me@gmail.com\u{1F}t5".into(),
+            StateDropEntry { value: Some(serde_json::json!(true)), at: 501 },
+        );
+        let autoread = contents.states.entry("autoread".into()).or_default();
+        for i in 1..=200u64 {
+            autoread.insert(
+                format!("<auto-{i:04}@example.com>"),
+                StateDropEntry { value: Some(serde_json::json!(true)), at: 1_000 + i },
+            );
+        }
+        let cap = 3072;
+        let encoded = contents.encode_bounded(cap).unwrap();
+        assert!(encoded.len() <= cap, "encoded {} > cap {cap}", encoded.len());
+        let decoded: Contents = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.trusted.len(), 1);
+        assert!(decoded.states["calendar"].contains_key("me@gmail.com\u{1F}holidays"));
+        assert!(decoded.states["started"].contains_key("me@gmail.com\u{1F}t5"));
+        let kept = &decoded.states["autoread"];
+        assert!(!kept.is_empty() && kept.len() < 200);
+        assert!(kept.contains_key("<auto-0200@example.com>"));
+        assert!(!kept.contains_key("<auto-0001@example.com>"));
     }
 }

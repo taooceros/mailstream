@@ -593,3 +593,148 @@ fn tags_and_retag_epoch_sync_through_the_drop() {
     assert!(!saved_b2.contains_key(&key1), "pre-retag tag on conv 1 must be cleared and not resurrected");
     drop(engine_b);
 }
+
+/// MS-509: `startedThreads`, `calendar.choices`, and `autoRead.handled` survive offline
+/// CloudDrop exchange when A and B are never online together, and the Worker sees only ciphertext.
+#[test]
+fn user_state_domains_sync_through_the_drop() {
+    use crate::oauth::GOOGLE_CALENDARS;
+
+    let (drop_server, groups) = worker();
+    let mutations = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cal_fetches = Arc::new(Mutex::new(Vec::<String>::new()));
+    let provider = crate::device_sync_tests::user_state_server(mutations.clone(), cal_fetches.clone());
+
+    let account = json!({
+        "id": "me@gmail.com",
+        "provider": "google",
+        "label": "Personal",
+        "scopes": ["openid", "https://mail.google.com/", GOOGLE_CALENDARS],
+    });
+    let make_cfg = |lookup: &MemoryLookup| {
+        let mut cfg = crate::testkit::server_config(&provider);
+        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
+        crate::testkit::sign_in_all(&cfg, std::slice::from_ref(&account));
+        cfg
+    };
+
+    // Pair A and B briefly, then take B offline permanently until A uploads to CloudDrop and stops.
+    let pair_lookup = MemoryLookup::new();
+    let mut cfg_a = make_cfg(&pair_lookup);
+    let mut cfg_b = make_cfg(&pair_lookup);
+    let engine_a = Engine::start(cfg_a.clone());
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    let code = call(&engine_a, "sync.pair_ticket", json!({}))
+        .unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let engine_b = Engine::start(cfg_b.clone());
+    call(&engine_b, "sync.join", json!({ "ticket": code })).unwrap();
+    call(&engine_a, "sync.cloud_enable", json!({ "url": drop_server.base })).unwrap();
+    until("B learns CloudDrop config before going offline", || {
+        call(&engine_b, "sync.status", json!({})).unwrap()["cloud"]["enabled"] == json!(true)
+    });
+    drop(engine_b);
+    drop(engine_a);
+
+    // Isolate both lookups so A and B can NEVER talk directly over iroh — only via CloudDrop.
+    cfg_a.device_sync = Some(Network::Loopback(MemoryLookup::new()));
+    cfg_b.device_sync = Some(Network::Loopback(MemoryLookup::new()));
+
+    // A comes online alone, mutates all 3 user-state domains, syncs to CloudDrop, and shuts down.
+    let engine_a = Engine::start(cfg_a.clone());
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.ompPath", "value": "/nonexistent/omp" })).unwrap();
+    call(&engine_a, "config.set", json!({ "key": "aiTagging.localOnlyAccounts", "value": "[\"me@gmail.com\"]" })).unwrap();
+    until("A loads Kickoff and Standup", || {
+        let list_ok = call(&engine_a, "mail.list", json!({ "limit": 20 }))
+            .ok()
+            .and_then(|l| l["conversations"].as_array().cloned())
+            .is_some_and(|convs| convs.iter().any(|c| c["subject"] == "Kickoff"));
+        let cal_ok = call(&engine_a, "calendar.events", json!({}))
+            .ok()
+            .and_then(|a| a["events"].as_array().cloned())
+            .is_some_and(|evs| evs.iter().any(|e| e["title"] == "Standup"));
+        list_ok && cal_ok
+    });
+
+    // 1. Archive started thread Kickoff.
+    let kickoff_id = call(&engine_a, "mail.list", json!({ "limit": 20, "cached": true }))
+        .unwrap()["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["subject"] == "Kickoff")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(&engine_a, "mail.archive", json!({ "ids": [kickoff_id] })).unwrap();
+
+    // 2. Toggle calendar visibility: show holidays@group, hide primary.
+    call(&engine_a, "calendar.show", json!({ "account": "me@gmail.com", "calendar": "holidays@group" })).unwrap();
+    call(&engine_a, "calendar.show", json!({ "account": "me@gmail.com", "calendar": "me@gmail.com", "off": true })).unwrap();
+
+    // 3. Record `autoRead.handled` via auto-read + undo.
+    let cid = |m: &str| format!("me@gmail.com|{m}@x");
+    for (m, cat) in [("n1", "newsletter"), ("n2", "newsletter"), ("a1", "notification")] {
+        call(&engine_a, "mail.tag", json!({ "ids": [cid(m)], "category": cat, "waiting": false })).unwrap();
+    }
+    call(&engine_a, "config.set", json!({ "key": "autoRead.enabled", "value": "true" })).unwrap();
+    until("A auto-reads n2 and a1", || {
+        call(&engine_a, "mail.autoread", json!({})).unwrap()["entries"].as_array().unwrap().len() == 2
+    });
+    call(&engine_a, "mail.autoread.undo", json!({})).unwrap();
+
+    let status = call(&engine_a, "sync.now", json!({})).unwrap();
+    assert_eq!(status["cloud"]["problem"], Value::Null, "{status}");
+    assert!(status["cloud"]["lastUpload"].is_string(), "{status}");
+
+    // Worker must see only ciphertext (no domain names or keys in plaintext).
+    let held = copies(&groups);
+    assert!(!held.is_empty());
+    for blob in &held {
+        for plain in [&b"holidays@group"[..], b"autoread", b"started", b"n2@x", b"a1@x"] {
+            assert!(!blob.windows(plain.len()).any(|w| w == plain), "Worker saw plaintext");
+        }
+    }
+    drop(engine_a);
+
+    // B comes online alone and recovers all 3 user-state domains from CloudDrop.
+    mutations.lock().unwrap().clear();
+    let engine_b = Engine::start(cfg_b.clone());
+    call(&engine_b, "config.set", json!({ "key": "aiTagging.ompPath", "value": "/nonexistent/omp" })).unwrap();
+    until("B recovers startedThreads, calendar.choices, and autoRead.handled from CloudDrop", || {
+        let list_ok = call(&engine_b, "mail.list", json!({ "limit": 20 }))
+            .ok()
+            .and_then(|l| l["conversations"].as_array().cloned())
+            .is_some_and(|convs| {
+                convs.iter().any(|c| c["id"] == cid("n2") && c["category"] == "newsletter")
+                    && !convs.iter().any(|c| c["subject"] == "Kickoff")
+            });
+        let cal_ok = call(&engine_b, "calendar.events", json!({}))
+            .ok()
+            .and_then(|a| a["events"].as_array().cloned())
+            .is_some_and(|evs| evs.len() == 1 && evs[0]["title"] == "Festival");
+        let handled_ok: bool = engine_b
+            .runtime
+            .block_on(async {
+                let c = crate::cache::MailCache::new(cfg_b.support_directory.join("mail.db"), cfg_b.cache_directory.clone());
+                c.load_auto_read::<Value>().await
+            })
+            .and_then(|v| v["handled"].as_array().cloned())
+            .is_some_and(|h| h.contains(&json!("n2@x")) && h.contains(&json!("a1@x")));
+        list_ok && cal_ok && handled_ok
+    });
+
+    // Local display log `entries` stays empty on B, and triggering an auto-read pass does not re-read n2/a1.
+    assert_eq!(call(&engine_b, "mail.autoread", json!({})).unwrap()["entries"], json!([]));
+    mutations.lock().unwrap().clear();
+    call(&engine_b, "config.set", json!({ "key": "autoRead.days", "value": "1" })).unwrap();
+    std::thread::sleep(Duration::from_millis(2600));
+    assert!(
+        mutations.lock().unwrap().is_empty(),
+        "B must not re-auto-read keys recovered via CloudDrop"
+    );
+    drop(engine_b);
+}

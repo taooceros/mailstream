@@ -259,6 +259,9 @@ pub struct Mail {
     foreground: tokio::sync::watch::Receiver<bool>,
     /// Generation counter bumped on network changes and system wakes to rebuild `IMAP IDLE` sockets.
     idle_reconnect: tokio::sync::watch::Sender<u64>,
+    /// Callback invoked when local user-synced mail state (`startedThreads`, `autoRead.handled`)
+    /// changes, waking [`crate::device_sync::DeviceSync`] (MS-509).
+    on_state_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Mail {
@@ -304,6 +307,7 @@ impl Mail {
             cache_loaded,
             foreground,
             idle_reconnect,
+            on_state_change: Mutex::new(None),
         }
     }
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -315,6 +319,18 @@ impl Mail {
     /// device sync.
     pub(crate) fn peer_mail(&self) -> Arc<crate::peer_mail::PeerMail> {
         self.contents.peers()
+    }
+
+    /// Registers a listener invoked whenever local synced mail state changes (MS-509).
+    pub(crate) fn on_state_change(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *self.on_state_change.lock().expect("mail state change lock") = Some(Arc::new(listener));
+    }
+
+    pub(super) fn notify_state_change(&self) {
+        let cb = self.on_state_change.lock().expect("mail state change lock").clone();
+        if let Some(cb) = cb {
+            cb();
+        }
     }
 
     pub async fn flush(&self) {

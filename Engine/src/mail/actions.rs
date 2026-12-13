@@ -224,6 +224,11 @@ impl Mail {
             acted.push((plan.known, changes));
             done.push(id);
         }
+        if action == UndoAction::Unread && !acted.is_empty() {
+            let unread_keys: Vec<String> =
+                acted.iter().map(|(known, _)| crate::tagging::key(&known.conversation)).collect();
+            self.remember_auto_read_handled(unread_keys).await;
+        }
         let undo = self.record(action, acted);
         Ok(answers::json(&BatchResult { done, failed, undo }))
     }

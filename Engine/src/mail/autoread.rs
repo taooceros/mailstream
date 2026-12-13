@@ -12,8 +12,9 @@
 //! front ends hear `autoRead` after each pass that marked something and after an undo.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,9 +23,9 @@ use crate::answers::{self, AutoReadEntry, AutoReadLog, BatchFailure, BatchResult
 use crate::commands::Arguments;
 use crate::model::{Conversation, Date, iso8601, now};
 use crate::settings::Setting;
+use crate::state_sync::{LocalState, RemoteStateUpdate, UserStateHost};
 use crate::tagging::{self, Candidates, Category, ConversationTag};
 use crate::EngineError;
-
 /// A burst of changes (tags landing batch by batch) makes one pass.
 const DEBOUNCE: Duration = Duration::from_secs(2);
 /// Mail turns stale with time alone; a pass looks again this often.
@@ -72,11 +73,16 @@ struct Saved {
 }
 
 impl Saved {
-    fn remember(&mut self, key: String) {
+    /// Records `key` in the deduplicated handled set, returning `true` if it was newly added.
+    fn remember(&mut self, key: String) -> bool {
+        if self.handled.iter().any(|existing| existing == &key) {
+            return false;
+        }
         self.handled.push_back(key);
         while self.handled.len() > HANDLED_LIMIT {
             self.handled.pop_front();
         }
+        true
     }
 }
 
@@ -95,6 +101,8 @@ pub(super) struct AutoRead {
     refused: Mutex<HashSet<String>>,
     /// Held by the pass or undo running, so they never overlap.
     running: tokio::sync::Mutex<()>,
+    /// Local edit timestamps (Unix ms) for handled keys, used by device sync (MS-509).
+    edited_at: Mutex<HashMap<String, u64>>,
 }
 
 impl AutoRead {
@@ -105,6 +113,7 @@ impl AutoRead {
             debounce: Mutex::new(None),
             refused: Mutex::new(HashSet::new()),
             running: tokio::sync::Mutex::new(()),
+            edited_at: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -252,6 +261,8 @@ impl Mail {
         let mut saved = self.saved_auto_read().await;
         let batch = saved.entries.iter().map(|entry| entry.batch).max().unwrap_or(0) + 1;
         let at = now();
+        let edit_at = now_ms();
+        let mut newly_handled = Vec::new();
         let mut entries: Vec<Entry> = read
             .into_iter()
             .map(|pick| {
@@ -261,7 +272,9 @@ impl Mail {
                     .and_then(|message| message.envelope.from.first())
                     .map(|address| address.display_name())
                     .unwrap_or_default();
-                saved.remember(pick.key.clone());
+                if saved.remember(pick.key.clone()) {
+                    newly_handled.push(pick.key.clone());
+                }
                 Entry {
                     id: pick.conversation.id.clone(),
                     key: pick.key,
@@ -280,7 +293,47 @@ impl Mail {
         entries.truncate(LOG_LIMIT);
         saved.entries = entries;
         self.cache.save_auto_read(&saved);
+        if !newly_handled.is_empty() {
+            let mut edited = self.auto_read.edited_at.lock().expect("auto-read lock");
+            for key in newly_handled {
+                edited.insert(key, edit_at);
+            }
+            drop(edited);
+            self.notify_state_change();
+        }
         self.events.emit_soon("autoRead");
+    }
+
+    /// Records conversation keys explicitly marked unread by the user so neither this device nor
+    /// paired devices auto-read them again until a new message arrives (MS-509).
+    pub(super) async fn remember_auto_read_handled(&self, keys: Vec<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        let _running = self.auto_read.running.lock().await;
+        let mut saved = self.saved_auto_read().await;
+        let edit_at = now_ms();
+        let mut added = Vec::new();
+        for key in keys {
+            if saved.remember(key.clone()) {
+                added.push(key);
+            }
+        }
+        if !added.is_empty() {
+            self.cache.save_auto_read(&saved);
+            self.cache.flush().await;
+            let mut edited = self.auto_read.edited_at.lock().expect("auto-read lock");
+            for key in added {
+                edited.insert(key, edit_at);
+            }
+            drop(edited);
+            self.notify_state_change();
+        }
+    }
+
+    /// Unified device-sync state host for `autoRead.handled` (`v1/state/autoread/*`, MS-509).
+    pub(crate) fn auto_read_state_host(self: &Arc<Self>) -> Arc<dyn UserStateHost> {
+        Arc::new(AutoReadStateHost(self.clone()))
     }
 
     // MARK: - Commands
@@ -353,11 +406,95 @@ impl Mail {
         }
         if !done.is_empty() {
             let mut saved = self.saved_auto_read().await;
+            let edit_at = now_ms();
+            let undone_keys: Vec<String> = saved
+                .entries
+                .iter()
+                .filter(|entry| done.contains(&entry.id))
+                .map(|entry| entry.key.clone())
+                .collect();
+            let mut newly_handled = Vec::new();
+            for key in undone_keys {
+                if saved.remember(key.clone()) {
+                    newly_handled.push(key);
+                }
+            }
             saved.entries.retain(|entry| !done.contains(&entry.id));
             self.cache.save_auto_read(&saved);
+            if !newly_handled.is_empty() {
+                let mut edited = self.auto_read.edited_at.lock().expect("auto-read lock");
+                for key in newly_handled {
+                    edited.insert(key, edit_at);
+                }
+                drop(edited);
+                self.notify_state_change();
+            }
             self.events.emit_soon("autoRead");
         }
         Ok(answers::json(&BatchResult { done, failed, undo: None }))
+    }
+}
+
+struct AutoReadStateHost(Arc<Mail>);
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+impl UserStateHost for AutoReadStateHost {
+    fn domain(&self) -> &'static str {
+        "autoread"
+    }
+
+    fn can_tombstone(&self, _key: &str) -> bool {
+        // `handled` is a monotonic FIFO-capped dedup set; local eviction must never erase peers.
+        false
+    }
+
+    fn prepare(&self) -> BoxFuture<'_, ()> {
+        // `local_snapshot()` flushes and reads `mail.db` under `auto_read.running`.
+        Box::pin(async {})
+    }
+
+    fn local_snapshot(&self) -> BoxFuture<'_, LocalState> {
+        Box::pin(async move {
+            let _running = self.0.auto_read.running.lock().await;
+            let saved = self.0.saved_auto_read().await;
+            let edited = self.0.auto_read.edited_at.lock().expect("auto-read lock");
+            let mut local = LocalState::default();
+            for key in saved.handled {
+                let at = edited.get(&key).copied().unwrap_or(0);
+                local.entries.insert(key, (Value::Bool(true), at));
+            }
+            local
+        })
+    }
+
+    fn apply_remote(&self, updates: Vec<RemoteStateUpdate>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _running = self.0.auto_read.running.lock().await;
+            let mut saved = self.0.saved_auto_read().await;
+            let mut changed = false;
+            let mut timestamps = Vec::new();
+            for update in updates {
+                if update.value == Some(Value::Bool(true)) {
+                    if saved.remember(update.key.clone()) {
+                        changed = true;
+                    }
+                    timestamps.push((update.key, update.at));
+                }
+            }
+            if !timestamps.is_empty() {
+                let mut edited = self.0.auto_read.edited_at.lock().expect("auto-read lock");
+                for (key, at) in timestamps {
+                    edited.insert(key, at);
+                }
+            }
+            if changed {
+                self.0.cache.save_auto_read(&saved);
+                self.0.cache.flush().await;
+            }
+        })
     }
 }
 
