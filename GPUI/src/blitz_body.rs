@@ -319,9 +319,10 @@ pub fn paint(
             }
         }
     }
-    if over_link {
-        window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-    }
+    window.set_cursor_style(
+        if over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam },
+        &hitbox,
+    );
     listen(key, bounds, hitbox, focus.clone(), window);
 }
 
@@ -484,7 +485,21 @@ fn draw_tile(
                     priority,
                 )
                 .await;
-            let Some(drawn) = drawn else { return };
+            let Some(drawn) = drawn else {
+                cx.update(|window, _| {
+                    let retry = with_page(&key, &page, |entry| {
+                        if entry.drawing.get(&i) == Some(&generation) {
+                            entry.drawing.remove(&i);
+                        }
+                        entry.tiles.get(&i).is_none_or(|current| current.generation < generation)
+                    });
+                    if retry == Some(true) {
+                        window.refresh();
+                    }
+                })
+                .ok();
+                return;
+            };
             let (px_width, px_height, pixels) = executor.spawn(async move { bgra_straight_pixels(drawn) }).await;
             cx.update(|window, _| {
                 let still_needed = with_page(&key, &page, |entry| {
@@ -608,21 +623,30 @@ fn listen(key: &SharedString, bounds: Bounds<Pixels>, hitbox: Hitbox, focus: Foc
         // Off a text field, so ⌘C reaches the body's `CopyBody` (`bind_keys`).
         window.focus(&focus, cx);
         let at = local(event.position);
-        let cleared = PAGES.with_borrow_mut(|pages| {
+        let clicks = event.click_count;
+        let (cleared, multi_click_page) = PAGES.with_borrow_mut(|pages| {
             // One selection in the window: a press in any body ends the others'.
             let mut cleared = Vec::new();
+            let mut target_page = None;
             for (key, entry) in pages.entries.iter_mut() {
                 if *key == down_key {
-                    entry.press = Some(at);
-                    entry.dragged = false;
+                    if clicks >= 2 {
+                        entry.press = None;
+                        entry.dragged = true;
+                        target_page = entry.page.clone();
+                    } else {
+                        entry.press = Some(at);
+                        entry.dragged = false;
+                    }
                 }
                 if std::mem::take(&mut entry.selected)
+                    && (*key != down_key || clicks < 2)
                     && let Some(page) = entry.page.clone()
                 {
                     cleared.push((key.clone(), page));
                 }
             }
-            cleared
+            (cleared, target_page)
         });
         for (key, page) in cleared {
             window
@@ -631,6 +655,25 @@ fn listen(key: &SharedString, bounds: Bounds<Pixels>, hitbox: Hitbox, focus: Foc
                         with_page(&key, &page, |entry| entry.generation += 1);
                         cx.update(|window, _| window.refresh()).ok();
                     }
+                })
+                .detach();
+        }
+        if clicks >= 2
+            && let Some(page) = multi_click_page
+        {
+            let key = down_key.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let selected = if clicks >= 3 {
+                        page.select_block_at(f64::from(at.x), f64::from(at.y)).await
+                    } else {
+                        page.select_word_at(f64::from(at.x), f64::from(at.y)).await
+                    };
+                    with_page(&key, &page, |entry| {
+                        entry.selected = selected;
+                        entry.generation += 1;
+                    });
+                    cx.update(|window, _| window.refresh()).ok();
                 })
                 .detach();
         }

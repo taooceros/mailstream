@@ -126,8 +126,9 @@ blockquote.ms-quote blockquote.ms-quote { padding-left: 12px; border-left: 2px s
 /// Blitz and WebView2: the document is as tall as its content, so nothing sizes from the viewport
 /// (a flex `html` makes mail layout tables' `height: 100%` auto).
 const FLEX_SIZING: &str = "
-html, body { height: auto !important; min-height: 0 !important; overflow: hidden !important; }
+html, body { height: auto !important; min-height: 0 !important; max-height: none !important; overflow: hidden !important; }
 html { display: flex !important; flex-direction: column !important; width: 100% !important; }
+body { position: static !important; }
 ";
 
 /// WebKit: in quirks mode (mail without a doctype, as Outlook writes it) an `auto` height

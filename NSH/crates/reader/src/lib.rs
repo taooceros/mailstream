@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::path::Path;
 mod blitz;
 
-pub use blitz::copy_active_selection;
+pub use blitz::{copy_active_selection, select_all_active_blitz};
 
 use nsh_base::input;
 use nsh_core::prelude::*;

@@ -28,7 +28,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -250,11 +251,34 @@ impl HtmlPage {
     }
 
     /// Selects the text from the point a drag started at to where it is now (points from the
-    /// page's top left). Over no text, the drag's end keeps the last place it selected to; a start
-    /// over no text selects nothing. Whether any text is selected.
+    /// page's top left). Snaps drag endpoints on padding, margins or inline spans to the nearest
+    /// text position. Whether any text is selected.
     pub async fn select(&self, from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> bool {
         let (reply, answer) = oneshot::channel();
         send(Job::Select { id: self.id, from: (from_x, from_y), to: (to_x, to_y), reply });
+        answer.await.unwrap_or(false)
+    }
+
+    /// Selects the word at (`x`, `y`) points from the page's top left (double-click). Whether any
+    /// text is selected.
+    pub async fn select_word_at(&self, x: f64, y: f64) -> bool {
+        let (reply, answer) = oneshot::channel();
+        send(Job::SelectWordAt { id: self.id, at: (x, y), reply });
+        answer.await.unwrap_or(false)
+    }
+
+    /// Selects the inline text block/paragraph at (`x`, `y`) points from the page's top left
+    /// (triple-click). Whether any text is selected.
+    pub async fn select_block_at(&self, x: f64, y: f64) -> bool {
+        let (reply, answer) = oneshot::channel();
+        send(Job::SelectBlockAt { id: self.id, at: (x, y), reply });
+        answer.await.unwrap_or(false)
+    }
+
+    /// Selects all visible text in the page. Whether any text is selected.
+    pub async fn select_all(&self) -> bool {
+        let (reply, answer) = oneshot::channel();
+        send(Job::SelectAll { id: self.id, reply });
         answer.await.unwrap_or(false)
     }
 
@@ -333,6 +357,9 @@ enum Job {
     },
     LinkAt { id: u64, x: f64, y: f64, reply: oneshot::Sender<Option<String>> },
     Select { id: u64, from: (f64, f64), to: (f64, f64), reply: oneshot::Sender<bool> },
+    SelectWordAt { id: u64, at: (f64, f64), reply: oneshot::Sender<bool> },
+    SelectBlockAt { id: u64, at: (f64, f64), reply: oneshot::Sender<bool> },
+    SelectAll { id: u64, reply: oneshot::Sender<bool> },
     ClearSelection { id: u64, reply: oneshot::Sender<bool> },
     SelectedText { id: u64, reply: oneshot::Sender<Option<String>> },
     SelectedContent { id: u64, reply: oneshot::Sender<Option<HtmlSelection>> },
@@ -355,6 +382,9 @@ impl Job {
             | Job::Tile { id, .. }
             | Job::LinkAt { id, .. }
             | Job::Select { id, .. }
+            | Job::SelectWordAt { id, .. }
+            | Job::SelectBlockAt { id, .. }
+            | Job::SelectAll { id, .. }
             | Job::ClearSelection { id, .. }
             | Job::SelectedText { id, .. }
             | Job::SelectedContent { id, .. }
@@ -584,6 +614,13 @@ impl Pages {
                 continue;
             }
 
+            // Incorporate any arrived resources before recording tiles so a queued relayout does
+            // not bump `raster_gen` right after submitting a tile and cancel it (MS-514).
+            if !self.arrived.is_empty() {
+                self.relayout_arrived();
+                continue;
+            }
+
             if !tiles.is_empty() {
                 // Prefer visible-viewport tiles (`priority > 0`) over prefetch tiles.
                 let pos = tiles
@@ -609,7 +646,13 @@ impl Pages {
     /// so its calls answer `None`, and the thread carries on with every other page instead of
     /// dying and leaving every later one blank (MS-161).
     fn guard(&mut self, id: u64, work: impl FnOnce(&mut Self)) {
-        if panic::catch_unwind(AssertUnwindSafe(|| work(self))).is_err() {
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| work(self))) {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            eprintln!("mail-html: Blitz panicked on page {id}: {reason}");
             self.pages.remove(&id);
             self.arrived.remove(&id);
         }
@@ -673,8 +716,30 @@ impl Pages {
                 });
                 let _ = reply.send(selected);
             }
+            Job::SelectWordAt { id, at, reply } => {
+                let selected = self.pages.get_mut(&id).is_some_and(|page| {
+                    page.bump_raster_gen();
+                    page.select_word_at(at)
+                });
+                let _ = reply.send(selected);
+            }
+            Job::SelectBlockAt { id, at, reply } => {
+                let selected = self.pages.get_mut(&id).is_some_and(|page| {
+                    page.bump_raster_gen();
+                    page.select_block_at(at)
+                });
+                let _ = reply.send(selected);
+            }
+            Job::SelectAll { id, reply } => {
+                let selected = self.pages.get_mut(&id).is_some_and(|page| {
+                    page.bump_raster_gen();
+                    page.select_all()
+                });
+                let _ = reply.send(selected);
+            }
             Job::ClearSelection { id, reply } => {
                 let had = self.pages.get_mut(&id).is_some_and(|page| {
+                    let _quiet = page.shell.quiet();
                     let had = page.doc.has_text_selection();
                     page.doc.clear_text_selection();
                     if had {
@@ -946,6 +1011,304 @@ fn configure_android_fonts_with_config(
 /// xmlns="http://www.w3.org/1999/xhtml">` root as XML, where HTML that isn't well-formed XML (a
 /// `<link>` without its `/>`) swallows the rest of the page: Linear's notifications, re-serialized
 /// by the reader's preparation with their XHTML doctype first, came out blank (MS-173).
+/// Wraps Blitz's `DocumentHtmlParser` so malformed URLs in `<img src>`, `<link href>`, and
+/// `<style>` `@import` rules (and removed plugin tags or zero table spans) never trigger
+/// `blitz-dom`'s panicking `resolve_url` / `import.url.url().unwrap()` during parsing (MS-514).
+struct SanitizingSink<'a, 'b> {
+    inner: DocumentHtmlParser<'a, 'b>,
+    base: Url,
+}
+
+impl<'a, 'b> SanitizingSink<'a, 'b> {
+    fn new(mutator: &'a mut blitz_dom::DocumentMutator<'b>) -> Self {
+        Self {
+            inner: DocumentHtmlParser::new(mutator),
+            base: Url::parse(BASE_URL).expect("valid BASE_URL"),
+        }
+    }
+
+    fn sanitize_attrs(&self, tag: &str, attrs: Vec<html5ever::Attribute>) -> Vec<html5ever::Attribute> {
+        let mut out = Vec::with_capacity(attrs.len());
+        for mut attr in attrs {
+            let local = attr.name.local.as_ref();
+            match (tag, local) {
+                ("img", "src") | ("link", "href") => {
+                    let raw = attr.value.trim();
+                    if !raw.is_empty() && self.base.join(raw).is_err() {
+                        continue;
+                    }
+                }
+                ("iframe" | "frame" | "frameset" | "object" | "embed", "src" | "srcdoc" | "data") => {
+                    continue;
+                }
+                ("td" | "th", "colspan") => {
+                    if let Ok(n) = attr.value.trim().parse::<u32>() {
+                        if n == 0 {
+                            attr.value = "1".into();
+                        } else if n > 1000 {
+                            attr.value = "1000".into();
+                        }
+                    }
+                }
+                ("td" | "th", "rowspan") => {
+                    if let Ok(n) = attr.value.trim().parse::<u32>() {
+                        if n == 0 {
+                            attr.value = "1".into();
+                        } else if n > 65534 {
+                            attr.value = "65534".into();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            out.push(attr);
+        }
+        out
+    }
+
+    fn sanitize_child(&self, parent: &NodeId, child: html5ever::tree_builder::NodeOrText<NodeId>) -> html5ever::tree_builder::NodeOrText<NodeId> {
+        use html5ever::tree_builder::{NodeOrText, TreeSink as _};
+        if let NodeOrText::AppendText(text) = &child
+            && *self.inner.elem_name(parent).local == local_name!("style")
+            && let Cow::Owned(cleaned) = sanitize_css_imports(text, &self.base)
+        {
+            return NodeOrText::AppendText(cleaned.into());
+        }
+        child
+    }
+}
+
+impl html5ever::tree_builder::TreeSink for SanitizingSink<'_, '_> {
+    type Handle = <DocumentHtmlParser<'static, 'static> as html5ever::tree_builder::TreeSink>::Handle;
+    type Output = ();
+    type ElemName<'a>
+        = <DocumentHtmlParser<'a, 'a> as html5ever::tree_builder::TreeSink>::ElemName<'a>
+    where
+        Self: 'a;
+
+    fn finish(self) -> Self::Output {
+        self.inner.finish()
+    }
+
+    fn parse_error(&self, msg: Cow<'static, str>) {
+        self.inner.parse_error(msg);
+    }
+
+    fn get_document(&self) -> Self::Handle {
+        self.inner.get_document()
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        self.inner.elem_name(target)
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<html5ever::Attribute>,
+        flags: html5ever::tree_builder::ElementFlags,
+    ) -> Self::Handle {
+        let attrs = self.sanitize_attrs(name.local.as_ref(), attrs);
+        self.inner.create_element(name, attrs, flags)
+    }
+
+    fn create_comment(&self, text: html5ever::tendril::StrTendril) -> Self::Handle {
+        self.inner.create_comment(text)
+    }
+
+    fn create_pi(&self, target: html5ever::tendril::StrTendril, data: html5ever::tendril::StrTendril) -> Self::Handle {
+        self.inner.create_pi(target, data)
+    }
+
+    fn append(&self, parent: &Self::Handle, child: html5ever::tree_builder::NodeOrText<Self::Handle>) {
+        let child = self.sanitize_child(parent, child);
+        self.inner.append(parent, child);
+    }
+
+    fn append_before_sibling(&self, sibling: &Self::Handle, new_node: html5ever::tree_builder::NodeOrText<Self::Handle>) {
+        self.inner.append_before_sibling(sibling, new_node);
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: html5ever::tree_builder::NodeOrText<Self::Handle>,
+    ) {
+        let child = self.sanitize_child(prev_element, child);
+        self.inner.append_based_on_parent_node(element, prev_element, child);
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        name: html5ever::tendril::StrTendril,
+        public_id: html5ever::tendril::StrTendril,
+        system_id: html5ever::tendril::StrTendril,
+    ) {
+        self.inner.append_doctype_to_document(name, public_id, system_id);
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        self.inner.get_template_contents(target)
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        self.inner.same_node(x, y)
+    }
+
+    fn set_quirks_mode(&self, mode: html5ever::tree_builder::QuirksMode) {
+        self.inner.set_quirks_mode(mode);
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {
+        let tag = self.inner.elem_name(target).local.to_string();
+        let attrs = self.sanitize_attrs(&tag, attrs);
+        self.inner.add_attrs_if_missing(target, attrs);
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        self.inner.remove_from_parent(target);
+    }
+
+    fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        self.inner.reparent_children(node, new_parent);
+    }
+}
+
+/// Drops `@import` rules whose URL fails to resolve against `base`, so `blitz-dom`'s
+/// `StylesheetLoader` (`import.url.url().unwrap()`) never panics on malformed CSS imports.
+fn sanitize_css_imports<'a>(css: &'a str, base: &Url) -> Cow<'a, str> {
+    if !css.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"@import")) {
+        return Cow::Borrowed(css);
+    }
+    let bytes = css.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        // Skip CSS comments.
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Skip top-level quoted strings.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"@import") {
+            let rule_start = i;
+            let mut j = i + 7;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let target = extract_css_import_url(css, j);
+            let mut end = j;
+            let mut quote: Option<u8> = None;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if let Some(q) = quote {
+                    if b == b'\\' {
+                        end = (end + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    end += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    end += 1;
+                    continue;
+                }
+                if b == b';' {
+                    end += 1;
+                    break;
+                }
+                if b == b'\n' || b == b'}' {
+                    break;
+                }
+                end += 1;
+            }
+            let invalid = target.is_some_and(|raw| base.join(raw.trim()).is_err());
+            if invalid {
+                out.push_str(&css[copied..rule_start]);
+                copied = end;
+                changed = true;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !changed {
+        Cow::Borrowed(css)
+    } else {
+        out.push_str(&css[copied..]);
+        Cow::Owned(out)
+    }
+}
+
+/// Extracts the raw URL string from the start of an `@import` target (`url(...)` or `"..."`).
+fn extract_css_import_url(css: &str, mut at: usize) -> Option<&str> {
+    let bytes = css.as_bytes();
+    let rest = css.get(at..)?;
+    let in_url = rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"url(");
+    if in_url {
+        at += 4;
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+    }
+    let b = *bytes.get(at)?;
+    if b == b'"' || b == b'\'' {
+        let quote = b;
+        let start = at + 1;
+        let mut p = start;
+        while p < bytes.len() {
+            if bytes[p] == b'\\' {
+                p = (p + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[p] == quote {
+                return css.get(start..p);
+            }
+            p += 1;
+        }
+        return None;
+    }
+    if in_url {
+        let start = at;
+        let mut p = start;
+        while p < bytes.len() && bytes[p] != b')' && !bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        return css.get(start..p);
+    }
+    None
+}
+
 fn document(html: &str, net: Arc<dyn NetProvider>, shell: Arc<PageShell>, fonts: &FontContext) -> BaseDocument {
     use html5ever::tendril::TendrilSink as _;
     use html5ever::tree_builder::TreeBuilderOpts;
@@ -967,7 +1330,7 @@ fn document(html: &str, net: Arc<dyn NetProvider>, shell: Arc<PageShell>, fonts:
         },
         ..Default::default()
     };
-    html5ever::parse_document(DocumentHtmlParser::new(&mut mutator), options).one(html);
+    html5ever::parse_document(SanitizingSink::new(&mut mutator), options).one(html);
     drop(mutator);
     doc
 }
@@ -982,11 +1345,17 @@ impl Page {
         fonts: &FontContext,
         resources: Arc<Resources>,
     ) -> Self {
-        let shell = Arc::new(PageShell { id, quiet: AtomicBool::new(false) });
+        let shell = Arc::new(PageShell { id, quiet: AtomicUsize::new(0) });
         let gate = Arc::new(Gate::new(resources, remote));
-        let mut doc = document(html, gate.clone(), shell.clone(), fonts);
-        let quoted = cut_quotes(doc.as_mut(), part);
-        let allowed = sanitize(doc.as_mut());
+        let (doc, quoted, allowed) = {
+            // Suppress `DocumentMutator::drop` redraw pings during initial setup so `Page::open`
+            // never queues a spurious `Job::Arrived` that cancels the first tile render (MS-514).
+            let _quiet = shell.quiet();
+            let mut doc = document(html, gate.clone(), shell.clone(), fonts);
+            let quoted = cut_quotes(doc.as_mut(), part);
+            let allowed = sanitize(doc.as_mut());
+            (doc, quoted, allowed)
+        };
         gate.open(allowed);
         let theme = theme.map(colours::Theme::from);
         let schemes = if theme.is_some() { declared_schemes(doc.as_ref()) } else { colours::Schemes::default() };
@@ -1020,6 +1389,7 @@ impl Page {
     /// move goes on paper instead.
     fn recolour(&mut self) {
         let Some(theme) = self.theme else { return };
+        let _quiet = self.shell.quiet();
         let style = || QualName::new(None, ns!(), local_name!("style"));
         let restored = std::mem::take(&mut self.recoloured);
         if !restored.is_empty() {
@@ -1081,6 +1451,7 @@ impl Page {
     /// Lays out at the page's width; content wider than that zooms out until it fits, as WebKit's
     /// view does.
     fn fit(&mut self) {
+        let _quiet = self.shell.quiet();
         for _ in 0..4 {
             self.apply_viewport();
             self.doc.as_mut().resolve(0.0);
@@ -1102,7 +1473,11 @@ impl Page {
             self.zoom = (self.zoom * (room / content) as f32).max(MIN_ZOOM);
         }
         let doc = self.doc.as_ref();
-        let height = doc.try_root_element().map_or(0.0, |root| root.final_layout().size.height);
+        let height = doc.try_root_element().map_or(0.0, |root| {
+            let box_h = root.final_layout().size.height;
+            let overflow_h = root.scroll_height();
+            if overflow_h.is_finite() { box_h.max(overflow_h) } else { box_h }
+        });
         self.height = (height as f64 * self.zoom as f64).ceil();
     }
 
@@ -1215,15 +1590,15 @@ impl Page {
     fn select(&mut self, from: (f64, f64), to: (f64, f64)) -> bool {
         let (from, to) = (self.css(from.0, from.1), self.css(to.0, to.1));
         // Blitz asks for a redraw as the selection changes; the caller draws again itself.
-        self.shell.quiet.store(true, Ordering::Relaxed);
+        let _quiet = self.shell.quiet();
         let doc = self.doc.as_mut();
-        let selected = match doc.find_text_position(from.0, from.1) {
+        let selected = match find_text_position(doc, from.0, from.1, true) {
             None => {
                 doc.clear_text_selection();
                 false
             }
             Some((anchor, offset)) => {
-                match doc.find_text_position(to.0, to.1) {
+                match find_text_position(doc, to.0, to.1, true) {
                     Some((focus, focus_offset)) => doc.set_text_selection(anchor, offset, focus, focus_offset),
                     None if !doc.has_text_selection() => doc.set_text_selection(anchor, offset, anchor, offset),
                     None => {}
@@ -1231,9 +1606,323 @@ impl Page {
                 doc.has_text_selection()
             }
         };
-        self.shell.quiet.store(false, Ordering::Relaxed);
         selected
     }
+
+    fn select_word_at(&mut self, at: (f64, f64)) -> bool {
+        let at = self.css(at.0, at.1);
+        let _quiet = self.shell.quiet();
+        let doc = self.doc.as_mut();
+        let Some((root_id, offset)) = find_text_position(doc, at.0, at.1, false) else {
+            doc.clear_text_selection();
+            return false;
+        };
+        let Some((start, end)) = doc
+            .get_node(root_id)
+            .and_then(|node| node.element_data())
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .and_then(|ild| word_bounds(&ild.text, offset))
+        else {
+            doc.clear_text_selection();
+            return false;
+        };
+        doc.set_text_selection(root_id, start, root_id, end);
+        doc.has_text_selection()
+    }
+
+    fn select_block_at(&mut self, at: (f64, f64)) -> bool {
+        let at = self.css(at.0, at.1);
+        let _quiet = self.shell.quiet();
+        let doc = self.doc.as_mut();
+        let Some((root_id, _)) = find_text_position(doc, at.0, at.1, false) else {
+            doc.clear_text_selection();
+            return false;
+        };
+        let len = doc
+            .get_node(root_id)
+            .and_then(|node| node.element_data())
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .map_or(0, |ild| ild.text.len());
+        if len == 0 {
+            doc.clear_text_selection();
+            return false;
+        }
+        doc.set_text_selection(root_id, 0, root_id, len);
+        doc.has_text_selection()
+    }
+
+    fn select_all(&mut self) -> bool {
+        let _quiet = self.shell.quiet();
+        let doc = self.doc.as_mut();
+        let roots = collect_inline_roots(doc);
+        let (Some(first), Some(last)) = (roots.first(), roots.last()) else {
+            doc.clear_text_selection();
+            return false;
+        };
+        doc.set_text_selection(first.id, 0, last.id, last.text_len);
+        doc.has_text_selection()
+    }
+}
+
+struct InlineRootBox {
+    id: NodeId,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    text_len: usize,
+}
+
+fn node_is_hidden(node: &blitz_dom::Node) -> bool {
+    use style::computed_values::visibility::T as Visibility;
+    node.primary_styles().is_some_and(|s| {
+        s.clone_display().outside() == DisplayOutside::None
+            || matches!(s.clone_visibility(), Visibility::Hidden | Visibility::Collapse)
+    })
+}
+
+fn inline_root_box(node: &blitz_dom::Node) -> Option<InlineRootBox> {
+    if !node.flags.is_inline_root() || !node.flags.is_in_document() || node_is_hidden(node) {
+        return None;
+    }
+    let ild = node.element_data()?.inline_layout_data.as_ref()?;
+    if ild.text.is_empty() {
+        return None;
+    }
+    let layout = node.final_layout();
+    if layout.size.width <= 0.0 || layout.size.height <= 0.0 {
+        return None;
+    }
+    let pos = node.absolute_position(0.0, 0.0);
+    let left = pos.x + layout.padding.left + layout.border.left;
+    let top = pos.y + layout.padding.top + layout.border.top;
+    let right = (pos.x + layout.size.width - layout.padding.right - layout.border.right).max(left);
+    let bottom = (pos.y + layout.size.height - layout.padding.bottom - layout.border.bottom).max(top);
+    Some(InlineRootBox {
+        id: node.id,
+        left,
+        top,
+        right,
+        bottom,
+        text_len: ild.text.len(),
+    })
+}
+
+/// Walks the document in document order and returns all visible inline roots with selectable text.
+fn collect_inline_roots(doc: &BaseDocument) -> Vec<InlineRootBox> {
+    let mut roots = Vec::new();
+    let Some(root) = doc.try_root_element() else { return roots };
+    fn walk(doc: &BaseDocument, id: NodeId, out: &mut Vec<InlineRootBox>) {
+        let Some(node) = doc.get_node(id) else { return };
+        if !node.flags.is_in_document() {
+            return;
+        }
+        if let Some(style) = node.primary_styles()
+            && style.clone_display().outside() == DisplayOutside::None
+        {
+            return;
+        }
+        if let Some(info) = inline_root_box(node) {
+            out.push(info);
+        }
+        for &child in &node.children {
+            walk(doc, child, out);
+        }
+        if let Some(layout_children) = node.layout_children.borrow().as_ref() {
+            for &child in layout_children {
+                if doc.get_node(child).is_some_and(|c| c.is_anonymous()) {
+                    walk(doc, child, out);
+                }
+            }
+        }
+    }
+    walk(doc, root.id, &mut roots);
+    roots
+}
+
+/// Finds the inline root ancestor of `node_id`, walking both `layout_parent` and DOM `parent`.
+///
+/// `blitz-dom`'s `Node::inline_root_ancestor` only walks `layout_parent`, which is `None` for
+/// non-atomic inline elements (`<span>`, `<font>`, `<a>`, `<strong>`) returned by `doc.hit()`,
+/// making text inside styled spans/links unselectable (MS-514).
+fn inline_root_for(doc: &BaseDocument, node_id: NodeId) -> Option<&blitz_dom::Node> {
+    let mut curr = doc.get_node(node_id);
+    while let Some(node) = curr {
+        if node.flags.is_inline_root() {
+            return Some(node);
+        }
+        let next_id = node.layout_parent.get().or(node.parent)?;
+        curr = doc.get_node(next_id);
+    }
+    None
+}
+
+/// Resolves a CSS-pixel point `(x, y)` to `(inline_root_id, byte_offset)`.
+///
+/// Computes coordinates relative to the inline root's content box directly (avoiding `blitz-dom`'s
+/// double subtraction of `block_offset`), and when `allow_nearest` is set snaps drags starting or
+/// ending in padding, margins, gaps between paragraphs, or past a line's right edge to the nearest
+/// selectable text position.
+fn find_text_position(doc: &BaseDocument, x: f32, y: f32, allow_nearest: bool) -> Option<(NodeId, usize)> {
+    if let Some(hit) = doc.hit(x, y)
+        && let Some(inline_root) = inline_root_for(doc, hit.node_id)
+        && let Some(info) = inline_root_box(inline_root)
+    {
+        let local_x = (x - info.left).clamp(0.0, (info.right - info.left).max(0.0));
+        let local_y = (y - info.top).clamp(0.0, (info.bottom - info.top).max(0.0));
+        if let Some(offset) = inline_root.text_offset_at_point(local_x, local_y) {
+            return Some((inline_root.id, offset));
+        }
+    }
+    if !allow_nearest {
+        return None;
+    }
+    let roots = collect_inline_roots(doc);
+    if roots.is_empty() {
+        return None;
+    }
+    let best = roots.iter().min_by(|a, b| {
+        let dist = |r: &InlineRootBox| -> (f32, f32) {
+            let dy = if y < r.top {
+                r.top - y
+            } else if y > r.bottom {
+                y - r.bottom
+            } else {
+                0.0
+            };
+            let dx = if x < r.left {
+                r.left - x
+            } else if x > r.right {
+                x - r.right
+            } else {
+                0.0
+            };
+            (dy, dx)
+        };
+        let (ady, adx) = dist(a);
+        let (bdy, bdx) = dist(b);
+        ady.total_cmp(&bdy).then_with(|| adx.total_cmp(&bdx))
+    })?;
+    if y < best.top {
+        return Some((best.id, 0));
+    }
+    if y > best.bottom {
+        return Some((best.id, best.text_len));
+    }
+    let node = doc.get_node(best.id)?;
+    let local_x = (x.clamp(best.left, best.right) - best.left).max(0.0);
+    let local_y = (y.clamp(best.top, best.bottom) - best.top).max(0.0);
+    let offset = node
+        .text_offset_at_point(local_x, local_y)
+        .unwrap_or_else(|| if x <= best.left { 0 } else { best.text_len });
+    Some((best.id, offset))
+}
+
+fn word_bounds(text: &str, offset: usize) -> Option<(usize, usize)> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut at = offset.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let classify = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    };
+    let anchor_char = text[at..]
+        .chars()
+        .next()
+        .or_else(|| text[..at].chars().next_back())?;
+    let kind = classify(anchor_char);
+    let mut start = at;
+    for (idx, ch) in text[..at].char_indices().rev() {
+        if classify(ch) == kind {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let mut end = at;
+    for (rel, ch) in text[at..].char_indices() {
+        if classify(ch) == kind {
+            end = at + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then_some((start, end))
+}
+
+/// Whether `text` contains any human-visible character (ignoring whitespace and zero-width
+/// preheader padding characters like `\u{200B}`, `\u{200C}`, `\u{FEFF}`, `&nbsp;`).
+fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|c| {
+        !c.is_whitespace()
+            && !matches!(
+                c,
+                '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
+            )
+    })
+}
+
+/// Whether an element is explicitly hidden via `hidden` attribute or inline style (common for
+/// invisible preheader text before a forwarded body, which must not cause `cut_quotes` to fold the
+/// entire visible email away).
+fn is_hidden_for_quotes(node: &blitz_dom::Node) -> bool {
+    if node.attr(local_name!("hidden")).is_some() {
+        return true;
+    }
+    let Some(style) = node.attr(local_name!("style")) else { return false };
+    let mut max_height_zero = false;
+    let mut overflow_hidden = false;
+    for decl in style.split(';') {
+        let Some((name, value)) = decl.split_once(':') else { continue };
+        let name = name.trim();
+        let value = value.trim().trim_end_matches("!important").trim();
+        if name.eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none") {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("visibility") && value.eq_ignore_ascii_case("hidden") {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("opacity")
+            && value.parse::<f32>().is_ok_and(|o| o <= 0.001)
+        {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("font-size") && is_css_zero(value) {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("max-height") && is_css_zero(value) {
+            max_height_zero = true;
+        }
+        if name.eq_ignore_ascii_case("overflow") && value.eq_ignore_ascii_case("hidden") {
+            overflow_hidden = true;
+        }
+    }
+    max_height_zero && overflow_hidden
+}
+
+fn is_css_zero(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    matches!(v.as_str(), "0" | "0px" | "0pt" | "0em" | "0rem" | "0%")
+}
+
+/// Whether an `<img>` is a 1×1 (or 0×0) tracking pixel that carries no visible email body.
+fn is_tracking_pixel(node: &blitz_dom::Node) -> bool {
+    let parse_dim = |raw: &str| -> Option<f32> {
+        let trimmed = raw.trim().trim_end_matches("px").trim();
+        trimmed.parse::<f32>().ok()
+    };
+    let w = node.attr(local_name!("width")).and_then(parse_dim);
+    let h = node.attr(local_name!("height")).and_then(parse_dim);
+    matches!((w, h), (Some(w), Some(h)) if w <= 1.0 && h <= 1.0)
 }
 
 /// The elements that start quoted history ([`mail_html::QUOTES`]); the outermost of them count.
@@ -1461,8 +2150,12 @@ fn cut_quotes(doc: &mut BaseDocument, part: HtmlPart) -> bool {
                 }
                 continue;
             }
-            *text |= child.text_data().is_some_and(|data| !data.content.trim().is_empty());
-            *image |= child.data.is_element_with_tag_name(&local_name!("img"));
+            if child.is_element() && is_hidden_for_quotes(child) {
+                prev_element = Some(child_id);
+                continue;
+            }
+            *text |= child.text_data().is_some_and(|data| has_visible_text(&data.content));
+            *image |= child.data.is_element_with_tag_name(&local_name!("img")) && !is_tracking_pixel(child);
             if child.is_element() {
                 prev_element = Some(child_id);
                 collect(doc, child_id, starts, quotes, text, image);
@@ -1716,13 +2409,28 @@ fn css_string(value: &str) -> String {
 /// A page's link to its thread: Blitz calls it when a resource arrives.
 struct PageShell {
     id: u64,
-    /// Set while the pages' thread changes the selection, which needs no layout.
-    quiet: AtomicBool,
+    /// Nesting depth of internal mutations on the pages' thread that must not emit `Job::Arrived`.
+    quiet: AtomicUsize,
+}
+
+struct QuietGuard(Arc<PageShell>);
+
+impl Drop for QuietGuard {
+    fn drop(&mut self) {
+        self.0.quiet.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl PageShell {
+    fn quiet(self: &Arc<Self>) -> QuietGuard {
+        self.quiet.fetch_add(1, Ordering::Relaxed);
+        QuietGuard(Arc::clone(self))
+    }
 }
 
 impl ShellProvider for PageShell {
     fn request_redraw(&self) {
-        if !self.quiet.load(Ordering::Relaxed) {
+        if self.quiet.load(Ordering::Relaxed) == 0 {
             send(Job::Arrived { id: self.id });
         }
     }
@@ -1803,6 +2511,11 @@ impl GateShared {
     async fn read_sheet(self: Arc<Self>, url: Url, imports: bool, handler: Box<dyn NetHandler>) {
         let Some(css) = self.resources.read(&url, SHEET_CAP, |body| std::str::from_utf8(body).is_ok()).await else {
             return refuse(url, handler);
+        };
+        let css_str = std::str::from_utf8(&css).unwrap_or_default();
+        let css = match sanitize_css_imports(css_str, &url) {
+            Cow::Borrowed(_) => css,
+            Cow::Owned(cleaned) => Bytes::from(cleaned.into_bytes()),
         };
         let text = self.state.lock().unwrap().text.clone();
         let asks = scan(std::str::from_utf8(&css).unwrap_or_default(), &url, &text);
@@ -2726,7 +3439,7 @@ mod tests {
             }
         }
         let net = Arc::new(Record(Mutex::new(HashSet::new())));
-        let shell = Arc::new(PageShell { id: 0, quiet: AtomicBool::new(false) });
+        let shell = Arc::new(PageShell { id: 0, quiet: AtomicUsize::new(0) });
         let mut doc = document(
             concat!(
                 r#"<html><head><link href="//fonts.example.com/css?family=Sans" rel="stylesheet">"#,
@@ -2828,13 +3541,103 @@ mod tests {
     #[test]
     fn a_page_blitz_panics_on_leaves_the_others_drawing() {
         use futures_executor::block_on;
-        // Blitz panics on an image URL it can't resolve; the pages' thread used to die with it,
-        // leaving every later page blank (MS-161).
-        let broken = HtmlPage::new(r#"<img src="http://"><p>Broken</p>"#.into());
-        assert!(block_on(broken.layout(400.0, 1.0)).is_none());
-        let page = HtmlPage::new("<p>Next</p>".into());
-        assert!(block_on(page.layout(400.0, 1.0)).is_some_and(|size| size.height > 0.0));
-        assert!(block_on(page.tile(400.0, 1.0, 0.0, 20.0)).is_some());
+        // Guarded panics on one page drop only that page and leave every other page drawing (MS-161).
+        let mut pages = Pages::new();
+        pages.pages.insert(1, page("<p>One</p>"));
+        pages.pages.insert(2, page("<p>Two</p>"));
+        pages.guard(1, |_| panic!("synthetic blitz panic"));
+        assert!(!pages.pages.contains_key(&1));
+        assert!(pages.pages.contains_key(&2));
+        // Malformed URLs in <img>, <link>, and @import are sanitized instead of crashing Blitz (MS-514).
+        for html in [
+            r#"<img src="http://"><p>Kept after empty host</p>"#,
+            r#"<img src="https://[partner_domain]/logo.png"><p>Kept after brackets</p>"#,
+            r#"<img src="https://partner domain.example/logo.png"><p>Kept after space host</p>"#,
+            r#"<img src="https://example.com:99999/logo.png"><p>Kept after bad port</p>"#,
+            r#"<link rel="stylesheet" href="http://"><p>Kept after bad link</p>"#,
+            r#"<style>@import url("http://"); p { color: #111; }</style><p>Kept after bad import</p>"#,
+        ] {
+            let p = HtmlPage::new(html.into());
+            let sz = block_on(p.layout(400.0, 1.0)).unwrap_or_else(|| panic!("layout failed for {html}"));
+            assert!(sz.height > 10.0, "height {} for {html}", sz.height);
+            let tile = block_on(p.tile(400.0, 1.0, 0.0, sz.height)).unwrap_or_else(|| panic!("tile failed for {html}"));
+            assert!(tile.width > 0 && tile.height > 0);
+        }
+    }
+
+    #[test]
+    fn selection_works_across_inline_spans_fonts_padding_margins_and_select_all() {
+        // Inline <font>/<span> inside <td> and multiple <p><span> blocks used to return None from
+        // `blitz-dom`'s `find_text_position` because non-atomic inline elements lack `layout_parent`
+        // and padding/margin drags missed inline roots (MS-514).
+        let mut font_td = page("<table><tr><td><font face='Arial'>Partner Domain Notice</font></td></tr></table>");
+        font_td.lay_out(400.0, 2.0);
+        assert!(font_td.select((5.0, 8.0), (180.0, 8.0)));
+        let sel = crate::html_selection::extract_selection(&font_td.doc).expect("font selection");
+        assert!(sel.text.contains("Partner Domain"), "got: {:?}", sel.text);
+
+        let mut padded = page("<table><tr><td style='padding:24px'><p style='margin:0'><span>Hello partner</span></p></td></tr></table>");
+        padded.lay_out(400.0, 2.0);
+        // Drag starting inside left <td> padding and ending in right padding selects the text.
+        assert!(padded.select((4.0, 30.0), (350.0, 30.0)));
+        let sel = crate::html_selection::extract_selection(&padded.doc).expect("padded selection");
+        assert_eq!(sel.text, "Hello partner");
+
+        let mut multi = page("<p><span>First line</span></p><p><span>Second line</span></p>");
+        multi.lay_out(400.0, 2.0);
+        assert!(multi.select((5.0, 5.0), (120.0, multi.height - 4.0)));
+        let sel = crate::html_selection::extract_selection(&multi.doc).expect("multi-p selection");
+        assert!(sel.text.contains("First line") && sel.text.contains("Second line"), "got: {:?}", sel.text);
+
+        // Double-click word selection, triple-click block selection, and select_all.
+        let mut words = page("<p style='margin:0'>Google <strong>Partner</strong> Domain</p><p style='margin:0'>Second paragraph</p>");
+        words.lay_out(400.0, 2.0);
+        assert!(words.select_word_at((8.0, 8.0)));
+        assert_eq!(crate::html_selection::extract_selection(&words.doc).unwrap().text, "Google");
+        assert!(words.select_block_at((8.0, 8.0)));
+        assert_eq!(crate::html_selection::extract_selection(&words.doc).unwrap().text, "Google Partner Domain");
+        assert!(words.select_all());
+        let all = crate::html_selection::extract_selection(&words.doc).unwrap();
+        assert!(all.text.contains("Google Partner Domain") && all.text.contains("Second paragraph"), "got: {:?}", all.text);
+    }
+
+    #[test]
+    fn hidden_preheader_and_tracking_pixel_do_not_fold_entire_body_into_quotes() {
+        for html in [
+            r#"<div style="display:none;max-height:0;overflow:hidden">Preview text</div><div class="gmail_quote"><p>Visible forwarded email</p></div>"#,
+            r#"<div>&#8203;&nbsp;&zwnj;</div><div class="gmail_quote"><p>Visible forwarded email</p></div>"#,
+            r#"<img src="https://example.com/pixel.gif" width="1" height="1"><div class="gmail_quote"><p>Visible forwarded email</p></div>"#,
+        ] {
+            let mut p = part(html, HtmlPart::Main);
+            p.lay_out(560.0, 2.0);
+            assert!(!p.quoted, "must not fold whole visible body for {html}");
+            assert!(p.text().contains("Visible forwarded email"), "got: {}", p.text());
+            assert!(p.height > 15.0, "height {} for {html}", p.height);
+        }
+    }
+
+    #[test]
+    fn responsive_table_and_centered_table_tiles_never_cancel_on_initial_render() {
+        use futures_executor::block_on;
+        // Repeatedly open, lay out, and immediately rasterize tiles for HTML that mutates DOM
+        // during open (`recolour`) and layout (`wrap_loose_table_parts`), verifying `QuietGuard`
+        // and relayout ordering prevent `raster_gen` cancellation returning `None` (MS-514).
+        let cases = [
+            r#"<center><table width="600"><tr><td>Centered Google partner domain table</td></tr></table></center>"#,
+            r#"<table width="600"><tr><td style="display:inline-block;width:280px">Left col</td><td style="display:inline-block;width:280px">Right col</td></tr></table>"#,
+            r#"<body style="max-height:0;position:absolute"><p>Recovered body</p></body>"#,
+        ];
+        for _ in 0..8 {
+            for html in cases {
+                let p = HtmlPage::themed(html.into(), HtmlPart::Main, LIGHT, false);
+                let sz = block_on(p.layout_scaled(560.0, 2.0, 1.0)).expect("layout");
+                assert!(sz.height > 10.0, "height {} for {html}", sz.height);
+                let tile = block_on(p.tile_scaled(560.0, 2.0, 1.0, 0.0, sz.height.min(512.0)))
+                    .unwrap_or_else(|| panic!("tile cancelled/None for {html}"));
+                assert!(tile.width > 0 && tile.height > 0);
+                p.close();
+            }
+        }
     }
 
     const SHEET: &str = "https://fonts.test/css";

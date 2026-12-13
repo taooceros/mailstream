@@ -11,11 +11,13 @@
 //! - Link clicks (`page.link_at` + `mailstream::is_mail_link`), hover pointer cursor, drag text
 //!   selection + clipboard copy, and plain-text fallback on layout failure.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mailstream::{HtmlPage, HtmlPart, HtmlTheme, HtmlTile};
+use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 use nsh_core::element::{ImageSrc, untracked};
 use nsh_core::prelude::*;
 use mailstream_nsh_core::design::{Colors, adaptive};
@@ -54,37 +56,125 @@ struct RenderedTile {
     src: ImageSrc,
 }
 
-thread_local! {
-    static ACTIVE_SELECTION_PAGE: RefCell<Option<Arc<HtmlPage>>> = const { RefCell::new(None) };
+#[derive(Clone)]
+struct ActiveBlitzPage {
+    page: Arc<HtmlPage>,
+    clear_ui: Rc<dyn Fn()>,
+    mark_selected_ui: Rc<dyn Fn()>,
 }
 
-fn set_active_selection(page: Arc<HtmlPage>) {
-    ACTIVE_SELECTION_PAGE.with(|slot| {
-        *slot.borrow_mut() = Some(page);
+thread_local! {
+    static ACTIVE_SELECTION: RefCell<Option<ActiveBlitzPage>> = const { RefCell::new(None) };
+}
+
+fn sync_selection_signal(active: bool) {
+    if let Some(store_sig) = nsh_core::prelude::try_global::<store::AppStore>() {
+        let s = store_sig.get_untracked();
+        if s.blitz_has_selection.get_untracked() != active {
+            s.blitz_has_selection.set(active);
+        }
+    }
+}
+
+fn set_active_selection(entry: ActiveBlitzPage) {
+    let prev = ACTIVE_SELECTION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let replaced = guard
+            .as_ref()
+            .is_some_and(|cur| !Arc::ptr_eq(&cur.page, &entry.page));
+        let prev = if replaced { guard.take() } else { None };
+        *guard = Some(entry);
+        prev
     });
+    if let Some(prev) = prev {
+        (prev.clear_ui)();
+        store::spawn_app(async move {
+            let _ = prev.page.clear_selection().await;
+        });
+    }
+    sync_selection_signal(true);
+}
+
+fn clear_other_active_selection(page: &Arc<HtmlPage>) {
+    let prev = ACTIVE_SELECTION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|cur| !Arc::ptr_eq(&cur.page, page)) {
+            guard.take()
+        } else {
+            None
+        }
+    });
+    if let Some(prev) = prev {
+        (prev.clear_ui)();
+        sync_selection_signal(false);
+        store::spawn_app(async move {
+            let _ = prev.page.clear_selection().await;
+        });
+    }
 }
 
 fn clear_active_selection_if(page: &Arc<HtmlPage>) {
-    ACTIVE_SELECTION_PAGE.with(|slot| {
+    let cleared = ACTIVE_SELECTION.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, page)) {
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(&cur.page, page)) {
             *guard = None;
+            true
+        } else {
+            false
         }
     });
+    if cleared {
+        sync_selection_signal(false);
+    }
 }
 
-/// Copies the active Blitz text selection (if any) to the system clipboard. Returns `true` if a
-/// Blitz page held an active selection.
+async fn write_page_selection_to_clipboard(page: &Arc<HtmlPage>) -> bool {
+    if let Some(selected) = page.selected_content().await
+        && (!selected.text.is_empty() || !selected.html.is_empty())
+    {
+        if !selected.html.is_empty() {
+            let mut item = ClipboardItem::default();
+            item.text = selected.text;
+            item.html = Some(selected.html);
+            let _ = set_clipboard_item(item).await;
+        } else {
+            let _ = set_clipboard_text(selected.text).await;
+        }
+        return true;
+    }
+    if let Some(selected) = page.selected_text().await
+        && !selected.is_empty()
+    {
+        let _ = set_clipboard_text(selected).await;
+        return true;
+    }
+    false
+}
+
+/// Copies the active Blitz text selection (both clean plain text and semantic HTML) to the system
+/// clipboard. Returns `true` if a Blitz page held an active selection.
 pub fn copy_active_selection() -> bool {
-    let page = ACTIVE_SELECTION_PAGE.with(|slot| slot.borrow().clone());
+    let page = ACTIVE_SELECTION.with(|slot| slot.borrow().as_ref().map(|a| a.page.clone()));
     let Some(page) = page else {
         return false;
     };
     store::spawn_app(async move {
-        if let Some(selected) = page.selected_text().await
-            && !selected.is_empty()
-        {
-            let _ = set_clipboard_text(selected).await;
+        let _ = write_page_selection_to_clipboard(&page).await;
+    });
+    true
+}
+
+/// Selects all text in the Blitz page that currently holds an active selection (for `Cmd+A` /
+/// `Ctrl+A`). Returns `true` if a Blitz page handled the command.
+pub fn select_all_active_blitz() -> bool {
+    let target = ACTIVE_SELECTION.with(|slot| slot.borrow().clone());
+    let Some(target) = target else {
+        return false;
+    };
+    store::spawn_app(async move {
+        if target.page.select_all().await {
+            (target.mark_selected_ui)();
+            set_active_selection(target);
         }
     });
     true
@@ -347,7 +437,7 @@ fn blitz_part_view(
                     let mut rendered = Vec::with_capacity(slices.len());
                     for (idx, (top, h)) in slices.iter().copied().enumerate() {
                         let priority = if idx < 4 { 1 } else { 0 };
-                        let Some(drawn) = page_task
+                        let mut drawn = page_task
                             .tile_scaled_prioritized(
                                 f64::from(w),
                                 f64::from(scale),
@@ -356,8 +446,35 @@ fn blitz_part_view(
                                 f64::from(h),
                                 priority,
                             )
-                            .await
-                        else {
+                            .await;
+                        // A queued relayout can cancel an in-flight raster once; retry before
+                        // checking whether the page itself died so tiles never silently stay blank.
+                        if drawn.is_none()
+                            && alive_task.load(Ordering::SeqCst)
+                            && gen_task.load(Ordering::SeqCst) == my_gen
+                        {
+                            drawn = page_task
+                                .tile_scaled_prioritized(
+                                    f64::from(w),
+                                    f64::from(scale),
+                                    1.0,
+                                    f64::from(top),
+                                    f64::from(h),
+                                    priority,
+                                )
+                                .await;
+                        }
+                        let Some(drawn) = drawn else {
+                            if alive_task.load(Ordering::SeqCst)
+                                && gen_task.load(Ordering::SeqCst) == my_gen
+                                && page_task
+                                    .layout_scaled(f64::from(w), f64::from(scale), 1.0)
+                                    .await
+                                    .is_none()
+                                && let Some(fail_sig) = failed_out
+                            {
+                                fail_sig.set(true);
+                            }
                             return;
                         };
                         if !alive_task.load(Ordering::SeqCst)
@@ -377,8 +494,8 @@ fn blitz_part_view(
                             height: h,
                             src,
                         });
-                        // Publish incrementally for the first visible tiles, then commit the batch.
-                        if idx == 0 || idx + 1 == slices.len() {
+                        // Publish visible tiles right away and stream remaining tiles as they complete.
+                        if idx < 4 || idx % 2 == 1 || idx + 1 == slices.len() {
                             tiles.set(rendered.clone());
                         }
                     }
@@ -386,32 +503,76 @@ fn blitz_part_view(
             });
         }
 
-        // Pointer interaction state: link clicks, hover cursor, and desktop drag-selection.
+        // Pointer interaction state: link clicks, hover cursor, coalesced drag-selection,
+        // double/triple-click selection, desktop right-click Copy menu, and mobile long-press copy.
         let hover_inflight = Arc::new(AtomicBool::new(false));
         let drag_origin: Signal<Option<(f64, f64)>> = signal(None);
         let dragged = Arc::new(AtomicBool::new(false));
         let has_selection = Arc::new(AtomicBool::new(false));
+        let pending_drag: Rc<RefCell<Option<((f64, f64), (f64, f64))>>> =
+            Rc::new(RefCell::new(None));
+        let selecting = Rc::new(Cell::new(false));
 
+        let clear_ui: Rc<dyn Fn()> = {
+            let sel_flag = has_selection.clone();
+            let alive_ui = alive.clone();
+            Rc::new(move || {
+                sel_flag.store(false, Ordering::SeqCst);
+                if alive_ui.load(Ordering::SeqCst) {
+                    revision.update(|r| *r = r.wrapping_add(1));
+                }
+            })
+        };
+        let mark_selected_ui: Rc<dyn Fn()> = {
+            let sel_flag = has_selection.clone();
+            let alive_ui = alive.clone();
+            Rc::new(move || {
+                sel_flag.store(true, Ordering::SeqCst);
+                if alive_ui.load(Ordering::SeqCst) {
+                    revision.update(|r| *r = r.wrapping_add(1));
+                }
+            })
+        };
+        let active_entry = ActiveBlitzPage {
+            page: page.clone(),
+            clear_ui: clear_ui.clone(),
+            mark_selected_ui: mark_selected_ui.clone(),
+        };
+
+        let page_down = page.clone();
+        let entry_down = active_entry.clone();
+        let dragged_down = dragged.clone();
+        let sel_down = has_selection.clone();
+        let alive_down = alive.clone();
         let page_press = page.clone();
         let dragged_press = dragged.clone();
         let page_move = page.clone();
+        let entry_move = active_entry.clone();
         let hover_flag = hover_inflight.clone();
         let dragged_move = dragged.clone();
         let sel_move = has_selection.clone();
+        let pending_move = pending_drag.clone();
+        let selecting_move = selecting.clone();
+        let alive_move = alive.clone();
         let page_up = page.clone();
         let dragged_up = dragged.clone();
         let sel_up = has_selection.clone();
+        let page_ctx = page.clone();
+        let entry_ctx = active_entry.clone();
+        let page_long = page.clone();
 
+        let surface_tid = format!("blitz-surface-{msg_id}");
         let body_surface = view()
             .w_full()
             .h(move || height.get())
             .relative()
             .overflow_hidden()
+            .when(part == HtmlPart::Main, |v| v.test_id(&surface_tid))
             .cursor(move || {
                 if over_link.get() {
                     Cursor::Pointer
                 } else {
-                    Cursor::Default
+                    Cursor::Text
                 }
             })
             .on_layout(move |bounds: &Bounds<Points>| {
@@ -421,27 +582,80 @@ fn blitz_part_view(
                 }
             })
             .on_press_down(move |ev: &PressEvent| {
-                dragged.store(false, Ordering::SeqCst);
-                drag_origin.set(Some((f64::from(ev.position.x.0), f64::from(ev.position.y.0))));
+                let x = f64::from(ev.position.x.0);
+                let y = f64::from(ev.position.y.0);
+                clear_other_active_selection(&page_down);
+                if ev.clicks >= 2 {
+                    dragged_down.store(true, Ordering::SeqCst);
+                    drag_origin.set(None);
+                    let page_sel = page_down.clone();
+                    let entry_sel = entry_down.clone();
+                    let sel_flag = sel_down.clone();
+                    let alive_sel = alive_down.clone();
+                    let triple = ev.clicks >= 3;
+                    spawn(async move {
+                        let any = if triple {
+                            page_sel.select_block_at(x, y).await
+                        } else {
+                            page_sel.select_word_at(x, y).await
+                        };
+                        if !alive_sel.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        sel_flag.store(any, Ordering::SeqCst);
+                        if any {
+                            set_active_selection(entry_sel);
+                        } else {
+                            clear_active_selection_if(&page_sel);
+                        }
+                        revision.update(|r| *r = r.wrapping_add(1));
+                    });
+                    return;
+                }
+                dragged_down.store(false, Ordering::SeqCst);
+                drag_origin.set(Some((x, y)));
             })
             .on_mouse_move(move |ev: &MouseEvent| {
                 let x = f64::from(ev.position.x.0);
                 let y = f64::from(ev.position.y.0);
+                if ev.pressed_button != Some(MouseButton::Left)
+                    && drag_origin.get_untracked().is_some()
+                {
+                    drag_origin.set(None);
+                }
                 if ev.pressed_button == Some(MouseButton::Left)
                     && let Some((ox, oy)) = drag_origin.get_untracked()
-                    && ((x - ox).hypot(y - oy) > 4.0)
+                    && ((x - ox).hypot(y - oy) > 3.0)
                 {
                     dragged_move.store(true, Ordering::SeqCst);
-                    let page_sel = page_move.clone();
-                    let sel_flag = sel_move.clone();
-                    spawn(async move {
-                        let any = page_sel.select(ox, oy, x, y).await;
-                        sel_flag.store(any, Ordering::SeqCst);
-                        if any {
-                            set_active_selection(page_sel);
-                        }
-                        revision.update(|r| *r = r.wrapping_add(1));
-                    });
+                    *pending_move.borrow_mut() = Some(((ox, oy), (x, y)));
+                    if !selecting_move.replace(true) {
+                        let page_sel = page_move.clone();
+                        let entry_sel = entry_move.clone();
+                        let sel_flag = sel_move.clone();
+                        let pending = pending_move.clone();
+                        let selecting_flag = selecting_move.clone();
+                        let alive_sel = alive_move.clone();
+                        spawn(async move {
+                            while let Some((from, to)) = pending.borrow_mut().take() {
+                                if !alive_sel.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let any = page_sel.select(from.0, from.1, to.0, to.1).await;
+                                if !alive_sel.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                sel_flag.store(any, Ordering::SeqCst);
+                                if any {
+                                    set_active_selection(entry_sel.clone());
+                                } else {
+                                    clear_active_selection_if(&page_sel);
+                                }
+                                revision.update(|r| *r = r.wrapping_add(1));
+                            }
+                            selecting_flag.set(false);
+                        });
+                    }
                     return;
                 }
                 if !os().is_desktop() || hover_flag.swap(true, Ordering::SeqCst) {
@@ -489,6 +703,96 @@ fn blitz_part_view(
                         let _ = open_url(href).await;
                     }
                 });
+            })
+            .on_context_menu(move |ev: &ContextMenuEvent| {
+                if !os().is_desktop() {
+                    return;
+                }
+                let lx = f64::from(ev.position.x.0);
+                let ly = f64::from(ev.position.y.0);
+                let at = ev.page_position;
+                let page_menu = page_ctx.clone();
+                let entry_menu = entry_ctx.clone();
+                spawn(async move {
+                    let selected = page_menu.selected_content().await;
+                    let link = page_menu
+                        .link_at(lx, ly)
+                        .await
+                        .filter(|href| mailstream::is_mail_link(href));
+                    let mut items: Vec<MenuItem> = Vec::new();
+                    if selected
+                        .as_ref()
+                        .is_some_and(|s| !s.text.is_empty() || !s.html.is_empty())
+                    {
+                        let page_copy = page_menu.clone();
+                        items.push(MenuItem::new("Copy").on_select(move || {
+                            let page_copy = page_copy.clone();
+                            store::spawn_app(async move {
+                                let _ = write_page_selection_to_clipboard(&page_copy).await;
+                            });
+                        }));
+                    }
+                    if let Some(href) = link {
+                        let href_open = href.clone();
+                        items.push(MenuItem::new("Open Link").on_select(move || {
+                            let href_open = href_open.clone();
+                            store::spawn_app(async move {
+                                let _ = open_url(href_open).await;
+                            });
+                        }));
+                        items.push(MenuItem::new("Copy Link").on_select(move || {
+                            let href = href.clone();
+                            store::spawn_app(async move {
+                                let _ = set_clipboard_text(href).await;
+                            });
+                        }));
+                    }
+                    if !items.is_empty() {
+                        items.push(MenuItem::separator());
+                    }
+                    {
+                        let entry_all = entry_menu.clone();
+                        items.push(MenuItem::new("Select All").on_select(move || {
+                            let entry_all = entry_all.clone();
+                            store::spawn_app(async move {
+                                if entry_all.page.select_all().await {
+                                    (entry_all.mark_selected_ui)();
+                                    set_active_selection(entry_all);
+                                }
+                            });
+                        }));
+                    }
+                    {
+                        let page_all = page_menu.clone();
+                        items.push(MenuItem::new("Copy All Text").on_select(move || {
+                            let page_all = page_all.clone();
+                            store::spawn_app(async move {
+                                if let Some(text) = page_all.text().await
+                                    && !text.is_empty()
+                                {
+                                    let _ = set_clipboard_text(text).await;
+                                }
+                            });
+                        }));
+                    }
+                    let _ = popup_menu_at(items, at);
+                });
+            })
+            .when(!os().is_desktop(), move |v| {
+                v.on_long_press(move |_: &PressEvent| {
+                    let page_copy = page_long.clone();
+                    store::spawn_app(async move {
+                        let copied = write_page_selection_to_clipboard(&page_copy).await;
+                        if copied {
+                            store::show_toast("Copied selection", None, false);
+                        } else if let Some(text) = page_copy.text().await
+                            && !text.is_empty()
+                        {
+                            let _ = set_clipboard_text(text).await;
+                            store::show_toast("Copied message text", None, false);
+                        }
+                    });
+                })
             })
             .child(dynamic(move || {
                 let current = tiles.get();
@@ -558,6 +862,45 @@ mod tests {
             tile_slices(1100.0, 512.0),
             vec![(0.0, 512.0), (512.0, 512.0), (1024.0, 76.0)]
         );
+    }
+
+    #[test]
+    fn blitz_page_selects_inline_spans_and_renders_partner_domain_edge_cases() {
+        let html = concat!(
+            r#"<!doctype html><html><head><style>@import url("http://");</style></head><body>"#,
+            r#"<center><table width="600"><tr><td style="padding:16px">"#,
+            r#"<img src="https://[partner_domain]/logo.png" width="120" height="32">"#,
+            r#"<p style="margin:0"><font face="Arial"><span>Partner Domain</span> <strong>Action Required</strong></font></p>"#,
+            r#"</td></tr></table></center>"#,
+            r#"</body></html>"#,
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let page = HtmlPage::themed(
+                html.to_owned(),
+                HtmlPart::Main,
+                reader_html_theme(false),
+                false,
+            );
+            let size = page
+                .layout_scaled(560.0, 2.0, 1.0)
+                .await
+                .expect("partner domain HTML lays out cleanly");
+            assert!(size.height > 20.0, "got height {}", size.height);
+            let tile = page
+                .tile_scaled_prioritized(560.0, 2.0, 1.0, 0.0, size.height, 1)
+                .await
+                .expect("tile renders without cancellation");
+            assert!(tile.width > 0 && tile.height > 0);
+            assert!(page.select_all().await, "select_all selects text");
+            let selected = page.selected_content().await.expect("rich selection extracted");
+            assert!(selected.text.contains("Partner Domain Action Required"), "got: {:?}", selected.text);
+            assert!(selected.html.contains("<strong>Action Required</strong>"), "got: {}", selected.html);
+            page.close();
+        });
     }
 
     #[test]

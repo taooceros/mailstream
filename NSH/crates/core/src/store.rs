@@ -474,6 +474,7 @@ pub struct AppStore {
     pub appearance: Signal<AppearanceChoice>,
     pub fps_on: Signal<bool>,
     pub reader_renderer: Signal<ReaderRenderer>,
+    pub blitz_has_selection: Signal<bool>,
 }
 
 impl Default for AppStore {
@@ -540,6 +541,7 @@ impl Default for AppStore {
             appearance: signal(AppearanceChoice::System),
             fps_on: signal(false),
             reader_renderer: signal(env_reader_renderer().unwrap_or(ReaderRenderer::Blitz)),
+            blitz_has_selection: signal(false),
         }
     }
 }

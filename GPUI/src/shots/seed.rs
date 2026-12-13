@@ -543,6 +543,7 @@ fn mail() -> Vec<(Mail, Option<Value>)> {
             "ci" => github_html(),
             "digest" => digest_html(),
             "brief" => brief_html(),
+            "security" => google_partner_html(),
             _ => format!(
                 "<div style=\"max-width:560px;margin:0 auto;font-family:sans-serif\"><h2 style=\"color:#3b5bdb\">{subject}</h2>\
                  <p>{text}</p><p><a href=\"https://example.com/{id}\">Open in browser</a> · \
@@ -677,6 +678,32 @@ fn digest_banner() -> image::RgbaImage {
         };
         image::Rgba([pixel[0], pixel[1], pixel[2], 255])
     })
+}
+
+/// A Google-style partner domain & security alert HTML body exercising Blitz edge cases:
+/// `<center><table width="600">`, malformed `@import` / `<img>` URLs, hidden preheader,
+/// responsive `display:inline-block` cells, and `<font><span>` inline text (MS-514).
+fn google_partner_html() -> String {
+    concat!(
+        r##"<!DOCTYPE html><html lang="en"><head>"##,
+        r##"<style>@import url("http://"); body{margin:0;padding:0;background:#f8f9fa}</style>"##,
+        r##"</head><body style="margin:0;padding:0;background:#f8f9fa">"##,
+        r##"<div style="display:none;max-height:0;overflow:hidden;opacity:0">Partner domain security notice</div>"##,
+        r##"<center><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" "##,
+        r##"style="width:600px;max-width:600px;background:#ffffff;border:1px solid #dadce0;border-radius:8px;margin:16px auto">"##,
+        r##"<tr><td style="padding:24px 28px;font-family:'Google Sans',Roboto,Arial,sans-serif;font-size:14px;line-height:22px;color:#3c4043">"##,
+        r##"<img src="https://[partner_domain]/logo.png" width="74" height="24" alt="">"##,
+        r##"<h2 style="margin:0 0 12px;font-size:20px;font-weight:500;color:#202124">Security alert: new sign-in on Linux</h2>"##,
+        r##"<p style="margin:0 0 16px"><font face="Roboto,Arial,sans-serif"><span>A new sign-in was detected for your </span>"##,
+        r##"<strong>partner domain</strong><span> workspace account on Linux. If this was you, you don't need to do anything.</span></font></p>"##,
+        r##"<table width="100%" cellpadding="0" cellspacing="0" style="background:#f8f9fa;border-radius:6px;margin-bottom:18px">"##,
+        r##"<tr><td style="display:inline-block;padding:12px 16px;width:240px"><strong>Device</strong><br><span>Linux workstation</span></td>"##,
+        r##"<td style="display:inline-block;padding:12px 16px;width:240px"><strong>Domain</strong><br><span>partner.example</span></td></tr></table>"##,
+        r##"<a href="https://accounts.google.example/security" style="display:inline-block;background:#1a73e8;color:#ffffff;"##,
+        r##"padding:9px 20px;border-radius:4px;text-decoration:none;font-weight:500">Check activity</a>"##,
+        r##"</td></tr></table></center></body></html>"##,
+    )
+    .to_string()
 }
 
 /// A newsletter on its own grey page: a white card with a brand band, a remote banner, a pastel

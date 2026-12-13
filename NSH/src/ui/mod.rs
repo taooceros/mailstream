@@ -142,10 +142,10 @@ pub fn shell() -> impl IntoElement {
             store::undo_action(None);
         }
     });
-    on_key_with("mod+c", mail_opts, move |_| {
-        let _ = reader::copy_active_selection();
-    });
     on_key_with("mod+a", mail_opts, move |_| {
+        if reader::select_all_active_blitz() {
+            return;
+        }
         if mail_browse_ready() {
             list::select_all_visible();
         }
@@ -418,6 +418,17 @@ pub fn shell() -> impl IntoElement {
         .child(compose::compose_overlay())
         // Floating Toast banner with Undo
         .child(toast_banner())
+        // Bind `mod+c` only while a Blitz HTML body holds an active text selection so native
+        // selectable text (headers, plain-text messages, chat) keeps its default platform Copy
+        // shortcut and macOS Edit -> Copy validation accurately tracks Blitz selection (MS-514).
+        .child(dynamic(move || {
+            if s.blitz_has_selection.get() {
+                on_key_with("mod+c", mail_opts, move |_| {
+                    let _ = reader::copy_active_selection();
+                });
+            }
+            None::<View>
+        }))
         // Floating Performance Monitor HUD on Windows (macOS uses nsh-platform-macos native HUD)
         .child(windows_perf_hud())
 }

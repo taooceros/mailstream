@@ -1456,6 +1456,49 @@ fn blitz_renderer_quote_folding_settings_and_android_mail_webview() {
         app.press("id:fold-m-design-2")
             .expect("collapse Blitz quoted history");
 
+        // Right-click Blitz body -> Select All -> Cmd+C: verifies dynamic `mod+c` keybinding
+        // activates on Blitz selection and writes both clean plain text and semantic HTML to the
+        // clipboard, and that the context menu then exposes `Copy` (MS-514).
+        app.wait_for("id:blitz-surface-m-design-2")
+            .expect("Blitz surface mounts");
+        let _ = app.wait(Duration::from_millis(250));
+        app.right_click("id:blitz-surface-m-design-2")
+            .expect("right-click Blitz surface");
+        let _ = app.wait(Duration::from_millis(100));
+        app.choose_menu_item("Select All")
+            .expect("choose Select All from Blitz context menu");
+        let _ = app.wait(Duration::from_millis(200));
+        app.press_key("cmd+c").expect("Cmd+C copies Blitz selection");
+        let _ = app.wait(Duration::from_millis(200));
+        let copied = app
+            .screen()
+            .clipboard_item()
+            .cloned()
+            .expect("clipboard populated by Blitz Cmd+C");
+        assert!(
+            copied.text.contains("virtual_list") && copied.text.contains("Action needed"),
+            "unexpected copied Blitz text: {:?}",
+            copied.text
+        );
+        assert!(
+            copied
+                .html
+                .as_deref()
+                .is_some_and(|h| h.contains("<code>virtual_list</code>") && h.contains("<strong>Action needed:</strong>")),
+            "expected semantic HTML on clipboard: {:?}",
+            copied.html
+        );
+        app.right_click("id:blitz-surface-m-design-2")
+            .expect("right-click selected Blitz surface");
+        let _ = app.wait(Duration::from_millis(100));
+        let menu = app.menu().expect("context menu opens while Blitz has selection");
+        assert!(
+            menu.iter().any(|item| item.label == "Copy"),
+            "expected Copy action in context menu: {:?}",
+            menu
+        );
+        app.close_menu().expect("close context menu");
+
         // Switch live to WebView and back to Blitz from reader header pill.
         app.press("id:reader-switch-webview")
             .expect("switch reader to WebView");
