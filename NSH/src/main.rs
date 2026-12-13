@@ -118,6 +118,7 @@ fn main() -> std::process::ExitCode {
     {
         options.background = want_background;
         options.notifications = true;
+        mailstream_nsh::notifications::install_macos_delegate();
         mailstream_nsh::swipe::install_macos_trackpad_monitor();
         force_appkit_appearance(appearance);
     }

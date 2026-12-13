@@ -937,6 +937,8 @@ fn settings_accounts_oauth_menu_bar_and_trusted_senders_flow() {
     app.wait_for("Status").expect("Status card renders");
     app.wait_for("Mail notifications")
         .expect("settings past the old 14-item cutoff render");
+    app.wait_for("Verification code alerts")
+        .expect("notifications.otp renders in Notifications section");
     app.wait_for("Show frame rate")
         .expect("gpui.showFrameRate renders in Performance section");
 
@@ -949,6 +951,16 @@ fn settings_accounts_oauth_menu_bar_and_trusted_senders_flow() {
         .expect("reset notifications.mail to default");
     app.wait_for_gone("id:setting-reset-notifications.mail", Duration::from_secs(3))
         .expect("Reset button disappears after restoring default");
+
+    // 3b. OTP verification code toggle syncs bidirectionally with the engine (MS-508).
+    app.press("id:setting-toggle-notifications.otp")
+        .expect("toggle notifications.otp off");
+    app.wait_for("id:setting-reset-notifications.otp")
+        .expect("Reset button appears when notifications.otp differs from default true");
+    app.press("id:setting-toggle-notifications.otp")
+        .expect("toggle notifications.otp back on");
+    app.wait_for_gone("id:setting-reset-notifications.otp", Duration::from_secs(3))
+        .expect("Reset button disappears when notifications.otp matches default true");
 
     // 4. Number setting validation error on non-integer input.
     app.type_text("id:setting-input-autoRead.days", "abc")

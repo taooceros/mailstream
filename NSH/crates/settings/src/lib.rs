@@ -58,7 +58,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "Notifications",
-        "System notifications for incoming mail and Google Chat.",
+        "System notifications for incoming mail, verification codes, and Google Chat.",
         &["notifications."],
     ),
     (
@@ -110,7 +110,7 @@ pub fn setting_title(key: &str) -> &str {
         "notifications.enabled" => "System notifications",
         "notifications.mail" => "Mail notifications",
         "notifications.chat" => "Google Chat notifications",
-        "notifications.otp" => "Verification codes (OTP)",
+        "notifications.otp" => "Verification code alerts",
         "gpui.showFrameRate" => "Show frame rate",
         "gpui.listWidth" => "List width (‰ of the window)",
         "gpui.calendarWidth" => "Calendar width (‰ of the window)",
@@ -4498,6 +4498,8 @@ mod tests {
         );
         assert!(shown.iter().all(|e| !e.key.starts_with("flutter.")));
         assert!(shown.iter().any(|e| e.key == "notifications.mail"));
+        assert!(shown.iter().any(|e| e.key == "notifications.otp"));
+        assert_ne!(setting_title("notifications.otp"), "notifications.otp");
         assert!(shown.iter().any(|e| e.key == "autoRead.days"));
         assert!(shown.iter().any(|e| e.key == "remoteContent.trustedSenders"));
         assert!(shown.iter().any(|e| e.key == "gpui.listWidth"));

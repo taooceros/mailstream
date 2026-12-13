@@ -15,9 +15,9 @@ pub use mailstream::{
     ChatSpace, ChatSpaceKind, ChatSpaces, ChatSpan, ChatStyle, ChatThread, ChatUser, Conversation,
     DeviceSyncStatus, Draft, Event, EventListener, InlineParts, InvitationStatus, ListQuery,
     Listing, MailError, MailWebView, Mailbox, MailboxRole, Mailstream, MeetingInvitation, Message,
-    NewChat, NewMail, OAuthClientInfo, Person, Provider, RemoteContent, ReplyOverrides,
-    SettingEntry, SettingValue, Settings, Status, SyncCloud, SyncDevice, SyncMail, SyncScope,
-    SyncTicket, TaggingStatus, Thread,
+    NewChat, NewMail, NotificationItem, OAuthClientInfo, Person, Provider, RemoteContent,
+    ReplyOverrides, SettingEntry, SettingValue, Settings, Status, SyncCloud, SyncDevice, SyncMail,
+    SyncScope, SyncTicket, TaggingStatus, Thread,
 };
 
 static ENGINE: LazyLock<Arc<Mailstream>> = LazyLock::new(Mailstream::new);
