@@ -578,6 +578,10 @@ pub struct MailApp {
     pub mailboxes: HashMap<String, Vec<Mailbox>>,
     /// The accounts that can't connect just now, and why (the engine's `status`, MS-278).
     pub account_problems: HashMap<String, SharedString>,
+    /// Accounts whose sign-in expired or was revoked (401 / `invalid_grant`) and need `accounts.reauth`.
+    pub account_reauth: HashSet<String>,
+    /// Account currently undergoing browser re-authentication from the main window banner.
+    pub reauthing_account: Option<String>,
     /// The account notice's message when the user closed it (MS-322): it stays hidden until the
     /// message changes.
     pub dismissed_account_notice: Option<String>,
@@ -771,6 +775,8 @@ impl MailApp {
             accounts: Vec::new(),
             mailboxes: HashMap::new(),
             account_problems: HashMap::new(),
+            account_reauth: HashSet::new(),
+            reauthing_account: None,
             dismissed_account_notice: None,
             source: Source::Unified(MailboxRole::Inbox),
             query: None,
@@ -996,14 +1002,62 @@ impl MailApp {
     fn load_problems(&mut self, cx: &mut Context<Self>) {
         self.background(cx, engine().status(), |this, result, cx| {
             let Ok(status) = result else { return };
-            let problems: HashMap<String, SharedString> =
-                status.accounts.into_iter().filter_map(|account| Some((account.id, account.problem?.into()))).collect();
-            if problems != this.account_problems {
+            let mut problems: HashMap<String, SharedString> = HashMap::new();
+            let mut reauth: HashSet<String> = HashSet::new();
+            for account in status.accounts {
+                if account.needs_reauth {
+                    reauth.insert(account.id.clone());
+                }
+                if let Some(problem) = account.problem {
+                    problems.insert(account.id, problem.into());
+                }
+            }
+            if problems != this.account_problems || reauth != this.account_reauth {
                 this.account_problems = problems;
+                this.account_reauth = reauth;
                 cx.notify();
             }
         });
     }
+
+    /// Re-authenticates `account_id` in place from the main window notice banner.
+    pub fn reauth_account(&mut self, account_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reauthing_account.is_some() {
+            return;
+        }
+        self.reauthing_account = Some(account_id.clone());
+        self.show_toast("Opening browser to sign in again…", cx);
+        cx.notify();
+        let target = account_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { engine().reauth_account(target, None, None).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.reauthing_account = None;
+                match result {
+                    Ok(account) => {
+                        let title = if account.label.is_empty() { account.id } else { account.label };
+                        this.show_toast(format!("Signed in again as {title}."), cx);
+                        this.load_mailboxes(cx);
+                        this.load_problems(cx);
+                        this.load_list(this.key(), true, cx);
+                    }
+                    Err(error) => {
+                        if error.code() == "missing_client" {
+                            window.dispatch_action(Box::new(crate::settings::ShowSettings), cx);
+                        }
+                        this.show_toast(error.to_string(), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
 
     /// Shows `key`'s list: what the engine holds at once (`read_list`), and unless a fresh copy is
     /// in memory (or `force`), the providers' newest (`fetch_list`), which the engine takes in

@@ -400,7 +400,8 @@ impl Command {
                     Some("answer") => Outage::Answer,
                     Some("hang") => Outage::Hang,
                     Some("fail") => Outage::Fail,
-                    _ => return Err("provider: google or microsoft, then answer, hang or fail".into()),
+                    Some("expired") => Outage::AuthExpired,
+                    _ => return Err("provider: google or microsoft, then answer, hang, fail or expired".into()),
                 };
                 Command::Provider(provider, outage)
             }

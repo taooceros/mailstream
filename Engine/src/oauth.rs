@@ -123,6 +123,19 @@ pub struct Connect<'a> {
     pub service: Service,
 }
 
+/// Which browser sign-in flow [`OAuth::sign_in`] runs.
+#[derive(Clone, Copy, Debug)]
+pub enum SignIn<'a> {
+    /// A new account: asks for mail alone.
+    Add,
+    /// Re-authenticating an existing account: pre-selects `account`, refuses a different account,
+    /// and asks for mail plus every service in `granted` so previously connected services survive
+    /// a revoked or expired grant.
+    Reauth { account: &'a str, granted: &'a [String] },
+    /// Extending an existing account's grant with one more service.
+    Connect(Connect<'a>),
+}
+
 impl Provider {
     pub fn named(name: &str) -> Option<Self> {
         match name {
@@ -171,45 +184,61 @@ impl Provider {
 
     /// What a sign-in asks for. Connecting a service asks Google for the account and that
     /// service, as `include_granted_scopes` keeps the rest; Microsoft's consent covers what it
-    /// names, so it names everything the account keeps too.
-    fn requested_scopes(self, connect: Option<Connect<'_>>) -> Vec<&'static str> {
-        let Some(connect) = connect else { return self.mail_scopes().to_vec() };
-        let mut scopes = match self {
-            Self::Google => vec!["openid", "email"],
-            Self::Microsoft => self.refresh_scopes(connect.granted),
-        };
-        for scope in connect.service.scopes(self) {
-            if !scopes.contains(scope) {
-                scopes.push(scope);
+    /// names, so it names everything the account keeps too. Re-authenticating an existing account
+    /// explicitly requests mail plus every service it had already been granted.
+    fn requested_scopes(self, mode: SignIn<'_>) -> Vec<&'static str> {
+        match mode {
+            SignIn::Add => self.mail_scopes().to_vec(),
+            SignIn::Reauth { granted, .. } => self.refresh_scopes(granted),
+            SignIn::Connect(connect) => {
+                let mut scopes = match self {
+                    Self::Google => vec!["openid", "email"],
+                    Self::Microsoft => self.refresh_scopes(connect.granted),
+                };
+                for scope in connect.service.scopes(self) {
+                    if !scopes.contains(scope) {
+                        scopes.push(scope);
+                    }
+                }
+                scopes
             }
         }
-        scopes
     }
 
-    /// What a Microsoft refresh asks for: mail and the services the account's grant has.
-    /// Microsoft refuses a refresh that asks for more than was granted.
+    /// Mail and every optional service scope the account's grant already has. Microsoft refuses a
+    /// refresh that asks for more than was granted; re-authenticating asks for the same full set.
     fn refresh_scopes(self, granted: &[String]) -> Vec<&'static str> {
         let optional = Service::ALL.into_iter().flat_map(|service| service.scopes(self).iter().copied());
         let mut scopes = self.mail_scopes().to_vec();
         scopes.extend(optional.filter(|scope| has_scope(granted, scope)));
+        if self == Self::Microsoft
+            && !has_scope(granted, MICROSOFT_CALENDARS)
+            && has_scope(granted, MICROSOFT_CALENDARS_READ)
+        {
+            scopes.push(MICROSOFT_CALENDARS_READ);
+        }
         scopes
     }
 
     /// Authorization parameters beyond the standard ones: Google issues a refresh token only with
     /// offline access and consent, and keeps earlier grants with `include_granted_scopes`;
-    /// Microsoft lets the person pick which account, unless a connect names it.
-    fn authorize_extras(self, connect: Option<Connect<'_>>) -> Vec<(&'static str, String)> {
+    /// Microsoft lets the person pick which account for a new sign-in, while connect and reauth
+    /// pass `login_hint` for the existing account.
+    fn authorize_extras(self, mode: SignIn<'_>) -> Vec<(&'static str, String)> {
         let mut extras: Vec<(&'static str, String)> = match self {
             Self::Google => vec![
                 ("access_type", "offline".into()),
                 ("prompt", "consent".into()),
                 ("include_granted_scopes", "true".into()),
             ],
-            Self::Microsoft if connect.is_none() => vec![("prompt", "select_account".into())],
+            Self::Microsoft if matches!(mode, SignIn::Add) => vec![("prompt", "select_account".into())],
             Self::Microsoft => Vec::new(),
         };
-        if let Some(connect) = connect {
-            extras.push(("login_hint", connect.account.into()));
+        match mode {
+            SignIn::Add => {}
+            SignIn::Reauth { account, .. } | SignIn::Connect(Connect { account, .. }) => {
+                extras.push(("login_hint", account.into()));
+            }
         }
         extras
     }
@@ -359,20 +388,21 @@ impl OAuth {
     }
 
     /// Opens the provider's sign-in page once the redirect listener is up, waits (up to five
-    /// minutes) for the redirect, then redeems the code with `client`. A new sign-in asks for
-    /// mail; `connect` adds a service to an account signed in already, and fails when the person
-    /// picked another account.
+    /// minutes) for the redirect, then redeems the code with `client`. `SignIn::Add` asks for
+    /// mail; `SignIn::Reauth` refreshes an existing account's grant with its previously connected
+    /// services; `SignIn::Connect` adds one more service. Both `Reauth` and `Connect` fail if the
+    /// person picks a different account.
     pub async fn sign_in(
         &self,
         provider: Provider,
         client: &OAuthClient,
-        connect: Option<Connect<'_>>,
+        mode: SignIn<'_>,
     ) -> Result<Grant, OAuthError> {
         let verifier = random_token();
         let state = random_token();
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let redirect = self.redirect();
-        let requested = provider.requested_scopes(connect);
+        let requested = provider.requested_scopes(mode);
         let mut parameters: BTreeMap<&str, String> = BTreeMap::from([
             ("client_id", client.id.clone()),
             ("redirect_uri", redirect.clone()),
@@ -382,7 +412,7 @@ impl OAuth {
             ("code_challenge", challenge),
             ("code_challenge_method", "S256".into()),
         ]);
-        for (name, value) in provider.authorize_extras(connect) {
+        for (name, value) in provider.authorize_extras(mode) {
             parameters.entry(name).or_insert(value);
         }
         let url = format!("{}?{}", provider.authorize_url(), crate::api::form_encoded(&parameters));
@@ -410,24 +440,34 @@ impl OAuth {
         let Some(id) = email else {
             return Err(OAuthError::new("response", "The sign-in did not say which account it was for."));
         };
-        if let Some(connect) = connect
-            && id != connect.account
-        {
-            return Err(OAuthError::new(
-                "wrong_account",
-                format!("You signed in as {id}; pick {} to connect it.", connect.account),
-            ));
+        match mode {
+            SignIn::Connect(connect) if id != connect.account => {
+                return Err(OAuthError::new(
+                    "wrong_account",
+                    format!("You signed in as {id}; pick {} to connect it.", connect.account),
+                ));
+            }
+            SignIn::Reauth { account, .. } if id != account => {
+                return Err(OAuthError::new(
+                    "wrong_account",
+                    format!("You signed in as {id}; pick {account} to sign in again."),
+                ));
+            }
+            _ => {}
         }
         // Google lets the person untick what they don't allow; `scope` says what they did.
         let scopes: Vec<String> = match &response.scope {
             Some(scope) => scope.split(' ').filter(|scope| !scope.is_empty()).map(String::from).collect(),
             None => {
-                let earlier = connect.map(|connect| connect.granted.to_vec()).unwrap_or_default();
+                let earlier = match mode {
+                    SignIn::Add => Vec::new(),
+                    SignIn::Reauth { granted, .. } | SignIn::Connect(Connect { granted, .. }) => granted.to_vec(),
+                };
                 let asked = requested.iter().map(|scope| scope.to_string()).filter(|scope| !earlier.contains(scope));
                 earlier.iter().cloned().chain(asked).collect()
             }
         };
-        if connect.is_none() && !has_scope(&scopes, provider.mail_scope()) {
+        if matches!(mode, SignIn::Add | SignIn::Reauth { .. }) && !has_scope(&scopes, provider.mail_scope()) {
             return Err(OAuthError::new(
                 "no_mail",
                 "Mailstream needs access to your mail: sign in again and allow it to read, send and organize mail.",
@@ -726,7 +766,7 @@ mod tests {
             open_url: redirecting_browser(port, "code=the-code"),
         });
         let client = OAuthClient { id: "client".into(), secret: Some("secret".into()) };
-        let grant = oauth.sign_in(Provider::Google, &client, None).await.unwrap();
+        let grant = oauth.sign_in(Provider::Google, &client, SignIn::Add).await.unwrap();
         assert_eq!(
             (grant.id.as_str(), grant.name.as_deref(), grant.refresh_token.as_str()),
             ("person@example.com", Some("Person"), "rt")
@@ -749,7 +789,7 @@ mod tests {
             open_url: Arc::new(|_| {}),
         });
         let error =
-            oauth.sign_in(Provider::Microsoft, &OAuthClient { id: "c".into(), secret: None }, None).await.unwrap_err();
+            oauth.sign_in(Provider::Microsoft, &OAuthClient { id: "c".into(), secret: None }, SignIn::Add).await.unwrap_err();
         assert_eq!(error.code, "timeout");
     }
 
@@ -794,7 +834,7 @@ mod tests {
         });
         let client = OAuthClient { id: "client".into(), secret: Some("secret".into()) };
         // Sign-in asks for mail alone; one that leaves mail unticked is no account.
-        let error = oauth.sign_in(Provider::Google, &client, None).await.unwrap_err();
+        let error = oauth.sign_in(Provider::Google, &client, SignIn::Add).await.unwrap_err();
         assert_eq!(error.code, "no_mail");
         let first = opened.lock().unwrap()[0].clone();
         assert_eq!(first["scope"], format!("openid email profile {GMAIL}"));
@@ -804,9 +844,9 @@ mod tests {
         let earlier = vec!["openid".to_string(), GMAIL.to_string()];
         let connect = Connect { account: "me@gmail.com", granted: &earlier, service: Service::Calendar };
         // Another account picked in the browser connects nothing.
-        let error = oauth.sign_in(Provider::Google, &client, Some(connect)).await.unwrap_err();
+        let error = oauth.sign_in(Provider::Google, &client, SignIn::Connect(connect)).await.unwrap_err();
         assert_eq!(error.code, "wrong_account");
-        let grant = oauth.sign_in(Provider::Google, &client, Some(connect)).await.unwrap();
+        let grant = oauth.sign_in(Provider::Google, &client, SignIn::Connect(connect)).await.unwrap();
         let asked = opened.lock().unwrap()[2].clone();
         assert_eq!(asked["scope"], format!("openid email {GOOGLE_CALENDARS} {GOOGLE_EVENTS} {GOOGLE_CALENDAR_LIST}"));
         assert_eq!((asked["include_granted_scopes"].as_str(), asked["login_hint"].as_str()), ("true", "me@gmail.com"));
@@ -814,23 +854,65 @@ mod tests {
 
         // Unticked in Google's consent: the grant says so, and the account keeps working.
         let chat = Connect { account: "me@gmail.com", granted: &grant.scopes, service: Service::Chat };
-        let grant = oauth.sign_in(Provider::Google, &client, Some(chat)).await.unwrap();
+        let grant = oauth.sign_in(Provider::Google, &client, SignIn::Connect(chat)).await.unwrap();
         assert!(!has_scope(&grant.scopes, GOOGLE_CHAT));
+    }
+
+    #[tokio::test]
+    async fn reauth_preserves_granted_scopes_and_rejects_wrong_account() {
+        let granted_before = vec![
+            "openid".to_string(),
+            GMAIL.to_string(),
+            GOOGLE_CONTACTS.to_string(),
+            GOOGLE_CALENDARS.to_string(),
+            GOOGLE_EVENTS.to_string(),
+        ];
+        let full = format!("openid email {GMAIL} {GOOGLE_CONTACTS} {GOOGLE_CALENDARS} {GOOGLE_EVENTS}");
+        let answers = std::sync::Mutex::new(vec![
+            granted("other@gmail.com", &full),
+            granted("me@gmail.com", "openid email"),
+            granted("me@gmail.com", &full),
+        ]);
+        let server = FakeServer::start(move |_| Reply::json(answers.lock().unwrap().remove(0)));
+        let port = free_port();
+        let (opened, browser) = recording_browser(port);
+        let oauth = OAuth::new(OAuthConfig {
+            redirect_port: port,
+            token_endpoint: Some(format!("{}/token", server.base)),
+            sign_in_timeout: Duration::from_secs(10),
+            open_url: browser,
+        });
+        let client = OAuthClient { id: "client".into(), secret: Some("secret".into()) };
+        let mode = SignIn::Reauth { account: "me@gmail.com", granted: &granted_before };
+        assert_eq!(oauth.sign_in(Provider::Google, &client, mode).await.unwrap_err().code, "wrong_account");
+        assert_eq!(oauth.sign_in(Provider::Google, &client, mode).await.unwrap_err().code, "no_mail");
+        let grant = oauth.sign_in(Provider::Google, &client, mode).await.unwrap();
+        let asked = opened.lock().unwrap()[2].clone();
+        assert_eq!(asked["login_hint"], "me@gmail.com");
+        assert_eq!(asked["prompt"], "consent");
+        assert_eq!(asked["access_type"], "offline");
+        assert!(asked["scope"].contains(GMAIL) && asked["scope"].contains(GOOGLE_CONTACTS) && asked["scope"].contains(GOOGLE_EVENTS));
+        assert!(!asked["scope"].contains(GOOGLE_CHAT));
+        assert!(has_scope(&grant.scopes, GMAIL) && has_scope(&grant.scopes, GOOGLE_EVENTS));
     }
 
     #[test]
     fn asks_microsoft_for_what_the_account_keeps() {
         let microsoft = Provider::Microsoft;
-        let signed_in = microsoft.requested_scopes(None);
+        let signed_in = microsoft.requested_scopes(SignIn::Add);
         assert!(signed_in.contains(&MICROSOFT_MAIL_READ_WRITE) && signed_in.contains(&"offline_access"));
         assert!(!signed_in.contains(&GRAPH_CONTACTS) && !signed_in.contains(&MICROSOFT_CALENDARS));
-        assert_eq!(microsoft.authorize_extras(None), vec![("prompt", "select_account".to_string())]);
+        assert_eq!(microsoft.authorize_extras(SignIn::Add), vec![("prompt", "select_account".to_string())]);
         // As Graph lists them: without the prefix.
         let granted: Vec<String> = ["Mail.ReadWrite", "Mail.Send", "User.Read", "Contacts.Read"].map(String::from).into();
         assert_eq!(microsoft.refresh_scopes(&granted), [MICROSOFT_MAIL, &[GRAPH_CONTACTS]].concat());
+        let reauth = SignIn::Reauth { account: "me@outlook.com", granted: &granted };
+        assert_eq!(microsoft.requested_scopes(reauth), [MICROSOFT_MAIL, &[GRAPH_CONTACTS]].concat());
+        assert_eq!(microsoft.authorize_extras(reauth), vec![("login_hint", "me@outlook.com".to_string())]);
         let connect = Connect { account: "me@outlook.com", granted: &granted, service: Service::Calendar };
-        assert_eq!(microsoft.requested_scopes(Some(connect)), [MICROSOFT_MAIL, &[GRAPH_CONTACTS, MICROSOFT_CALENDARS]].concat());
-        assert_eq!(microsoft.authorize_extras(Some(connect)), vec![("login_hint", "me@outlook.com".to_string())]);
+        assert_eq!(microsoft.requested_scopes(SignIn::Connect(connect)), [MICROSOFT_MAIL, &[GRAPH_CONTACTS, MICROSOFT_CALENDARS]].concat());
+        assert_eq!(microsoft.authorize_extras(SignIn::Connect(connect)), vec![("login_hint", "me@outlook.com".to_string())]);
         assert!(Service::Chat.scopes(microsoft).is_empty());
     }
+
 }

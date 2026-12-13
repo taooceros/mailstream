@@ -993,7 +993,7 @@ fn account_notice_banner() -> impl IntoElement {
     dynamic(move || {
         let status = s.status.get()?;
         let target = s.mailbox.get();
-        let failing: Vec<(String, String)> = status
+        let failing: Vec<(String, String, String, bool)> = status
             .accounts
             .iter()
             .filter(|acc| match &target {
@@ -1007,20 +1007,81 @@ fn account_notice_banner() -> impl IntoElement {
                 } else {
                     acc.label.clone()
                 };
-                Some((name, prob.clone()))
+                Some((acc.id.clone(), name, prob.clone(), acc.needs_reauth))
             })
             .collect();
 
-        let (name, problem) = failing.first()?;
-        let msg = if failing.len() == 1 {
-            format!("{name} can't connect: {problem}")
+        if failing.is_empty() {
+            return None;
+        }
+        let reauth: Vec<&(String, String, String, bool)> =
+            failing.iter().filter(|(_, _, _, needs)| *needs).collect();
+        let reauthing = s.reauthing_account.get();
+
+        let (msg, action_label, action_tid, action_busy, reauth_target): (
+            String,
+            &'static str,
+            &'static str,
+            bool,
+            Option<Option<String>>,
+        ) = if reauth.len() == 1 {
+            let (id, name, _, _) = reauth[0];
+            let busy = reauthing.as_deref() == Some(id.as_str());
+            (
+                format!("{name} needs to sign in again"),
+                if busy { "Signing in…" } else { "Sign In Again" },
+                "account-notice-reauth",
+                busy,
+                Some(Some(id.clone())),
+            )
+        } else if reauth.len() > 1 {
+            (
+                format!("{} accounts need to sign in again", reauth.len()),
+                "Open Settings",
+                "account-notice-reauth",
+                false,
+                Some(None),
+            )
         } else {
-            format!("{} accounts can't connect", failing.len())
+            let (_, name, problem, _) = &failing[0];
+            let msg = if failing.len() == 1 {
+                format!("{name} can't connect: {problem}")
+            } else {
+                format!("{} accounts can't connect", failing.len())
+            };
+            (msg, "Try Again", "account-notice-retry", false, None)
         };
+
         if st.dismissed_notice.get().as_deref() == Some(msg.as_str()) {
             return None;
         }
         let dismiss_msg = msg.clone();
+
+        let mut action_btn = view()
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .test_id(action_tid)
+            .child(
+                text(action_label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if action_busy {
+                        Colors::muted()
+                    } else {
+                        Colors::accent()
+                    }),
+            );
+        if !action_busy {
+            action_btn = action_btn
+                .cursor(Cursor::Pointer)
+                .hover(|st| st.bg(Colors::hover()))
+                .on_press(move || match &reauth_target {
+                    Some(Some(acc_id)) => store::reauth_account(acc_id.clone()),
+                    Some(None) => store::select_section(mailstream_nsh_core::store::Section::Settings),
+                    None => store::refresh_all(),
+                });
+        }
 
         Some(
             view()
@@ -1046,21 +1107,7 @@ fn account_notice_banner() -> impl IntoElement {
                                 .text_color(Colors::text())
                                 .number_of_lines(1),
                         )
-                        .child(
-                            view()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(6.0))
-                                .cursor(Cursor::Pointer)
-                                .hover(|st| st.bg(Colors::hover()))
-                                .on_press(store::refresh_all)
-                                .child(
-                                    text("Try Again")
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Colors::accent()),
-                                ),
-                        )
+                        .child(action_btn)
                         .child(
                             view()
                                 .w(px(20.0))
@@ -1079,6 +1126,7 @@ fn account_notice_banner() -> impl IntoElement {
         )
     })
 }
+
 
 /// GPUI-style island title row: draggable top band, mailbox title + unread count, and a floating
 /// capsule holding Refresh and Compose.
@@ -1201,6 +1249,7 @@ fn list_header() -> View {
                         "Get New Mail",
                         store::refresh_all,
                     )
+                    .test_id("refresh-mail")
                     .w(if touch { px(34.0) } else { px(30.0) })
                     .h(if touch { px(34.0) } else { px(30.0) }),
                 )

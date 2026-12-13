@@ -970,6 +970,116 @@ fn an_account_that_fails_says_so_on_its_own_and_loads_once_it_answers() {
 }
 
 #[test]
+fn expired_token_reports_needs_reauth_and_reauth_recovers_in_place() {
+    let expired = Arc::new(AtomicBool::new(false));
+    let expired_flag = expired.clone();
+    let fresh = Arc::new(AtomicBool::new(false));
+    let fresh_flag = fresh.clone();
+    let counters = GmailCounters { tokens: AtomicUsize::new(0), labels: AtomicUsize::new(0), listings: AtomicUsize::new(0) };
+    let mut metadata = gmail_metadata();
+    metadata.insert(
+        "n0".into(),
+        json!({
+            "id": "n0", "threadId": "t-n0", "labelIds": ["INBOX", "UNREAD"], "internalDate": (BASE_MS + 3_600_000).to_string(),
+            "payload": { "mimeType": "text/plain", "headers": [
+                header("From", "New <new@x.com>"), header("To", "Me <me@gmail.com>"), header("Subject", "Recovered"),
+                header("Message-ID", "<n0@x>"),
+            ]},
+        }),
+    );
+    let claims = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        json!({ "email": "me@gmail.com", "name": "Me" }).to_string(),
+    );
+    let id_token = format!("e30.{claims}.sig");
+    let server = FakeServer::start(move |request| {
+        if request.path == "/token" {
+            let form = request.form();
+            if form.get("grant_type").map(String::as_str) == Some("authorization_code") {
+                expired_flag.store(false, Ordering::SeqCst);
+                return Reply::json(json!({
+                    "access_token": "at-reauthed",
+                    "expires_in": 3600,
+                    "refresh_token": "rt-reauthed",
+                    "scope": "openid email https://mail.google.com/ https://www.googleapis.com/auth/calendar.readonly",
+                    "id_token": id_token,
+                }));
+            }
+            if expired_flag.load(Ordering::SeqCst) {
+                return Reply::status(
+                    400,
+                    json!({ "error": "invalid_grant", "error_description": "Token has been expired or revoked." }),
+                );
+            }
+            return token_reply(&counters.tokens);
+        }
+        if expired_flag.load(Ordering::SeqCst) {
+            return Reply::status(401, json!({ "error": { "message": "Invalid Credentials" } }));
+        }
+        if fresh_flag.load(Ordering::SeqCst)
+            && request.path == "/gmail/v1/users/me/messages"
+            && request.param("labelIds") == Some("INBOX")
+            && request.param("pageToken").is_none()
+        {
+            let ids = std::iter::once("n0".to_string()).chain((0..49).map(|n| format!("i{n:02}")));
+            let items: Vec<Value> = ids.map(|id| json!({ "id": id })).collect();
+            return Reply::json(json!({ "messages": items, "nextPageToken": "p2" }));
+        }
+        gmail_reply(request, &counters, &metadata)
+    });
+
+    let port = crate::testkit::free_port();
+    let mut cfg = crate::testkit::server_config(&server);
+    cfg.oauth.redirect_port = port;
+    cfg.oauth.open_url = crate::testkit::redirecting_browser(port, "code=reauth-code");
+    let account = json!({
+        "id": "me@gmail.com",
+        "provider": "google",
+        "label": "Personal",
+        "scopes": ["openid", "email", "https://mail.google.com/", "https://www.googleapis.com/auth/calendar.readonly"],
+    });
+    crate::testkit::sign_in_all(&cfg, &[account]);
+    // Give the saved Google client a secret so `accounts.reauth` can reuse it directly.
+    let kc = crate::keychain::Keychain::new(cfg.keychain_service.clone(), cfg.keychain_directory.clone());
+    let mut sign_ins = kc.load().unwrap();
+    sign_ins.clients.insert(
+        "me@gmail.com".into(),
+        crate::OAuthClient { id: "google-client".into(), secret: Some("google-secret".into()) },
+    );
+    kc.store(&sign_ins).unwrap();
+
+    let engine = Engine::start(cfg.clone());
+    wait_until("initial inbox", || held(&engine, 25).contains(&"me@gmail.com|i00@x".to_string()));
+
+    // Refresh token expires: API returns 401 -> refresh gets invalid_grant -> status flags needsReauth.
+    expired.store(true, Ordering::SeqCst);
+    call(&engine, "refresh", json!({})).unwrap();
+    wait_until("needsReauth status", || {
+        let status = call(&engine, "status", json!({})).unwrap();
+        let line = status["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "me@gmail.com").unwrap();
+        line["needsReauth"] == json!(true)
+            && line["problem"].as_str().is_some_and(|p| p.contains("sign in again"))
+    });
+
+    // Re-authenticating in place updates the refresh token, keeps the label & calendar scope,
+    // clears problem/needsReauth immediately, and fetches fresh mail.
+    fresh.store(true, Ordering::SeqCst);
+    let updated = call(&engine, "accounts.reauth", json!({ "account": "me@gmail.com" })).unwrap();
+    assert_eq!(updated["label"], json!("Personal"));
+    assert!(updated["services"].as_array().unwrap().contains(&json!("calendar")));
+    assert_eq!(kc.load().unwrap().refresh_tokens["me@gmail.com"], "rt-reauthed");
+
+    wait_until("problem cleared after reauth", || {
+        let status = call(&engine, "status", json!({})).unwrap();
+        let line = status["accounts"].as_array().unwrap().iter().find(|a| a["id"] == "me@gmail.com").unwrap();
+        line["needsReauth"] == json!(false) && line["problem"].is_null()
+    });
+    wait_until("fresh mail fetched after reauth", || held(&engine, 25).contains(&"me@gmail.com|n0@x".to_string()));
+    drop(engine);
+    cleanup(&cfg);
+}
+
+#[test]
 fn the_cached_list_shows_before_any_provider_answers() {
     let outages = Arc::new(Outages::default());
     let server = two_providers(outages.clone());

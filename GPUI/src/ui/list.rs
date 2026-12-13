@@ -71,22 +71,54 @@ impl MailApp {
     }
 
     /// The accounts of the list on screen that can't connect (MS-278), on one line over its rows,
-    /// which keep what the engine holds; a click tries every account again, its × hides it until
-    /// the message changes (MS-322).
+    /// which keep what the engine holds; expired sign-ins offer "Sign In Again" in place while
+    /// transient failures offer "Try Again", and × hides it until the message changes (MS-322).
     pub(super) fn render_account_notice(&self, p: &'static Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let failing: Vec<(&Account, &SharedString)> = self
+        let failing: Vec<(&Account, &SharedString, bool)> = self
             .accounts
             .iter()
             .filter(|account| match &self.source {
                 Source::Mailbox { account: shown, .. } => *shown == account.id,
                 Source::Unified(_) => true,
             })
-            .filter_map(|account| self.account_problems.get(&account.id).map(|problem| (account, problem)))
+            .filter_map(|account| {
+                self.account_problems
+                    .get(&account.id)
+                    .map(|problem| (account, problem, self.account_reauth.contains(&account.id)))
+            })
             .collect();
-        let (account, problem) = failing.first()?;
-        let message = match failing.len() {
-            1 => format!("{} can't connect: {problem}", account.title()),
-            count => format!("{count} accounts can't connect"),
+        if failing.is_empty() {
+            return None;
+        }
+        let reauth: Vec<&(&Account, &SharedString, bool)> = failing.iter().filter(|(_, _, needs)| *needs).collect();
+        enum NoticeAction {
+            Reauth(String),
+            OpenSettings,
+            Retry,
+        }
+        let (message, action_label, action, busy) = if reauth.len() == 1 {
+            let (account, _, _) = reauth[0];
+            let busy = self.reauthing_account.as_deref() == Some(account.id.as_str());
+            (
+                format!("{} needs to sign in again", account.title()),
+                if busy { "Signing in…" } else { "Sign In Again" },
+                NoticeAction::Reauth(account.id.clone()),
+                busy,
+            )
+        } else if reauth.len() > 1 {
+            (
+                format!("{} accounts need to sign in again", reauth.len()),
+                "Open Settings",
+                NoticeAction::OpenSettings,
+                false,
+            )
+        } else {
+            let (account, problem, _) = failing[0];
+            let message = match failing.len() {
+                1 => format!("{} can't connect: {problem}", account.title()),
+                count => format!("{count} accounts can't connect"),
+            };
+            (message, "Try Again", NoticeAction::Retry, false)
         };
         if self.dismissed_account_notice.as_deref() == Some(message.as_str()) {
             return None;
@@ -100,15 +132,22 @@ impl MailApp {
                 .child(
                     notice(Tone::Error, None, message, true, p)
                         .id("account-notice")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.refresh(&Refresh, window, cx)))
+                        .when(!busy, |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match &action {
+                                NoticeAction::Reauth(id) => this.reauth_account(id.clone(), window, cx),
+                                NoticeAction::OpenSettings => {
+                                    window.dispatch_action(Box::new(crate::settings::ShowSettings), cx);
+                                }
+                                NoticeAction::Retry => this.refresh(&Refresh, window, cx),
+                            }))
+                        })
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(text::CAPTION))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent)
-                                .child("Try Again"),
+                                .text_color(if busy { p.muted } else { p.accent })
+                                .child(action_label),
                         )
                         .child(notice_close("account-notice-close", p).on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
@@ -121,6 +160,7 @@ impl MailApp {
                 .into_any_element(),
         )
     }
+
 
     /// The id of the row after `ix` in `items`, if a row follows.
     fn next_row(items: &[Item], ix: usize) -> Option<SharedString> {

@@ -451,6 +451,14 @@ commands! {
         "account": account, "service": service
     };
 
+    /// Re-authenticates an existing `account` in place through the browser and waits (up to 5
+    /// minutes) for the person to finish, keeping its label, connected services, settings and
+    /// local data. Without `client_id`, reuses the account's saved OAuth client (else the
+    /// provider's suggested client); returns `missing_client` if no client/secret is available.
+    fn reauth_account(account: String, client_id: Option<String>, client_secret: Option<String>) -> Account = "accounts.reauth" {
+        "account": account, "client-id": client_id, "client-secret": client_secret
+    };
+
     /// Signs the account out and deletes its saved sign-in; mail on the server stays. `confirm`
     /// is the person's go-ahead.
     fn remove_account(account: String, confirm: bool) = "accounts.remove" { "account": account, "yes": confirm };

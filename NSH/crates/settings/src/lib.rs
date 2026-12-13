@@ -228,12 +228,21 @@ fn platform_label(platform: &str) -> &str {
 struct ClientFormMeta {
     provider: Provider,
     suggested: Option<OAuthClientInfo>,
+    /// When set, submitting the form re-authenticates this existing account in place.
+    reauth_account: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AuthAction {
+    Add,
+    Reauth(String),
+    Connect(String, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct SigningInState {
     provider: Provider,
-    connecting: Option<(String, String)>,
+    action: AuthAction,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -572,6 +581,10 @@ fn trigger_retag() {
 // MARK: - Account OAuth, Service Permissions, Rename, Remove
 
 fn open_client_form(provider: Provider) {
+    open_client_form_for(provider, None);
+}
+
+fn open_client_form_for(provider: Provider, reauth_account: Option<String>) {
     let st = ui_state();
     st.account_note.set(None);
     st.client_error.set(None);
@@ -590,6 +603,7 @@ fn open_client_form(provider: Provider) {
             st.client_form.set(Some(ClientFormMeta {
                 provider,
                 suggested,
+                reauth_account,
             }));
         });
     });
@@ -631,6 +645,7 @@ fn submit_client_form() {
     }
 
     let provider = meta.provider;
+    let reauth_account = meta.reauth_account.clone();
     let next_attempt = st.auth_attempt.get_untracked().wrapping_add(1);
     batch(|| {
         st.client_form.set(None);
@@ -639,30 +654,91 @@ fn submit_client_form() {
         st.auth_attempt.set(next_attempt);
         st.signing_in.set(Some(SigningInState {
             provider,
-            connecting: None,
+            action: match &reauth_account {
+                Some(acc) => AuthAction::Reauth(acc.clone()),
+                None => AuthAction::Add,
+            },
         }));
     });
 
     let prov_str = provider_key(provider).to_owned();
     let secret_opt = (!secret.is_empty()).then_some(secret);
     store::spawn_app(async move {
-        let res = engine::engine()
-            .add_account(prov_str, Some(id), secret_opt)
-            .await;
+        let is_reauth = reauth_account.is_some();
+        let res = match reauth_account {
+            Some(acc) => {
+                engine::engine()
+                    .reauth_account(acc, Some(id), secret_opt)
+                    .await
+            }
+            None => {
+                engine::engine()
+                    .add_account(prov_str, Some(id), secret_opt)
+                    .await
+            }
+        };
         if st.auth_attempt.get_untracked() != next_attempt {
             return;
         }
         st.signing_in.set(None);
         match res {
             Ok(account) => {
+                let verb = if is_reauth { "Signed in again" } else { "Signed in" };
                 st.account_note
-                    .set(Some((format!("Signed in as {}.", account.id), false)));
+                    .set(Some((format!("{verb} as {}.", account.id), false)));
                 store::load_accounts();
                 store::load_mailboxes();
                 store::load_status();
                 store::reload_mail_list(true);
+                store::load_chat_spaces();
+                store::load_calendar();
             }
             Err(err) => {
+                st.account_note.set(Some((err.to_string(), true)));
+            }
+        }
+    });
+}
+
+fn reauth_account(account: Account) {
+    let st = ui_state();
+    let next_attempt = st.auth_attempt.get_untracked().wrapping_add(1);
+    let account_id = account.id.clone();
+    let provider = account.provider;
+    batch(|| {
+        st.client_form.set(None);
+        st.client_error.set(None);
+        st.auth_attempt.set(next_attempt);
+        st.account_note.set(None);
+        st.signing_in.set(Some(SigningInState {
+            provider,
+            action: AuthAction::Reauth(account_id.clone()),
+        }));
+    });
+
+    store::spawn_app(async move {
+        let res = engine::engine()
+            .reauth_account(account_id.clone(), None, None)
+            .await;
+        if st.auth_attempt.get_untracked() != next_attempt {
+            return;
+        }
+        st.signing_in.set(None);
+        match res {
+            Ok(acc) => {
+                st.account_note
+                    .set(Some((format!("Signed in again as {}.", acc.id), false)));
+                store::load_accounts();
+                store::load_mailboxes();
+                store::load_status();
+                store::reload_mail_list(true);
+                store::load_chat_spaces();
+                store::load_calendar();
+            }
+            Err(err) => {
+                if err.code() == "missing_client" {
+                    open_client_form_for(provider, Some(account_id));
+                }
                 st.account_note.set(Some((err.to_string(), true)));
             }
         }
@@ -679,7 +755,7 @@ fn connect_service(account: Account, service: String) {
         st.account_note.set(None);
         st.signing_in.set(Some(SigningInState {
             provider: account.provider,
-            connecting: Some((account_id.clone(), service.clone())),
+            action: AuthAction::Connect(account_id.clone(), service.clone()),
         }));
     });
 
@@ -1536,13 +1612,13 @@ fn accounts_card() -> View {
     )
     .child(dynamic(move || {
         let accounts = s.accounts.get();
-        let problems: HashMap<String, String> = s.status.with(|status| {
+        let problems: HashMap<String, (String, bool)> = s.status.with(|status| {
             status
                 .as_ref()
                 .map(|st| {
                     st.accounts
                         .iter()
-                        .filter_map(|a| Some((a.id.clone(), a.problem.clone()?)))
+                        .filter_map(|a| Some((a.id.clone(), (a.problem.clone()?, a.needs_reauth))))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1588,13 +1664,17 @@ fn accounts_card() -> View {
     // Add account buttons or active browser sign-in progress bar
     .child(dynamic(move || {
         if let Some(waiting) = st.signing_in.get() {
-            let msg = match &waiting.connecting {
-                Some((account, service)) => format!(
+            let msg = match &waiting.action {
+                AuthAction::Connect(account, service) => format!(
                     "Waiting for {} to allow {} for {account} in your browser…",
                     provider_name(waiting.provider),
                     service_title(service)
                 ),
-                None => format!(
+                AuthAction::Reauth(account) => format!(
+                    "Waiting for {} sign-in for {account} in your browser…",
+                    provider_name(waiting.provider)
+                ),
+                AuthAction::Add => format!(
                     "Waiting for the {} sign-in in your browser…",
                     provider_name(waiting.provider)
                 ),
@@ -1673,11 +1753,12 @@ fn accounts_card() -> View {
 fn account_row(
     index: usize,
     acc: Account,
-    problem: Option<String>,
+    problem: Option<(String, bool)>,
     is_renaming: bool,
     is_confirming: bool,
     busy_signing: bool,
 ) -> View {
+    let needs_reauth = problem.as_ref().is_some_and(|(_, reauth)| *reauth);
     let st = ui_state();
     let display_title = if acc.label.is_empty() {
         acc.id.clone()
@@ -1695,6 +1776,8 @@ fn account_row(
     let id_for_remove = acc.id.clone();
     let id_for_confirm = acc.id.clone();
     let acc_for_rename = acc.clone();
+    let acc_for_reauth = acc.clone();
+    let acc_for_reauth_banner = acc.clone();
 
     let header_title: AnyElement = if is_renaming {
         let id_submit = id_for_rename.clone();
@@ -1746,9 +1829,19 @@ fn account_row(
             )
             .into_element()
     } else {
-        view()
-            .flex_row()
-            .gap(px(6.0))
+        let mut actions = view().flex_row().gap(px(6.0));
+        if !needs_reauth {
+            actions = actions.child(
+                action_button_disabled(
+                    "Sign In Again",
+                    ButtonTone::PlainAccent,
+                    busy_signing,
+                    move || reauth_account(acc_for_reauth.clone()),
+                )
+                .test_id(&format!("reauth-account-{}", acc.id)),
+            );
+        }
+        actions
             .child(
                 action_button("Rename", ButtonTone::PlainAccent, move || {
                     start_rename(&acc_for_rename)
@@ -1870,8 +1963,50 @@ fn account_row(
                 .child(row_actions),
         );
 
-    if let Some(err) = problem {
-        row = row.child(error_banner(format!("Sync error: {err}")));
+    if let Some((err, expired)) = problem {
+        if expired {
+            row = row.child(
+                view()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(Colors::danger_fill())
+                    .border_1()
+                    .border_color(Colors::danger().opacity(0.45))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .test_id(&format!("reauth-banner-{}", acc.id))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(icons::REPORT, 14.0, Colors::danger()))
+                            .child(
+                                text("Sign-in expired. Sign in again to resume syncing without losing local data or settings.")
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(Colors::text()),
+                            ),
+                    )
+                    .child(
+                        action_button_disabled(
+                            "Sign In Again",
+                            ButtonTone::Primary,
+                            busy_signing,
+                            move || reauth_account(acc_for_reauth_banner.clone()),
+                        )
+                        .test_id(&format!("reauth-account-{}", acc.id)),
+                    ),
+            );
+        } else {
+            row = row.child(error_banner(format!("Sync error: {err}")));
+        }
     }
 
     if is_confirming {
@@ -1950,10 +2085,13 @@ fn oauth_client_form(meta: ClientFormMeta) -> View {
         .gap(px(8.0))
         .test_id("oauth-client-form")
         .child(
-            text(format!("Sign in with {}", provider_name(meta.provider)))
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(Colors::text()),
+            text(match &meta.reauth_account {
+                Some(acc) => format!("Sign in again as {acc}"),
+                None => format!("Sign in with {}", provider_name(meta.provider)),
+            })
+            .text_size(px(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(Colors::text()),
         )
         .child(
             text(if google {

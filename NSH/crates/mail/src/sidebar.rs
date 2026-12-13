@@ -81,13 +81,13 @@ fn toggle_expanded(key: &str) {
     });
 }
 
-fn account_problem(account_id: &str) -> Option<String> {
+fn account_problem(account_id: &str) -> Option<(String, bool)> {
     store::store().status.with(|st| {
         st.as_ref()?
             .accounts
             .iter()
             .find(|a| a.id == account_id)
-            .and_then(|a| a.problem.clone())
+            .and_then(|a| Some((a.problem.clone()?, a.needs_reauth)))
     })
 }
 
@@ -281,10 +281,15 @@ pub fn sidebar() -> View {
                                             .text_color(Colors::text())
                                             .number_of_lines(1),
                                     )
-                                    .when_some(problem, |v, prob| {
+                                    .when_some(problem, |v, (prob, needs_reauth)| {
+                                        let tip = if needs_reauth {
+                                            "Sign-in expired — sign in again in Settings > Accounts".to_owned()
+                                        } else {
+                                            format!("Can't connect: {prob}")
+                                        };
                                         v.child(
                                             view()
-                                                .tooltip(tooltip_bubble(format!("Can't connect: {prob}")))
+                                                .tooltip(tooltip_bubble(tip))
                                                 .child(icon(icons::REPORT, 13.0, Colors::danger())),
                                         )
                                     })
@@ -371,6 +376,18 @@ fn sync_status_footer() -> View {
                     );
             };
 
+            let reauth_acc = status
+                .accounts
+                .iter()
+                .find(|a| a.needs_reauth)
+                .map(|a| {
+                    let label = if a.label.is_empty() {
+                        a.id.clone()
+                    } else {
+                        a.label.clone()
+                    };
+                    (a.id.clone(), label)
+                });
             let account_err = status
                 .accounts
                 .iter()
@@ -395,6 +412,8 @@ fn sync_status_footer() -> View {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(Colors::text()),
                     )
+            } else if let Some((acc_id, acc_name)) = reauth_acc {
+                sync_reauth_row(acc_id, format!("{acc_name}: sign in again"))
             } else if let Some(err) = status.sync.last_error.as_deref() {
                 sync_error_row(err.to_owned())
             } else if let Some((acc_name, prob)) = account_err {
@@ -459,6 +478,37 @@ fn sync_error_row(message: String) -> View {
                 .on_press(store::refresh_all)
                 .child(
                     text("Retry")
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Colors::accent()),
+                ),
+        )
+}
+
+fn sync_reauth_row(account_id: String, message: String) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .tooltip(tooltip_bubble(message.clone()))
+        .child(icon(icons::REPORT, 13.5, Colors::danger()))
+        .child(
+            text(message)
+                .flex_1()
+                .text_size(px(11.0))
+                .text_color(Colors::danger())
+                .number_of_lines(1),
+        )
+        .child(
+            view()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .cursor(Cursor::Pointer)
+                .hover(|st| st.bg(Colors::hover()))
+                .on_press(move || store::reauth_account(account_id.clone()))
+                .child(
+                    text("Sign In")
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Colors::accent()),
@@ -678,7 +728,7 @@ fn account_inbox_row(
     title: String,
     dot_color: AdaptiveColor,
     unread: u32,
-    problem: Option<String>,
+    problem: Option<(String, bool)>,
 ) -> View {
     let s = store::store();
     let target_check = target.clone();
@@ -712,13 +762,19 @@ fn account_inbox_row(
                 .text_color(Colors::text())
                 .number_of_lines(1),
         )
-        .when_some(problem, |v, prob| {
+        .when_some(problem, |v, (prob, needs_reauth)| {
+            let tip = if needs_reauth {
+                "Sign-in expired — sign in again in Settings > Accounts".to_owned()
+            } else {
+                format!("Can't connect: {prob}")
+            };
             v.child(
                 view()
-                    .tooltip(tooltip_bubble(format!("Can't connect: {prob}")))
+                    .tooltip(tooltip_bubble(tip))
                     .child(icon(icons::REPORT, 13.0, Colors::danger())),
             )
         })
+
         .when(unread > 0, |v| v.child(count_label(unread)))
 }
 

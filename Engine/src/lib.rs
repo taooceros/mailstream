@@ -108,7 +108,7 @@ use serde_json::{Map, Value, json};
 use crate::accounts::{AccountRecord, Accounts};
 use crate::commands::{Arguments, Handler};
 use crate::keychain::Keychain;
-use crate::oauth::{Connect, Grant, OAuth, Service};
+use crate::oauth::{Connect, Grant, OAuth, Service, SignIn};
 pub use crate::oauth::{BuiltInClients, OAuthClient, OAuthConfig, Provider};
 use crate::settings::Settings;
 use crate::tokens::Tokens;
@@ -1149,6 +1149,7 @@ impl Core {
             }
             "accounts.add" => self.add_account(args).await,
             "accounts.connect" => self.connect_account(args).await,
+            "accounts.reauth" => self.reauth_account(args).await,
             "accounts.remove" => {
                 let record = self.record(args)?;
                 if !args.bool("yes") {
@@ -1228,7 +1229,8 @@ impl Core {
             return Err(EngineError::usage("Google needs the client secret too: --client-secret."));
         }
         let client = OAuthClient { id, secret: secret.filter(|secret| !secret.is_empty()) };
-        let grant = self.oauth.sign_in(provider, &client, None).await.map_err(|error| EngineError::failed(error.message))?;
+        let grant =
+            self.oauth.sign_in(provider, &client, SignIn::Add).await.map_err(|error| EngineError::new(&error.code, error.message))?;
         let record = self.signed_in(provider, &client, &grant)?;
         Ok(answers::json(&record.answer()))
     }
@@ -1250,9 +1252,9 @@ impl Core {
         let connect = Connect { account: &record.id, granted: &record.scopes, service };
         let grant = self
             .oauth
-            .sign_in(record.provider, &client, Some(connect))
+            .sign_in(record.provider, &client, SignIn::Connect(connect))
             .await
-            .map_err(|error| EngineError::failed(error.message))?;
+            .map_err(|error| EngineError::new(&error.code, error.message))?;
         let connected = self.signed_in(record.provider, &client, &grant)?;
         if !connected.has(service) {
             return Err(EngineError::new(
@@ -1261,6 +1263,65 @@ impl Core {
             ));
         }
         Ok(answers::json(&connected.answer()))
+    }
+
+    /// Re-authenticates an existing account in place: reuses the account's saved OAuth client
+    /// (falling back to the provider's suggested/built-in client, or explicit args), keeps its
+    /// label, previously connected services, settings, tags and local cache, and immediately
+    /// clears stale auth errors and resumes syncing.
+    async fn reauth_account(&self, args: &Arguments) -> Result<Value, EngineError> {
+        let record = self.record(args)?;
+        let account_client = self
+            .tokens
+            .client(&record.id, record.provider)
+            .map_err(|error| EngineError::failed(error.to_string()))?;
+        let suggested = self
+            .tokens
+            .suggested_client(record.provider)
+            .map_err(|error| EngineError::failed(error.to_string()))?;
+        let default_client = account_client.as_ref().or(suggested.as_ref());
+        let id = args.string("client-id").or_else(|| default_client.map(|client| client.id.clone()));
+        let secret = args.string("client-secret").or_else(|| {
+            let id_ref = id.as_ref()?;
+            account_client
+                .as_ref()
+                .filter(|client| &client.id == id_ref)
+                .and_then(|client| client.secret.clone())
+                .or_else(|| {
+                    suggested
+                        .as_ref()
+                        .filter(|client| &client.id == id_ref)
+                        .and_then(|client| client.secret.clone())
+                })
+        });
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return Err(EngineError::new(
+                "missing_client",
+                format!(
+                    "No OAuth client saved for {}; enter your {} client ID to sign in again.",
+                    record.id,
+                    record.provider.as_str()
+                ),
+            ));
+        };
+        if record.provider == Provider::Google && secret.as_deref().is_none_or(str::is_empty) {
+            return Err(EngineError::new(
+                "missing_client",
+                format!(
+                    "Google needs the client secret too to sign in again as {}; enter it in Settings > Accounts.",
+                    record.id
+                ),
+            ));
+        }
+        let client = OAuthClient { id, secret: secret.filter(|secret| !secret.is_empty()) };
+        let mode = SignIn::Reauth { account: &record.id, granted: &record.scopes };
+        let grant = self
+            .oauth
+            .sign_in(record.provider, &client, mode)
+            .await
+            .map_err(|error| EngineError::new(&error.code, error.message))?;
+        let updated = self.signed_in(record.provider, &client, &grant)?;
+        Ok(answers::json(&updated.answer()))
     }
 
     /// Keeps a completed sign-in (its tokens, then the account) and tells everything that
@@ -1272,6 +1333,8 @@ impl Core {
             .map_err(|error| EngineError::failed(error.to_string()))?;
         let record = self.accounts.signed_in(provider, grant).map_err(EngineError::failed)?;
         self.accounts_updated();
+        self.mail.account_reauthenticated(&grant.id);
+        self.calendar.account_reauthenticated(&grant.id);
         if let Some(sync) = &self.device_sync {
             sync.account_signed_in(&grant.id);
         }
@@ -1325,15 +1388,21 @@ impl account_sync::AccountHost for Core {
         let account_id = record.id.clone();
         let signed_in = tokens::SignedIn { provider: record.provider, scopes: record.scopes.clone() };
         self.tokens.adopt(&account_id, signed_in, credential.as_ref()).map_err(|error| error.to_string())?;
-        let changed = self.accounts.adopt(record)? || credential.is_some();
+        let refreshed_credential = credential.is_some();
+        let changed = self.accounts.adopt(record)? || refreshed_credential;
         if let Some(reg) = push_registration {
             let mut one = std::collections::BTreeMap::new();
-            one.insert(account_id, reg.clone());
+            one.insert(account_id.clone(), reg.clone());
             self.push.adopt_registrations(&one);
         }
         if changed {
             self.accounts_updated();
         }
+        if refreshed_credential {
+            self.mail.account_reauthenticated(&account_id);
+            self.calendar.account_reauthenticated(&account_id);
+        }
+
         Ok(())
     }
 
@@ -1429,7 +1498,8 @@ mod tests {
         let server = FakeServer::start(move |_| {
             let (scope, refresh_token) = match answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                 0 => ("openid Mail.ReadWrite", "rt"),
-                _ => ("openid Mail.ReadWrite Calendars.ReadWrite", "rt2"),
+                1 => ("openid Mail.ReadWrite Calendars.ReadWrite", "rt2"),
+                _ => ("openid Mail.ReadWrite Calendars.ReadWrite", "rt3"),
             };
             Reply::json(json!({ "access_token": "at", "expires_in": 3599, "refresh_token": refresh_token, "scope": scope, "id_token": id_token }))
         });
@@ -1483,6 +1553,17 @@ mod tests {
         let form = server.forms("/token")[1].clone();
         assert_eq!(form["client_id"], "ms");
         assert!(form["scope"].contains("Calendars.ReadWrite") && !form["scope"].contains("Contacts"), "{}", form["scope"]);
+
+        // Re-authenticating keeps the account's custom label, connected calendar service and client,
+        // and updates its refresh token in place.
+        let reauthed = block_on(engine.call("accounts.reauth", json!({ "account": "me@outlook.com" }))).unwrap();
+        assert_eq!(reauthed["label"], json!("Home"));
+        assert_eq!((&reauthed["services"], &reauthed["connectable"]), (&json!(["mail", "calendar"]), &json!(["contacts"])));
+        assert_eq!(keychain.load().unwrap().refresh_tokens["me@outlook.com"], "rt3");
+        let reauth_form = server.forms("/token")[2].clone();
+        assert_eq!(reauth_form["client_id"], "ms");
+        assert!(reauth_form["scope"].contains("Calendars.ReadWrite"), "{}", reauth_form["scope"]);
+
         block_on(engine.call("accounts.remove", json!({ "account": "me@outlook.com", "yes": true }))).unwrap();
         assert_eq!(block_on(engine.call("accounts.list", json!({}))).unwrap(), json!([]));
         assert!(keychain.load().unwrap().refresh_tokens.is_empty());

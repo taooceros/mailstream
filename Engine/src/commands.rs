@@ -334,6 +334,24 @@ pub const COMMANDS: &[Spec] = &[
         ],
     ),
     Spec::new(
+        "accounts.reauth",
+        Handler::Core,
+        "Signs in to an existing account again through the browser to refresh an expired or revoked sign-in, keeping its label, connected services, settings and local data.",
+        &[
+            ACCOUNT_ADDRESS,
+            Argument::new(
+                "client-id",
+                Kind::String,
+                "OAuth client id; defaults to the account's saved client (else the provider's last or built-in client).",
+            ),
+            Argument::new(
+                "client-secret",
+                Kind::String,
+                "OAuth client secret; Google requires one. Without it, a matching saved client supplies its own secret.",
+            ),
+        ],
+    ),
+    Spec::new(
         "accounts.remove",
         Handler::Core,
         "Signs an account out and deletes its saved sign-in. Mail on the server is untouched.",

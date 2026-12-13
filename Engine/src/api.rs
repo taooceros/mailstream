@@ -62,7 +62,14 @@ impl ApiError {
     pub fn cuts_off(&self) -> bool {
         matches!(self.status, 0 | 401 | 403 | 429 | 500..=599)
     }
+
+    /// The provider refused the account's credentials (expired/revoked refresh token or 401 after
+    /// refresh): retrying without signing in again will keep failing.
+    pub fn needs_reauth(&self) -> bool {
+        self.status == 401
+    }
 }
+
 
 impl fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -104,7 +104,13 @@ pub struct AccountStatus {
     /// Why the account's mail could not load just now (no answer, the provider failing, the
     /// sign-in refused), until it loads again; the `problems` event follows it (MS-278).
     pub problem: Option<String>,
+    /// True when the account's sign-in expired or was revoked/refused (401 / `invalid_grant`) and
+    /// needs interactive re-authentication (`accounts.reauth`) rather than a plain retry.
+    #[serde(default)]
+    #[uniffi(default)]
+    pub needs_reauth: bool,
 }
+
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]

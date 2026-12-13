@@ -237,6 +237,22 @@ impl CalendarStore {
         });
     }
 
+    /// `account` received fresh credentials: clear any previous calendar error and fetch now.
+    pub fn account_reauthenticated(self: &Arc<Self>, account: &str) {
+        let cleared = {
+            let mut state = self.state();
+            state
+                .accounts
+                .get_mut(account)
+                .is_some_and(|entry| entry.problem.take().is_some())
+        };
+        if cleared {
+            self.events.emit_soon("calendar");
+        }
+        self.fetch_due(|name| name == account);
+    }
+
+
     /// Follows accounts.json: drops what belongs to accounts gone or no longer granted, and
     /// reads the copies of those new here.
     async fn sync_accounts(&self) {

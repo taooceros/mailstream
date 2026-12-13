@@ -1064,6 +1064,56 @@ fn settings_accounts_oauth_menu_bar_and_trusted_senders_flow() {
 }
 
 #[test]
+fn expired_token_notice_and_in_place_reauth_flow() {
+    let (mut app, _guard) = start_app();
+    app.wait_for("Waiting on you").expect("inbox loads");
+
+    // 1. Simulate expired Google refresh token and trigger refresh.
+    mailstream_engine::shots::set_outage(
+        mailstream_engine::Provider::Google,
+        mailstream_engine::shots::Outage::AuthExpired,
+    );
+    app.press("id:refresh-mail").expect("trigger refresh");
+    app.wait_for("Personal needs to sign in again")
+        .expect("inbox banner surfaces expired sign-in");
+    app.wait_for("id:account-notice-reauth")
+        .expect("inbox banner offers direct Sign In Again button");
+
+    // 2. Settings > Accounts surfaces the expired banner and lets the user re-authenticate in place.
+    app.press("id:tab-settings").expect("switch to Settings");
+    app.wait_for("id:reauth-banner-sam@example.com")
+        .expect("expired account banner renders in Settings");
+    app.wait_for("id:reauth-account-sam@example.com")
+        .expect("Sign In Again button renders on expired account");
+    app.press("id:reauth-account-sam@example.com")
+        .expect("re-authenticate Personal in place from Settings");
+    app.wait_for("Signed in again as sam@example.com.")
+        .expect("reauth confirmation renders");
+    app.wait_for_gone("id:reauth-banner-sam@example.com", Duration::from_secs(3))
+        .expect("expired banner clears after reauth");
+    app.wait_for("Personal · sam@example.com")
+        .expect("account label preserved after reauth");
+
+    // 3. Back in Mail, the account notice banner is gone.
+    app.press("Inbox >> nth=0").expect("return to Mail");
+    app.wait_for_gone("id:account-notice", Duration::from_secs(3))
+        .expect("inbox auth notice clears after reauth");
+
+    // 4. Trigger expiry again and re-authenticate directly from the Mail inbox banner.
+    mailstream_engine::shots::set_outage(
+        mailstream_engine::Provider::Google,
+        mailstream_engine::shots::Outage::AuthExpired,
+    );
+    app.press("id:refresh-mail").expect("trigger second refresh");
+    app.wait_for("id:account-notice-reauth")
+        .expect("inbox banner reappears on second expiry");
+    app.press("id:account-notice-reauth")
+        .expect("re-authenticate directly from inbox banner");
+    app.wait_for_gone("id:account-notice", Duration::from_secs(3))
+        .expect("inbox banner clears after direct banner reauth");
+}
+
+#[test]
 fn device_sync_group_create_pair_join_cloud_remove_pause_reset_flow() {
     let (mut app, _guard) = start_app();
 

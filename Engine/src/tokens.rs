@@ -148,9 +148,13 @@ impl Tokens {
                 if current {
                     state.flights.remove(account);
                 }
-                if error.code == "invalid_grant" {
+                if matches!(
+                    error.code.as_str(),
+                    "invalid_grant" | "interaction_required" | "consent_required" | "login_required"
+                ) {
                     return Err(TokenError::sign_in_again(account));
                 }
+
                 Err(TokenError::Failed(error.message))
             }
             Ok(response) => {
@@ -408,7 +412,20 @@ mod tests {
         // No refresh token at all, or an account not signed in.
         assert!(matches!(tokens.token("m@x.com").await, Err(TokenError::SignInAgain(_))));
         assert!(matches!(tokens.token("nobody@x.com").await, Err(TokenError::SignInAgain(_))));
+
+        // Microsoft interactive reauth errors also ask to sign in again.
+        let m_server = FakeServer::start(|_| {
+            Reply::status(400, serde_json::json!({ "error": "interaction_required", "error_description": "AADSTS50076: MFA required." }))
+        });
+        let mut sign_ins = keychain.0.load().unwrap();
+        sign_ins.refresh_tokens.insert("m@x.com".into(), "rt-m".into());
+        sign_ins.clients.insert("m@x.com".into(), client("ms-client"));
+        keychain.0.store(&sign_ins).unwrap();
+        let m_tokens = self::tokens(&keychain, &format!("{}/token", m_server.base), BuiltInClients::new());
+
+        assert!(matches!(m_tokens.token("m@x.com").await, Err(TokenError::SignInAgain(_))));
     }
+
 
     #[tokio::test(flavor = "multi_thread")]
     async fn installs_suggests_and_forgets() {

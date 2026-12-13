@@ -141,7 +141,7 @@ struct State {
     problem: Option<String>,
     /// Why each account's mail could not load (`ApiError::cuts_off`), until it loads again: the
     /// account's own "can't connect", which `status` hands every front end.
-    account_problems: HashMap<String, String>,
+    account_problems: HashMap<String, AccountProblem>,
     /// Accounts whose identity and mailboxes are loading (`connect_account`).
     connecting: HashSet<String>,
     /// Refresh passes running (the Swift engine's `isLoading` while any runs): the `sync` event
@@ -592,12 +592,16 @@ impl Mail {
         state
             .accounts
             .iter()
-            .map(|account| answers::AccountStatus {
-                id: account.name.clone(),
-                label: account.label.clone(),
-                provider: account.provider,
-                mailboxes_loaded: state.mailboxes.get(&account.name).is_some_and(|list| !list.is_empty()),
-                problem: state.account_problems.get(&account.name).cloned(),
+            .map(|account| {
+                let problem = state.account_problems.get(&account.name);
+                answers::AccountStatus {
+                    id: account.name.clone(),
+                    label: account.label.clone(),
+                    provider: account.provider,
+                    mailboxes_loaded: state.mailboxes.get(&account.name).is_some_and(|list| !list.is_empty()),
+                    problem: problem.map(|p| p.message.clone()),
+                    needs_reauth: problem.is_some_and(|p| p.needs_reauth),
+                }
             })
             .collect()
     }
@@ -2496,7 +2500,8 @@ impl Mail {
         if !state.accounts.iter().any(|known| known.name == account) {
             return;
         }
-        if state.account_problems.insert(account.into(), error.message.clone()).as_ref() != Some(&error.message) {
+        let next = AccountProblem { message: error.message.clone(), needs_reauth: error.needs_reauth() };
+        if state.account_problems.insert(account.into(), next.clone()).as_ref() != Some(&next) {
             drop(state);
             self.events.emit_soon("problems");
         }
@@ -2508,7 +2513,50 @@ impl Mail {
             self.events.emit_soon("problems");
         }
     }
+
+    /// `account` received fresh credentials (local re-sign-in or device sync): clear its stale
+    /// connection/auth problem immediately, wake Gmail IDLE watchers, and refresh its mail now.
+    pub fn account_reauthenticated(self: &Arc<Self>, account: &str) {
+        let (cleared, needs_connect, already_connecting) = {
+            let mut state = self.state();
+            if !state.accounts.iter().any(|known| known.name == account) {
+                return;
+            }
+            let mut cleared = state.account_problems.remove(account).is_some();
+            if state.problem.as_deref().is_some_and(|msg| msg.starts_with(account)) {
+                state.problem = None;
+                cleared = true;
+            }
+            let needs_connect = state.mailboxes.get(account).is_none_or(Vec::is_empty);
+            let already_connecting = state.connecting.contains(account);
+            (cleared, needs_connect, already_connecting)
+        };
+        if cleared {
+            self.events.emit_soon("problems");
+        }
+        self.idle_reconnect.send_modify(|generation| *generation = generation.wrapping_add(1));
+        if already_connecting {
+            return;
+        }
+        let mail = self.clone();
+        let name = account.to_string();
+        tokio::spawn(async move {
+            if needs_connect {
+                let none = HashSet::new();
+                mail.connect_account(name, &none).await;
+            } else {
+                mail.refresh_account_now(&name).await;
+            }
+        });
+    }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AccountProblem {
+    message: String,
+    needs_reauth: bool,
+}
+
 
 fn remember(state: &mut State, conversation: &Conversation, primary: &HashSet<MailboxKey>) {
     let known = Known { conversation: conversation.clone(), primary: primary.clone() };

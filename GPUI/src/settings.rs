@@ -152,11 +152,17 @@ struct Status {
     last_error: Option<String>,
     push_connected: bool,
     tagging: mailstream::TaggingStatus,
+    account_problems: HashMap<String, (String, bool)>,
 }
 
 impl From<mailstream::Status> for Status {
     fn from(status: mailstream::Status) -> Self {
         let sync = status.sync;
+        let account_problems = status
+            .accounts
+            .into_iter()
+            .filter_map(|account| Some((account.id, (account.problem?, account.needs_reauth))))
+            .collect();
         Self {
             version: status.version,
             loading: sync.loading,
@@ -167,6 +173,7 @@ impl From<mailstream::Status> for Status {
             last_error: sync.last_error,
             push_connected: sync.push_connected,
             tagging: status.ai_tagging,
+            account_problems,
         }
     }
 }
@@ -282,17 +289,24 @@ struct Rename {
 struct ClientForm {
     provider: Provider,
     suggested: Option<OAuthClientInfo>,
+    reauth_account: Option<String>,
     id: Entity<InputState>,
     secret: Entity<InputState>,
     error: Option<SharedString>,
     _subscriptions: [Subscription; 2],
 }
 
-/// A sign-in waiting in the browser: a new account with `provider`, or one more service for an
-/// account (`connecting`: its address and the service).
+/// What a browser sign-in in flight is doing.
+enum WaitingKind {
+    Add,
+    Reauth(String),
+    Connect(String, String),
+}
+
+/// A sign-in waiting in the browser.
 struct Waiting {
     provider: Provider,
-    connecting: Option<(String, String)>,
+    kind: WaitingKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1098,14 +1112,26 @@ impl Settings {
 
     /// Asks the engine for the client used last, then shows the client form filled in with it.
     fn ask_client(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_client_for(provider, None, window, cx);
+    }
+
+    fn ask_client_for(
+        &mut self,
+        provider: Provider,
+        reauth_account: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.note = None;
         cx.spawn_in(window, async move |this, cx| {
             let suggested = cx
                 .background_executor()
                 .spawn(async move { engine().suggested_client(provider.as_str().to_string()).await })
                 .await;
-            this.update_in(cx, |this, window, cx| this.show_client_form(provider, suggested.ok().flatten(), window, cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                this.show_client_form(provider, suggested.ok().flatten(), reauth_account, window, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -1114,6 +1140,7 @@ impl Settings {
         &mut self,
         provider: Provider,
         suggested: Option<OAuthClientInfo>,
+        reauth_account: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1141,7 +1168,8 @@ impl Settings {
             }
         };
         let subscriptions = [cx.subscribe_in(&id, window, on_event), cx.subscribe_in(&secret, window, on_event)];
-        self.client = Some(ClientForm { provider, suggested, id, secret, error: None, _subscriptions: subscriptions });
+        self.client =
+            Some(ClientForm { provider, suggested, reauth_account, id, secret, error: None, _subscriptions: subscriptions });
         cx.notify();
     }
 
@@ -1162,21 +1190,41 @@ impl Settings {
                 Some("Google needs the client secret too; the Cloud Console shows it next to the client ID.".into());
         } else {
             let provider = form.provider;
+            let reauth_account = form.reauth_account.clone();
             self.client = None;
-            self.sign_in(provider, id, (!secret.is_empty()).then_some(secret), cx);
+            self.sign_in(provider, reauth_account, id, (!secret.is_empty()).then_some(secret), cx);
         }
         cx.notify();
     }
 
-    fn sign_in(&mut self, provider: Provider, client_id: String, client_secret: Option<String>, cx: &mut Context<Self>) {
+    fn sign_in(
+        &mut self,
+        provider: Provider,
+        reauth_account: Option<String>,
+        client_id: String,
+        client_secret: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.attempt += 1;
         let attempt = self.attempt;
-        self.signing_in = Some(Waiting { provider, connecting: None });
+        let is_reauth = reauth_account.is_some();
+        self.signing_in = Some(Waiting {
+            provider,
+            kind: match &reauth_account {
+                Some(acc) => WaitingKind::Reauth(acc.clone()),
+                None => WaitingKind::Add,
+            },
+        });
         self.note = None;
         cx.notify();
         self.background(
             cx,
-            async move { engine().add_account(provider.as_str().to_string(), Some(client_id), client_secret).await },
+            async move {
+                match reauth_account {
+                    Some(acc) => engine().reauth_account(acc, Some(client_id), client_secret).await,
+                    None => engine().add_account(provider.as_str().to_string(), Some(client_id), client_secret).await,
+                }
+            },
             move |this, result, cx| {
                 // The user stopped waiting, or started over.
                 if this.attempt != attempt {
@@ -1185,8 +1233,10 @@ impl Settings {
                 this.signing_in = None;
                 match result {
                     Ok(account) => {
-                        this.note = Some(Note { text: format!("Signed in as {}.", account.id).into(), error: false });
+                        let verb = if is_reauth { "Signed in again" } else { "Signed in" };
+                        this.note = Some(Note { text: format!("{verb} as {}.", account.id).into(), error: false });
                         this.load_accounts(cx);
+                        this.load_status(cx);
                         this.changed(cx);
                     }
                     Err(error) => this.fail(error.to_string(), cx),
@@ -1195,12 +1245,53 @@ impl Settings {
         );
     }
 
+    /// Re-authenticates an existing account in place using its saved OAuth client.
+    fn reauth(&mut self, account: &Account, window: &mut Window, cx: &mut Context<Self>) {
+        self.attempt += 1;
+        let attempt = self.attempt;
+        let id = account.id.clone();
+        let provider = account.provider;
+        self.client = None;
+        self.signing_in = Some(Waiting { provider, kind: WaitingKind::Reauth(id.clone()) });
+        self.note = None;
+        cx.notify();
+        let target = id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { engine().reauth_account(target, None, None).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if this.attempt != attempt {
+                    return;
+                }
+                this.signing_in = None;
+                match result {
+                    Ok(account) => {
+                        this.note = Some(Note { text: format!("Signed in again as {}.", account.id).into(), error: false });
+                        this.load_accounts(cx);
+                        this.load_status(cx);
+                        this.changed(cx);
+                    }
+                    Err(error) => {
+                        if error.code() == "missing_client" {
+                            this.ask_client_for(provider, Some(id), window, cx);
+                        }
+                        this.fail(error.to_string(), cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Asks `account`'s provider, in the browser, to let it use `service` too (MS-306).
     fn connect(&mut self, account: &Account, service: String, cx: &mut Context<Self>) {
         self.attempt += 1;
         let attempt = self.attempt;
         let id = account.id.clone();
-        self.signing_in = Some(Waiting { provider: account.provider, connecting: Some((id.clone(), service.clone())) });
+        self.signing_in = Some(Waiting { provider: account.provider, kind: WaitingKind::Connect(id.clone(), service.clone()) });
         self.note = None;
         cx.notify();
         let title = service_title(&service);
@@ -1213,6 +1304,7 @@ impl Settings {
                 Ok(account) => {
                     this.note = Some(Note { text: format!("{title} connected for {}.", account.id).into(), error: false });
                     this.load_accounts(cx);
+                    this.load_status(cx);
                     this.changed(cx);
                 }
                 Err(error) => this.fail(error.to_string(), cx),
@@ -1348,13 +1440,17 @@ impl Settings {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(div().flex_1().text_size(px(ts.footnote)).text_color(p.muted).child(match &waiting.connecting {
-                    Some((account, service)) => format!(
+                .child(div().flex_1().text_size(px(ts.footnote)).text_color(p.muted).child(match &waiting.kind {
+                    WaitingKind::Connect(account, service) => format!(
                         "Waiting for {} to allow {} for {account} in your browser…",
                         waiting.provider.name(),
                         service_title(service)
                     ),
-                    None => format!("Waiting for the {} sign-in in your browser…", waiting.provider.name()),
+                    WaitingKind::Reauth(account) => format!(
+                        "Waiting for {} sign-in for {account} in your browser…",
+                        waiting.provider.name()
+                    ),
+                    WaitingKind::Add => format!("Waiting for the {} sign-in in your browser…", waiting.provider.name()),
                 }))
                 .child(
                     button("stop-waiting", "Stop Waiting", ButtonKind::Secondary, ControlSize::regular(mobile), true, p)
@@ -1435,7 +1531,10 @@ impl Settings {
         card(p)
             .p(px(16.))
             .gap(px(8.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Sign in with {}", form.provider.name())))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(match &form.reauth_account {
+                Some(acc) => format!("Sign in again as {acc}"),
+                None => format!("Sign in with {}", form.provider.name()),
+            }))
             .child(div().child(if google {
                 "The client ID and secret of your Google Cloud OAuth client (type Desktop app). Mailstream then \
                  opens Google's sign-in in your browser."
@@ -1486,6 +1585,8 @@ impl Settings {
         let id = row.id.clone();
         let renaming = self.renaming.as_ref().filter(|rename| rename.id == id).map(|rename| rename.input.clone());
         let confirming = self.confirming.as_ref() == Some(&id);
+        let account_problem = self.status.as_ref().and_then(|status| status.account_problems.get(&id).cloned());
+        let needs_reauth = account_problem.as_ref().is_some_and(|(_, reauth)| *reauth);
         let mut detail = vec![row.provider.name().to_string(), row.id.to_string()];
         if let Some(name) = row.name.as_ref().filter(|n| !n.is_empty()) {
             detail.insert(1, name.to_string());
@@ -1525,11 +1626,20 @@ impl Settings {
                 .into_any_element()
         } else {
             let account = row.clone();
+            let reauth_account = row.clone();
             let remove_id = id.clone();
             let idle = self.signing_in.is_none();
             div()
                 .flex()
                 .gap(px(4.))
+                .when(!needs_reauth, |d| {
+                    d.child(
+                        button(("reauth", index), "Sign In Again", ButtonKind::Plain(p.accent), ControlSize::Small, idle, p)
+                            .when(idle, |b| {
+                                b.on_click(cx.listener(move |this, _, window, cx| this.reauth(&reauth_account, window, cx)))
+                            }),
+                    )
+                })
                 .child(
                     button(("rename", index), "Rename", ButtonKind::Plain(p.accent), ControlSize::Small, true, p)
                         .on_click(cx.listener(move |this, _, window, cx| this.start_rename(&account, window, cx))),
@@ -1615,12 +1725,56 @@ impl Settings {
                 )
                 .child(actions)
         };
+        let reauth_banner_account = row.clone();
+        let idle_for_reauth = self.signing_in.is_none();
         div()
             .flex()
             .flex_col()
             .when(!last, |this| this.border_b_1().border_color(p.line))
             .child(main)
+            .when_some(account_problem, |this, (err, expired)| {
+                if expired {
+                    this.child(
+                        div()
+                            .mx(px(14.))
+                            .mb(px(10.))
+                            .child(
+                                notice(
+                                    Tone::Error,
+                                    None,
+                                    "Sign-in expired. Sign in again to resume syncing without losing local data or settings.",
+                                    false,
+                                    p,
+                                )
+                                .child(
+                                    button(
+                                        ("reauth-banner", index),
+                                        "Sign In Again",
+                                        ButtonKind::Primary,
+                                        ControlSize::Small,
+                                        idle_for_reauth,
+                                        p,
+                                    )
+                                    .when(idle_for_reauth, |b| {
+                                        b.on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reauth(&reauth_banner_account, window, cx)
+                                        }))
+                                    }),
+                                ),
+                            ),
+                    )
+                } else {
+                    this.child(div().mx(px(14.)).mb(px(10.)).child(notice(
+                        Tone::Error,
+                        None,
+                        format!("Sync error: {err}"),
+                        false,
+                        p,
+                    )))
+                }
+            })
             .when(confirming, |this| {
+
                 let remove_id = id.clone();
                 this.child(
                     div()

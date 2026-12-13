@@ -421,6 +421,7 @@ pub struct AppStore {
     pub accounts: Signal<Vec<Account>>,
     pub mailboxes: Signal<HashMap<String, Vec<Mailbox>>>,
     pub status: Signal<Option<Status>>,
+    pub reauthing_account: Signal<Option<String>>,
 
     pub conversations: Signal<Vec<Conversation>>,
     pub list_cache: Signal<HashMap<MailboxTarget, CachedMailboxList>>,
@@ -489,6 +490,7 @@ impl Default for AppStore {
             accounts: signal(Vec::new()),
             mailboxes: signal(HashMap::new()),
             status: signal(None),
+            reauthing_account: signal(None),
 
             conversations: signal(Vec::new()),
             list_cache: signal(HashMap::new()),
@@ -2465,6 +2467,46 @@ pub fn refresh_all() {
         refresh_active_search();
     });
 }
+
+/// Re-authenticates an existing account in place (from the inbox notice banner or sidebar).
+/// Falls back to opening Settings when no saved OAuth client/secret is available (`missing_client`).
+pub fn reauth_account(account_id: String) {
+    let s = store();
+    if s.reauthing_account.get_untracked().is_some() {
+        return;
+    }
+    s.reauthing_account.set(Some(account_id.clone()));
+    show_toast("Opening browser to sign in again…", None, false);
+    spawn_app(async move {
+        let res = engine::engine()
+            .reauth_account(account_id.clone(), None, None)
+            .await;
+        store().reauthing_account.set(None);
+        match res {
+            Ok(acc) => {
+                let name = if acc.label.is_empty() {
+                    acc.id.clone()
+                } else {
+                    acc.label.clone()
+                };
+                show_toast(format!("Signed in again as {name}."), None, false);
+                load_accounts();
+                load_mailboxes();
+                load_status();
+                reload_mail_list(true);
+                load_chat_spaces();
+                load_calendar();
+            }
+            Err(err) => {
+                if err.code() == "missing_client" {
+                    select_section(Section::Settings);
+                }
+                show_toast(err.to_string(), None, true);
+            }
+        }
+    });
+}
+
 /// Callbacks registered once by `mailstream-nsh-compose` so `store` and other UI crates can
 /// trigger compose actions without depending on the compose crate.
 #[derive(Clone, Copy)]

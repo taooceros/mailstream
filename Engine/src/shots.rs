@@ -72,6 +72,9 @@ pub enum Outage {
     Hang,
     /// 503, the provider failing.
     Fail,
+    /// 401 on API requests and `invalid_grant` on token refresh, simulating an expired/revoked
+    /// refresh token until `accounts.reauth` completes.
+    AuthExpired,
 }
 
 /// From now on, `provider`'s requests get `outage`.
@@ -100,8 +103,9 @@ pub fn start_in(support: &Path, cache: Option<&Path>) {
     }
     let mut signed_in = SignIns::default();
     for record in Accounts::new(support).list() {
+        let secret = (record.provider == Provider::Google).then(|| "shots-secret".into());
         signed_in.refresh_tokens.insert(record.id.clone(), format!("shots-{}", record.id));
-        signed_in.clients.insert(record.id, OAuthClient { id: "shots".into(), secret: None });
+        signed_in.clients.insert(record.id, OAuthClient { id: "shots".into(), secret });
     }
     *SIGN_INS.lock().expect("sign-ins lock") = signed_in;
     *DEVICE_KEY.lock().expect("device-key lock") = None;
@@ -163,13 +167,32 @@ fn consent(url: &str) {
 /// naming the account.
 fn token(request: &FakeRequest) -> Reply {
     if request.form().get("grant_type").map(String::as_str) != Some("authorization_code") {
+        if let Some(account) = request.form().get("refresh_token").and_then(|rt| rt.strip_prefix("shots-"))
+            && let Some(record) = SUPPORT.get().and_then(|support| Accounts::new(support).record(account))
+        {
+            let expired = OUTAGES
+                .lock()
+                .expect("outages lock")
+                .iter()
+                .any(|(known, outage)| *known == record.provider && *outage == Outage::AuthExpired);
+            if expired {
+                return Reply::status(
+                    400,
+                    json!({ "error": "invalid_grant", "error_description": "Token has been expired or revoked." }),
+                );
+            }
+        }
         return Reply::json(json!({ "access_token": "shots", "expires_in": 3600 }));
     }
     let Some((account, asked)) = CONSENTED.lock().expect("consent lock").take() else {
         return Reply::status(400, json!({ "error": "invalid_grant", "error_description": "No sign-in to redeem." }));
     };
-    let had = SUPPORT.get().and_then(|support| Accounts::new(support).record(&account)).map(|record| record.scopes);
-    let mut scopes = had.unwrap_or_default();
+    let existing = SUPPORT.get().and_then(|support| Accounts::new(support).record(&account));
+    if let Some(record) = &existing {
+        let mut outages = OUTAGES.lock().expect("outages lock");
+        outages.retain(|(known, outage)| !(*known == record.provider && *outage == Outage::AuthExpired));
+    }
+    let mut scopes = existing.map(|record| record.scopes).unwrap_or_default();
     for scope in asked.split(' ').filter(|scope| !scope.is_empty()) {
         if !scopes.iter().any(|known| known == scope) {
             scopes.push(scope.to_string());
@@ -203,7 +226,12 @@ fn answer(request: &FakeRequest) -> Reply {
             LOG.lock().expect("log lock").push(format!("503 {method} {path}"));
             return Reply::status(503, json!({ "error": { "message": "The service is unavailable." } }));
         }
+        Some(Outage::AuthExpired) => {
+            LOG.lock().expect("log lock").push(format!("401 {method} {path}"));
+            return Reply::status(401, json!({ "error": { "message": "Request had invalid authentication credentials." } }));
+        }
         Some(Outage::Answer) | None => {}
+
     }
     let mut lines = Vec::new();
     let reply = match (method, path) {
