@@ -10,6 +10,7 @@ use std::time::Duration as Wait;
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use mailstream::{CalendarAccount, CalendarDraft, CalendarItem, Person, Provider};
 use nsh_base::input;
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use mailstream_nsh_core::design::{
@@ -647,6 +648,17 @@ pub fn event_editor_overlay() -> impl IntoElement {
                 format!("{n} · {}", e.account)
             }
         });
+
+        // `mod+enter` saves the event from anywhere inside the editor (matching GPUI
+        // `calendar/editor.rs`).
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: When::Always,
+                ..Default::default()
+            },
+            |_| submit_editor(),
+        );
 
         Some(
             overlay()

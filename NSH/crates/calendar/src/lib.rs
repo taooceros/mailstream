@@ -565,8 +565,11 @@ fn ensure_clock_running() {
 
 fn modal_blocking_keys() -> bool {
     let st = ui();
-    st.editor.get_untracked().is_some()
+    mailstream_nsh_core::shortcuts::is_help_open()
+        || st.editor.get_untracked().is_some()
         || st.confirm_delete.get_untracked().is_some()
+        || st.adding_account.get_untracked().is_some()
+        || st.removing_calendar.get_untracked().is_some()
         || store::store().compose.get_untracked().is_some()
 }
 
@@ -664,19 +667,70 @@ fn register_calendar_shortcuts() {
             open_event_page(id);
         }
     });
-    on_key("cmd+n", |_| {
+    on_key_with("mod+[", opts, |_| {
+        if !modal_blocking_keys() {
+            let _ = handle_back();
+        }
+    });
+    on_key("mod+n", |_| {
         if !modal_blocking_keys() {
             open_new_event(None);
         }
     });
-    on_key("cmd+r", |_| {
+    on_key("mod+r", |_| {
         if !modal_blocking_keys() {
             store::refresh_calendar();
         }
     });
     on_key_with("escape", always_opts, |_| {
+        if mailstream_nsh_core::shortcuts::is_help_open() {
+            mailstream_nsh_core::shortcuts::close_help();
+            return;
+        }
         let _ = handle_back();
     });
+}
+
+/// Whether the Calendar section has an open modal, event page, popover, or detail pane that
+/// `mod+w` should close instead of closing the application window (reactive).
+pub fn can_close_tracked() -> bool {
+    let st = ui();
+    st.editor.with(Option::is_some)
+        || st.confirm_delete.with(Option::is_some)
+        || st.adding_account.with(Option::is_some)
+        || st.removing_calendar.with(Option::is_some)
+        || st.page_open.get()
+        || st.week_popover_event.with(Option::is_some)
+        || store::store().selected_event_id.with(Option::is_some)
+}
+
+/// Closes the active Calendar modal or open event (`mod+w`), matching `GPUI/src/calendar.rs`.
+pub fn handle_close() -> bool {
+    let st = ui();
+    if st.editor.get_untracked().is_some() {
+        st.editor.set(None);
+        true
+    } else if st.confirm_delete.get_untracked().is_some() {
+        st.confirm_delete.set(None);
+        true
+    } else if st.adding_account.get_untracked().is_some() {
+        cancel_add_calendar();
+        true
+    } else if st.removing_calendar.get_untracked().is_some() {
+        st.removing_calendar.set(None);
+        true
+    } else if st.page_open.get_untracked() {
+        close_event_page();
+        true
+    } else if st.week_popover_event.get_untracked().is_some() {
+        close_week_popover();
+        true
+    } else if store::store().selected_event_id.get_untracked().is_some() {
+        close_selected_event();
+        true
+    } else {
+        false
+    }
 }
 
 /// Handles back/escape navigation inside the Calendar section.

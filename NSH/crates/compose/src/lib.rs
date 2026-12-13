@@ -19,12 +19,14 @@ use nsh_core::prelude::*;
 use nsh_base::input;
 
 use mailstream_nsh_core::design::{Colors, account_color, avatar_circle, icon, icon_button, icons, island_shadow, popover_shadow};
+use mailstream_nsh_core::shortcuts;
 use mailstream_nsh_core::store;
 
 pub use column::{
     DraftTab, FocusField, RecipientField, compose_store, handle_escape, is_docked, is_floating,
-    is_minimized, is_open, open_forward, open_moved_reply, open_new, open_new_tab, open_reply,
-    pick_files_for_active, request_close_active, send_active,
+    is_minimized, is_minimized_untracked, is_open, is_open_untracked, open_forward,
+    open_moved_reply, open_new, open_new_tab, open_reply, pick_files_for_active,
+    request_close_active, send_active,
 };
 
 fn always_key() -> KeyOptions {
@@ -45,9 +47,10 @@ pub fn register_hooks() {
     });
 }
 
-/// Registers global shortcut `⇧⌘O` to move the reader's inline quick reply to the Compose Column.
+/// Registers global shortcut `mod+shift+o` (`⇧⌘O` / `Ctrl+Shift+O`) to move the reader's inline
+/// quick reply to the Compose Column.
 pub fn bind_global_keys() {
-    on_key_with("cmd+shift+o", always_key(), |_| {
+    on_key_with("mod+shift+o", always_key(), |_| {
         if store::store().active_thread.get_untracked().is_some() {
             store::move_quick_reply_to_compose();
         }
@@ -407,15 +410,24 @@ fn compose_panel(floating: bool, compact: bool) -> View {
     let cs = compose_store();
 
     // Compose shortcuts active while this panel is open (unregistered automatically when closed/minimized).
-    on_key_with("cmd+enter", always_key(), |_| column::send_active());
-    on_key_with("cmd+shift+a", always_key(), |_| column::pick_files_for_active());
-    on_key_with("cmd+w", always_key(), |_| column::request_close_active());
-    on_key_with("cmd+b", always_key(), |_| column::apply_format_wrap("**"));
-    on_key_with("cmd+i", always_key(), |_| column::apply_format_wrap("*"));
-    on_key_with("cmd+k", always_key(), |_| column::apply_format_link());
-    on_key_with("cmd+shift+x", always_key(), |_| column::apply_format_wrap("~~"));
-    on_key_with("cmd+e", always_key(), |_| column::apply_format_wrap("`"));
+    on_key_with("mod+enter", always_key(), |_| column::send_active());
+    on_key_with("mod+shift+a", always_key(), |_| column::pick_files_for_active());
+    on_key_with("mod+w", always_key(), |_| column::request_close_active());
+    on_key_with("tab", always_key(), |_| column::step_focus(false));
+    on_key_with("shift+tab", always_key(), |_| column::step_focus(true));
+    on_key_with("mod+b", always_key(), |_| column::apply_format_wrap("**"));
+    on_key_with("mod+i", always_key(), |_| column::apply_format_wrap("*"));
+    on_key_with("mod+k", always_key(), |_| column::apply_format_link());
+    on_key_with("mod+shift+x", always_key(), |_| column::apply_format_wrap("~~"));
+    on_key_with("mod+e", always_key(), |_| column::apply_format_wrap("`"));
+    on_key_with(shortcuts::paste_plain_shortcut(), always_key(), |_| {
+        column::paste_plain_text();
+    });
     on_key_with("escape", always_key(), |_| {
+        if shortcuts::is_help_open() {
+            shortcuts::close_help();
+            return;
+        }
         let _ = column::handle_escape();
     });
 
@@ -616,7 +628,7 @@ fn render_title_bar(
                 icons::CLOSE,
                 15.0,
                 Colors::glyph(),
-                "Close Draft (⌘W)",
+                shortcuts::with_shortcut("Close Draft", "mod+w"),
                 column::request_close_active,
             )
             .test_id("compose-close"),
@@ -694,13 +706,13 @@ fn render_title_bar(
                 icons::ATTACH,
                 15.0,
                 Colors::glyph(),
-                "Attach Files (⇧⌘A)",
+                shortcuts::with_shortcut("Attach Files", "mod+shift+a"),
                 column::pick_files_for_active,
             )
             .test_id("compose-attach"),
         );
 
-    // Send accent button with ⌘↩ shortcut hint
+    // Send accent button with platform-aware shortcut hint (`⌘↩` / `Ctrl+Enter`)
     let send_btn = view()
         .window_drag(false)
         .h(px(30.0))
@@ -732,7 +744,7 @@ fn render_title_bar(
         )
         .when(!compact, |v| {
             v.child(
-                text("⌘↩")
+                text(shortcuts::key_label("mod+enter"))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(Colors::on_accent())
@@ -1229,6 +1241,7 @@ fn render_recipient_row(tab: DraftTab, field: RecipientField, offer_bcc_toggle: 
                                     RecipientField::Cc | RecipientField::Bcc => "",
                                 })
                                 .value(move || input_sig.get())
+                                .on_focus(move || cs.focused_field.set(focus_field))
                                 .on_change(move |v: &str| {
                                     cs.focused_field.set(focus_field);
                                     column::on_recipient_text_change(&tab_change, field, v);
@@ -1420,6 +1433,7 @@ fn render_subject_row(tab: DraftTab) -> View {
                 .placeholder_color(Colors::placeholder_hsla)
                 .placeholder("Subject")
                 .value(move || subj_sig.get())
+                .on_focus(move || cs.focused_field.set(FocusField::Subject))
                 .on_change(move |v: &str| {
                     cs.focused_field.set(FocusField::Subject);
                     subj_sig.set(v.to_owned());
@@ -1434,7 +1448,7 @@ fn render_subject_row(tab: DraftTab) -> View {
 
 fn render_format_toolbar() -> View {
     let fmt_btn = |label: &'static str,
-                   tip: &'static str,
+                   tip: String,
                    id: &'static str,
                    bold: bool,
                    italic: bool,
@@ -1481,21 +1495,46 @@ fn render_format_toolbar() -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(3.0))
-                .child(fmt_btn("B", "Bold (⌘B)", "fmt-bold", true, false, || {
-                    column::apply_format_wrap("**")
-                }))
-                .child(fmt_btn("I", "Italic (⌘I)", "fmt-italic", false, true, || {
-                    column::apply_format_wrap("*")
-                }))
-                .child(fmt_btn("S", "Strikethrough (⌘⇧X)", "fmt-strike", false, false, || {
-                    column::apply_format_wrap("~~")
-                }))
-                .child(fmt_btn("</>", "Inline Code (⌘E)", "fmt-code", false, false, || {
-                    column::apply_format_wrap("`")
-                }))
-                .child(fmt_btn("Link", "Insert Link (⌘K)", "fmt-link", false, false, || {
-                    column::apply_format_link()
-                })),
+                .child(fmt_btn(
+                    "B",
+                    shortcuts::with_shortcut("Bold", "mod+b"),
+                    "fmt-bold",
+                    true,
+                    false,
+                    || column::apply_format_wrap("**"),
+                ))
+                .child(fmt_btn(
+                    "I",
+                    shortcuts::with_shortcut("Italic", "mod+i"),
+                    "fmt-italic",
+                    false,
+                    true,
+                    || column::apply_format_wrap("*"),
+                ))
+                .child(fmt_btn(
+                    "S",
+                    shortcuts::with_shortcut("Strikethrough", "mod+shift+x"),
+                    "fmt-strike",
+                    false,
+                    false,
+                    || column::apply_format_wrap("~~"),
+                ))
+                .child(fmt_btn(
+                    "</>",
+                    shortcuts::with_shortcut("Inline Code", "mod+e"),
+                    "fmt-code",
+                    false,
+                    false,
+                    || column::apply_format_wrap("`"),
+                ))
+                .child(fmt_btn(
+                    "Link",
+                    shortcuts::with_shortcut("Insert Link", "mod+k"),
+                    "fmt-link",
+                    false,
+                    false,
+                    || column::apply_format_link(),
+                )),
         )
         .child(
             text("Markdown")
@@ -1528,6 +1567,7 @@ fn render_body_editor(tab: DraftTab) -> View {
                 .placeholder_color(Colors::placeholder_hsla)
                 .placeholder("Write in Markdown…")
                 .value(move || body_sig.get())
+                .on_focus(move || cs.focused_field.set(FocusField::Body))
                 .on_change(move |v: &str| {
                     cs.focused_field.set(FocusField::Body);
                     body_sig.set(v.to_owned());

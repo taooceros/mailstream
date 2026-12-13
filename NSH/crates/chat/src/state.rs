@@ -121,8 +121,10 @@ impl NewChatPerson {
 /// Chat-private fine-grained reactive store scoped per NSH surface via `global::<ChatState>()`.
 #[derive(Clone)]
 pub struct ChatState {
-    // Space list search & paging
+    // Space list search, keyboard focus & paging
     pub space_query: Signal<String>,
+    pub search_input_ref: Signal<Option<ElementRef>>,
+    pub focused_space: Signal<Option<(String, String)>>,
     pub loading_more_spaces: Signal<bool>,
     pub connecting_account: Signal<Option<String>>,
     pub connect_error: Signal<Option<String>>,
@@ -163,6 +165,8 @@ impl Default for ChatState {
     fn default() -> Self {
         Self {
             space_query: signal(String::new()),
+            search_input_ref: signal(None),
+            focused_space: signal(None),
             loading_more_spaces: signal(false),
             connecting_account: signal(None),
             connect_error: signal(None),

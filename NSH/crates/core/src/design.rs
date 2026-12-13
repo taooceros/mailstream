@@ -411,7 +411,7 @@ pub fn icon_button(
     svg_raw: &str,
     size_pt: f32,
     tint: AdaptiveColor,
-    tooltip_label: &'static str,
+    tooltip_label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> View {
     view()
@@ -421,7 +421,7 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .cursor(Cursor::Pointer)
-        .label(tooltip_label)
+        .label(tooltip_label.into())
         .role(AccessibilityRole::Button)
         .hover(|s| s.bg(Colors::hover()))
         .active(|s| s.bg(Colors::pressed()))

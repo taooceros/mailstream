@@ -9,7 +9,7 @@
 pub use mailstream_nsh_calendar as calendar;
 pub use mailstream_nsh_chat as chat;
 pub use mailstream_nsh_compose as compose;
-pub use mailstream_nsh_core::{avatars, glass, invitation, layout::*, tags};
+pub use mailstream_nsh_core::{avatars, glass, invitation, layout::*, shortcuts, tags};
 pub use mailstream_nsh_mail::{list, menu, sidebar};
 pub use mailstream_nsh_reader as reader;
 pub use mailstream_nsh_settings as settings;
@@ -21,13 +21,246 @@ use nsh_core::{
 };
 
 use crate::design::{Colors, popover_shadow};
-use crate::store::{self, Section};
+use crate::engine::MailboxRole;
+use crate::store::{self, MailboxTarget, ReplyMode, Section};
 use crate::swipe;
+
+/// Whether Mail list/reader shortcuts may fire right now (no active compose, modal, or inline text
+/// field). Shared by the root keymap and `desktop_menu.rs`.
+pub(crate) fn mail_browse_ready() -> bool {
+    let st = store::store();
+    st.section.get_untracked() == Section::Mail
+        && st.compose.get_untracked().is_none()
+        && !(compose::is_open_untracked() && !compose::is_minimized_untracked())
+        && !store::is_editing_mail_input()
+        && !menu::is_open()
+        && !tags::is_open()
+        && !shortcuts::is_help_open()
+}
+
+pub(crate) fn toggle_sidebar() {
+    if is_compact() {
+        swipe::toggle_compact_drawer();
+    } else {
+        store::store().sidebar_open.update(|v| *v = !*v);
+    }
+}
+
+pub(crate) fn refresh_active_section() {
+    match store::store().section.get_untracked() {
+        Section::Chat => store::refresh_chat(),
+        Section::Calendar => store::refresh_calendar(),
+        Section::Mail | Section::Settings => store::refresh_all(),
+    }
+}
+
+pub(crate) fn focus_active_search() {
+    if shortcuts::is_help_open() {
+        shortcuts::close_help();
+    }
+    match store::store().section.get_untracked() {
+        Section::Chat => chat::focus_search(),
+        Section::Mail => list::focus_search(),
+        Section::Calendar | Section::Settings => {
+            store::select_section(Section::Mail);
+            list::focus_search();
+        }
+    }
+}
+
+pub(crate) fn go_back() {
+    if shortcuts::is_help_open() {
+        shortcuts::close_help();
+        return;
+    }
+    if menu::is_open() {
+        menu::close();
+        return;
+    }
+    if tags::is_open() {
+        tags::close();
+        return;
+    }
+    let st = store::store();
+    match st.section.get_untracked() {
+        Section::Mail => {
+            if st.selected_id.get_untracked().is_some() {
+                store::close_reader();
+            } else if st.open_bundle.get_untracked().is_some() {
+                store::close_bundle();
+            } else if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty()
+            {
+                list::blur_search();
+                store::clear_search();
+            }
+        }
+        Section::Chat => {
+            let _ = chat::handle_back();
+        }
+        Section::Calendar => {
+            let _ = calendar::handle_back();
+        }
+        Section::Settings => {
+            if !settings::handle_back() {
+                store::close_settings();
+            }
+        }
+    }
+}
+
+/// Reactive label for the in-app `mod+w` target (`None` when `mod+w` should close the window).
+pub(crate) fn in_app_close_label_tracked() -> Option<&'static str> {
+    if shortcuts::is_help_open_tracked() {
+        return Some("Close Shortcuts");
+    }
+    if compose::is_open() && !compose::is_minimized() {
+        return Some("Close Draft");
+    }
+    let s = store::store();
+    match s.section.get() {
+        Section::Settings => Some("Close Settings"),
+        Section::Chat => chat::can_close_tracked().then_some("Close Chat"),
+        Section::Calendar => calendar::can_close_tracked().then_some("Close Event"),
+        Section::Mail => s.selected_id.with(Option::is_some).then_some("Close Conversation"),
+    }
+}
+
+/// Closes the active overlay, compose draft, Settings, Chat space, Calendar event, or Mail reader
+/// (`mod+w`, matching GPUI MS-69). Returns `false` only when nothing in-app is open.
+pub(crate) fn handle_close_in_app() -> bool {
+    if shortcuts::is_help_open() {
+        shortcuts::close_help();
+        return true;
+    }
+    if compose::is_open_untracked() && !compose::is_minimized_untracked() {
+        compose::request_close_active();
+        return true;
+    }
+    let st = store::store();
+    match st.section.get_untracked() {
+        Section::Settings => {
+            if !settings::handle_back() {
+                store::close_settings();
+            }
+            true
+        }
+        Section::Chat => chat::handle_close(),
+        Section::Calendar => calendar::handle_close(),
+        Section::Mail => {
+            if reader::blur_quick_reply() && !st.quick_reply.with_untracked(|q| q.trim().is_empty())
+            {
+                return true;
+            }
+            if st.selected_id.get_untracked().is_some() {
+                store::close_reader();
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub(crate) fn reply_active(mode: ReplyMode) {
+    if let Some(id) = list::action_target_ids().into_iter().next() {
+        store::open_compose_for_conversation(id, mode);
+    }
+}
+
+pub(crate) fn toggle_read_active() {
+    let ids = list::action_target_ids();
+    if ids.is_empty() {
+        return;
+    }
+    let any_unread = ids
+        .iter()
+        .filter_map(|id| store::find_conversation(id))
+        .any(|c| c.unread);
+    store::set_read_many(ids, any_unread);
+}
+
+pub(crate) fn toggle_star_active() {
+    let ids = list::action_target_ids();
+    if ids.is_empty() {
+        return;
+    }
+    let all_starred = ids
+        .iter()
+        .filter_map(|id| store::find_conversation(id))
+        .all(|c| c.starred);
+    store::set_starred_many(ids, !all_starred);
+}
+
+pub(crate) fn toggle_waiting_active() {
+    let ids: Vec<String> = list::action_target_ids()
+        .into_iter()
+        .filter(|id| {
+            store::find_conversation(id).is_some_and(|c| c.waiting || c.can_mark_waiting())
+        })
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let any_waiting = ids
+        .iter()
+        .filter_map(|id| store::find_conversation(id))
+        .any(|c| c.waiting);
+    let target_ids: Vec<String> = if any_waiting {
+        ids.into_iter()
+            .filter(|id| store::find_conversation(id).is_some_and(|c| c.waiting))
+            .collect()
+    } else {
+        ids
+    };
+    store::set_waiting_many(target_ids, !any_waiting);
+}
+
+pub(crate) fn tag_active() {
+    let ids = list::action_target_ids();
+    if !ids.is_empty() {
+        tags::open_for(ids, None);
+    }
+}
+
+pub(crate) fn archive_active() {
+    let ids: Vec<String> = list::action_target_ids()
+        .into_iter()
+        .filter(|id| store::find_conversation(id).is_none_or(|c| c.can_archive()))
+        .collect();
+    if !ids.is_empty() {
+        list::clear_selection();
+        store::archive_many(ids);
+    }
+}
+
+pub(crate) fn restore_active() {
+    let ids: Vec<String> = list::action_target_ids()
+        .into_iter()
+        .filter(|id| store::find_conversation(id).is_some_and(|c| c.can_restore()))
+        .collect();
+    if !ids.is_empty() {
+        list::clear_selection();
+        store::restore_many(ids);
+    }
+}
+
+pub(crate) fn trash_active() {
+    let ids = list::action_target_ids();
+    if !ids.is_empty() {
+        list::clear_selection();
+        store::trash_many(ids);
+    }
+}
+
 /// Unified hierarchical back/dismiss handler shared by Android hardware/gesture Back and Escape.
 /// Returns `true` when an overlay, subpage, detail pane, or non-root section was closed, and
 /// `false` only at the root Mail Inbox so Android can exit/minimize the app naturally.
 pub fn handle_back_action() -> bool {
     let st = store::store();
+    if shortcuts::is_help_open() {
+        shortcuts::close_help();
+        return true;
+    }
     if menu::is_open() {
         menu::close();
         return true;
@@ -40,7 +273,8 @@ pub fn handle_back_action() -> bool {
         swipe::close_compact_drawer();
         return true;
     }
-    if compose::is_open() && !compose::is_minimized() && compose::handle_escape() {
+    if compose::is_open_untracked() && !compose::is_minimized_untracked() && compose::handle_escape()
+    {
         return true;
     }
     match st.section.get_untracked() {
@@ -72,6 +306,9 @@ pub fn handle_back_action() -> bool {
             false
         }
         Section::Mail => {
+            if reader::blur_quick_reply() {
+                return true;
+            }
             if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
                 list::blur_search();
                 store::clear_search();
@@ -107,8 +344,9 @@ pub fn shell() -> impl IntoElement {
         glass::configure_window(&mut attrs);
         current_window().set(attrs);
     }
-    // Keyboard shortcuts matching GPUI / Gmail conventions (`When::NotEditing` never hijacks
-    // focused text inputs or web views).
+    // Unified Mailstream keyboard shortcuts aligned with GPUI, AppKit, and Gmail conventions.
+    // Single-key and Mail actions use `When::NotEditing` plus `mail_browse_ready()` so they never
+    // hijack focused text inputs, compose drafts, search boxes, quick reply, or web views.
     let nav_opts = KeyOptions {
         when: When::NotEditing,
         repeat: true,
@@ -118,31 +356,72 @@ pub fn shell() -> impl IntoElement {
         when: When::NotEditing,
         ..Default::default()
     };
-    let mail_browse_ready = || {
-        let st = store::store();
-        st.section.get_untracked() == Section::Mail
-            && st.compose.get_untracked().is_none()
-            && !menu::is_open()
-            && !tags::is_open()
+    let always_opts = KeyOptions {
+        when: When::Always,
+        ..Default::default()
     };
 
-    on_key("cmd+n", |_| store::open_compose_new());
+    // Global & view navigation shortcuts (cross-platform `mod+` = ⌘ on macOS, Ctrl elsewhere).
+    on_key("mod+n", |_| store::open_compose_new());
+    on_key("mod+alt+n", |_| {
+        store::select_section(Section::Chat);
+        store::open_new_chat_picker();
+    });
     compose::bind_global_keys();
-    on_key("cmd+r", |_| store::refresh_all());
-    on_key("cmd+\\", |_| {
-        if is_compact() {
-            swipe::toggle_compact_drawer();
-        } else {
-            store::store().sidebar_open.update(|v| *v = !*v);
+    on_key("mod+shift+n", |_| refresh_active_section());
+    on_key("mod+shift+t", |_| store::retag_all());
+    on_key("mod+\\", |_| toggle_sidebar());
+    if shortcuts::is_apple_os() {
+        on_key("ctrl+cmd+s", |_| toggle_sidebar());
+    }
+    on_key("mod+,", |_| store::select_section(Section::Settings));
+    on_key("mod+1", |_| store::select_section(Section::Mail));
+    on_key("mod+2", |_| store::select_section(Section::Chat));
+    on_key("mod+3", |_| store::select_section(Section::Calendar));
+    on_key("mod+4", |_| store::select_section(Section::Settings));
+    on_key("mod+alt+1", |_| {
+        store::select_mailbox(MailboxTarget::Unified(MailboxRole::Inbox))
+    });
+    on_key("mod+alt+2", |_| {
+        store::select_mailbox(MailboxTarget::Unified(MailboxRole::Starred))
+    });
+    on_key("mod+alt+3", |_| {
+        store::select_mailbox(MailboxTarget::Unified(MailboxRole::Drafts))
+    });
+    on_key("mod+alt+4", |_| {
+        store::select_mailbox(MailboxTarget::Unified(MailboxRole::Sent))
+    });
+    on_key("mod+alt+5", |_| {
+        store::select_mailbox(MailboxTarget::Unified(MailboxRole::Archive))
+    });
+    on_key("mod+alt+6", |_| {
+        store::select_mailbox(MailboxTarget::Unified(MailboxRole::Trash))
+    });
+    on_key("mod+alt+p", |_| store::toggle_fps());
+    on_key_with("mod+/", always_opts, |_| shortcuts::toggle_help());
+    on_key_with("shift+/", mail_opts, |_| {
+        if !compose::is_open_untracked() || compose::is_minimized_untracked() {
+            shortcuts::toggle_help();
         }
     });
-    on_key("cmd+,", |_| store::select_section(Section::Settings));
-    on_key_with("mod+z", mail_opts, move |_| {
+    on_key_with("mod+f", always_opts, |_| {
+        if !compose::is_open_untracked() || compose::is_minimized_untracked() {
+            focus_active_search();
+        }
+    });
+    on_key_with("mod+[", mail_opts, |_| {
+        if !store::is_editing_mail_input() {
+            go_back();
+        }
+    });
+
+    // Mail navigation & multi-selection shortcuts
+    on_key_with("mod+z", mail_opts, |_| {
         if mail_browse_ready() {
             store::undo_action(None);
         }
     });
-    on_key_with("mod+a", mail_opts, move |_| {
+    on_key_with("mod+a", mail_opts, |_| {
         if reader::select_all_active_blitz() {
             return;
         }
@@ -150,169 +429,176 @@ pub fn shell() -> impl IntoElement {
             list::select_all_visible();
         }
     });
-    on_key_with("j", nav_opts, move |_| {
+    on_key_with("j", nav_opts, |_| {
         if mail_browse_ready() {
             list::move_focus(1, false);
         }
     });
-    on_key_with("down", nav_opts, move |_| {
+    on_key_with("down", nav_opts, |_| {
         if mail_browse_ready() {
             list::move_focus(1, false);
         }
     });
-    on_key_with("k", nav_opts, move |_| {
+    on_key_with("k", nav_opts, |_| {
         if mail_browse_ready() {
             list::move_focus(-1, false);
         }
     });
-    on_key_with("up", nav_opts, move |_| {
+    on_key_with("up", nav_opts, |_| {
         if mail_browse_ready() {
             list::move_focus(-1, false);
         }
     });
-    on_key_with("shift+down", nav_opts, move |_| {
+    on_key_with("shift+down", nav_opts, |_| {
         if mail_browse_ready() {
             list::move_focus(1, true);
         }
     });
-    on_key_with("shift+up", nav_opts, move |_| {
+    on_key_with("shift+up", nav_opts, |_| {
         if mail_browse_ready() {
             list::move_focus(-1, true);
         }
     });
-    on_key_with("enter", mail_opts, move |_| {
+    on_key_with("enter", mail_opts, |_| {
         if mail_browse_ready() {
             list::open_focused();
         }
     });
-    on_key_with("o", mail_opts, move |_| {
+    on_key_with("space", mail_opts, |_| {
         if mail_browse_ready() {
             list::open_focused();
         }
     });
-    on_key_with("e", mail_opts, move |_| {
+    on_key_with("o", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids = list::action_target_ids();
-            if !ids.is_empty() {
-                list::clear_selection();
-                store::archive_many(ids);
-            }
+            list::open_focused();
         }
     });
-    on_key_with("shift+3", mail_opts, move |_| {
+
+    // Mail conversation action shortcuts (single-key Gmail + AppKit/GPUI modifier equivalents)
+    on_key_with("e", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids = list::action_target_ids();
-            if !ids.is_empty() {
-                list::clear_selection();
-                store::trash_many(ids);
-            }
+            archive_active();
         }
     });
-    on_key_with("mod+backspace", mail_opts, move |_| {
+    on_key_with("mod+shift+e", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids = list::action_target_ids();
-            if !ids.is_empty() {
-                list::clear_selection();
-                store::trash_many(ids);
-            }
+            archive_active();
         }
     });
-    on_key_with("s", mail_opts, move |_| {
+    if shortcuts::is_apple_os() {
+        on_key_with("ctrl+cmd+a", mail_opts, |_| {
+            if mail_browse_ready() {
+                archive_active();
+            }
+        });
+    }
+    on_key_with("mod+shift+i", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids = list::action_target_ids();
-            if !ids.is_empty() {
-                let all_starred = ids
-                    .iter()
-                    .filter_map(|id| store::find_conversation(id))
-                    .all(|c| c.starred);
-                store::set_starred_many(ids, !all_starred);
-            }
+            restore_active();
         }
     });
-    on_key_with("u", mail_opts, move |_| {
+    on_key_with("shift+3", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids = list::action_target_ids();
-            if !ids.is_empty() {
-                let any_unread = ids
-                    .iter()
-                    .filter_map(|id| store::find_conversation(id))
-                    .any(|c| c.unread);
-                store::set_read_many(ids, any_unread);
-            }
+            trash_active();
         }
     });
-    on_key_with("d", mail_opts, move |_| {
+    on_key_with("mod+backspace", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids: Vec<String> = list::action_target_ids()
-                .into_iter()
-                .filter(|id| {
-                    store::find_conversation(id)
-                        .is_some_and(|c| c.waiting || c.can_mark_waiting())
-                })
-                .collect();
-            if !ids.is_empty() {
-                let any_waiting = ids
-                    .iter()
-                    .filter_map(|id| store::find_conversation(id))
-                    .any(|c| c.waiting);
-                let target_ids: Vec<String> = if any_waiting {
-                    ids.into_iter()
-                        .filter(|id| store::find_conversation(id).is_some_and(|c| c.waiting))
-                        .collect()
-                } else {
-                    ids
-                };
-                store::set_waiting_many(target_ids, !any_waiting);
-            }
+            trash_active();
         }
     });
-    on_key_with("l", mail_opts, move |_| {
+    on_key_with("mod+delete", mail_opts, |_| {
         if mail_browse_ready() {
-            let ids = list::action_target_ids();
-            if !ids.is_empty() {
-                tags::open_for(ids, None);
-            }
+            trash_active();
         }
     });
-    on_key_with("r", mail_opts, move |_| {
-        if mail_browse_ready()
-            && let Some(id) = list::action_target_ids().into_iter().next()
-        {
-            store::open_compose_for_conversation(id, store::ReplyMode::Reply);
+    on_key_with("s", mail_opts, |_| {
+        if mail_browse_ready() {
+            toggle_star_active();
         }
     });
-    on_key_with("a", mail_opts, move |_| {
-        if mail_browse_ready()
-            && let Some(id) = list::action_target_ids().into_iter().next()
-        {
-            store::open_compose_for_conversation(id, store::ReplyMode::ReplyAll);
+    on_key_with("mod+shift+l", mail_opts, |_| {
+        if mail_browse_ready() {
+            toggle_star_active();
         }
     });
-    on_key_with("f", mail_opts, move |_| {
-        if mail_browse_ready()
-            && let Some(id) = list::action_target_ids().into_iter().next()
-        {
-            store::open_compose_for_conversation(id, store::ReplyMode::Forward);
+    on_key_with("u", mail_opts, |_| {
+        if mail_browse_ready() {
+            toggle_read_active();
         }
     });
-    on_key_with("/", mail_opts, move |_| {
+    on_key_with("mod+shift+u", mail_opts, |_| {
+        if mail_browse_ready() {
+            toggle_read_active();
+        }
+    });
+    on_key_with("d", mail_opts, |_| {
+        if mail_browse_ready() {
+            toggle_waiting_active();
+        }
+    });
+    on_key_with("mod+shift+d", mail_opts, |_| {
+        if mail_browse_ready() {
+            toggle_waiting_active();
+        }
+    });
+    on_key_with("l", mail_opts, |_| {
+        if mail_browse_ready() {
+            tag_active();
+        }
+    });
+    on_key_with("mod+shift+g", mail_opts, |_| {
+        if mail_browse_ready() {
+            tag_active();
+        }
+    });
+    on_key_with("r", mail_opts, |_| {
+        if mail_browse_ready() {
+            reply_active(ReplyMode::Reply);
+        }
+    });
+    on_key_with("mod+r", mail_opts, |_| {
+        if mail_browse_ready() {
+            reply_active(ReplyMode::Reply);
+        }
+    });
+    on_key_with("a", mail_opts, |_| {
+        if mail_browse_ready() {
+            reply_active(ReplyMode::ReplyAll);
+        }
+    });
+    on_key_with("mod+shift+r", mail_opts, |_| {
+        if mail_browse_ready() {
+            reply_active(ReplyMode::ReplyAll);
+        }
+    });
+    on_key_with("f", mail_opts, |_| {
+        if mail_browse_ready() {
+            reply_active(ReplyMode::Forward);
+        }
+    });
+    on_key_with("mod+shift+f", mail_opts, |_| {
+        if mail_browse_ready() {
+            reply_active(ReplyMode::Forward);
+        }
+    });
+    on_key_with("/", mail_opts, |_| {
         if mail_browse_ready() {
             list::focus_search();
         }
     });
-    on_key_with("c", mail_opts, move |_| {
+    on_key_with("c", mail_opts, |_| {
         if mail_browse_ready() {
             store::open_compose_new();
         }
     });
-    let always_opts = KeyOptions {
-        when: When::Always,
-        ..Default::default()
-    };
     on_back_press(handle_back_action);
     on_key_with("escape", always_opts, |_| {
         let st = store::store();
-        if menu::is_open() {
+        if shortcuts::is_help_open() {
+            shortcuts::close_help();
+        } else if menu::is_open() {
             menu::close();
         } else if tags::is_open() {
             tags::close();
@@ -321,9 +607,11 @@ pub fn shell() -> impl IntoElement {
         } else if compose::handle_escape() {
             // Handled by active compose column/popover
         } else if st.section.get_untracked() == Section::Settings {
-            if !settings::handle_back() && is_compact() {
+            if !settings::handle_back() {
                 store::close_settings();
             }
+        } else if reader::blur_quick_reply() {
+            // Quick Reply unfocused; next Escape closes the reader.
         } else if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
             list::blur_search();
             store::clear_search();
@@ -418,6 +706,18 @@ pub fn shell() -> impl IntoElement {
         .child(compose::compose_overlay())
         // Floating Toast banner with Undo
         .child(toast_banner())
+        // Keyboard Shortcuts reference overlay (`?` / `mod+/`)
+        .child(shortcuts::shortcuts_help_overlay())
+        // Bind `mod+w` only while an in-app pane/draft/overlay is open so root `mod+w` still
+        // closes the window via `MenuRole::Close` (matching GPUI MS-69).
+        .child(dynamic(move || {
+            if in_app_close_label_tracked().is_some() {
+                on_key_with("mod+w", always_opts, |_| {
+                    let _ = handle_close_in_app();
+                });
+            }
+            None::<View>
+        }))
         // Bind `mod+c` only while a Blitz HTML body holds an active text selection so native
         // selectable text (headers, plain-text messages, chat) keeps its default platform Copy
         // shortcut and macOS Edit -> Copy validation accurately tracks Blitz selection (MS-514).

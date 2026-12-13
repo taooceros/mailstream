@@ -20,7 +20,7 @@ fn ensure_seed() {
     });
 }
 
-fn start_app() -> (Headless, MutexGuard<'static, ()>) {
+fn start_app_with_os(target_os: Os) -> (Headless, MutexGuard<'static, ()>) {
     let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ensure_seed();
     let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
@@ -28,13 +28,17 @@ fn start_app() -> (Headless, MutexGuard<'static, ()>) {
         width: px(1240.0),
         height: px(800.0),
     };
-    cfg.environment.os = Os::MacOs;
+    cfg.environment.os = target_os;
     #[cfg(target_os = "macos")]
     let app = Headless::start_with_text_engine(cfg, nsh_platform_macos::CoreTextEngine::default)
         .expect("headless app starts with CoreText");
     #[cfg(not(target_os = "macos"))]
     let app = Headless::start(cfg).expect("headless app starts");
     (app, guard)
+}
+
+fn start_app() -> (Headless, MutexGuard<'static, ()>) {
+    start_app_with_os(Os::MacOs)
 }
 
 #[test]
@@ -2759,4 +2763,238 @@ fn archive_and_trash_preserve_reader_and_advance_focus() {
     app.press_key("mod+z").expect("undo archive");
     app.wait_for("id:mail-list >> Native Shell prototype review & Friday demo")
         .expect("archived conversation restored");
+}
+
+fn run_unified_shortcuts_flow(target_os: Os) {
+    let (mut app, _guard) = start_app_with_os(target_os);
+
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("inbox loads");
+
+    // 1. Keyboard Shortcuts Help overlay (`?` = shift+/), showing platform-adapted keycaps.
+    app.press_key("shift+/").expect("open shortcuts help via ?");
+    app.wait_for("id:shortcuts-help-modal")
+        .expect("shortcuts help modal opens");
+    app.wait_for("Keyboard Shortcuts")
+        .expect("shortcuts help title renders");
+    if target_os == Os::MacOs {
+        app.wait_for("⌘↩").expect("macOS keycap renders");
+    } else {
+        app.wait_for("Ctrl+Enter").expect("Linux keycap renders");
+    }
+    // While help is open, single-key Mail shortcuts must not mutate conversations.
+    app.press_key("e").expect("e while help open is ignored");
+    app.press_key("escape").expect("Escape closes shortcuts help");
+    app.wait_for_gone("id:shortcuts-help-modal", Duration::from_secs(2))
+        .expect("shortcuts help closes on Escape");
+    app.wait_for("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("conversation untouched while help was open");
+
+    // `mod+/` also toggles the help overlay.
+    app.press_key("mod+/").expect("open shortcuts help via mod+/");
+    app.wait_for("id:shortcuts-help-modal")
+        .expect("shortcuts help opens via mod+/");
+    app.press_key("mod+w").expect("mod+w closes shortcuts help");
+    app.wait_for_gone("id:shortcuts-help-modal", Duration::from_secs(2))
+        .expect("shortcuts help closes on mod+w");
+
+    // 2. Mail navigation: `j` focuses first row, `space` opens reader, `mod+w` closes reader.
+    app.press_key("j").expect("focus first conversation");
+    app.press_key("space")
+        .expect("open focused conversation with Space");
+    app.wait_for("id:reader-pane").expect("reader opens on Space");
+    app.press_key("mod+w").expect("close reader via mod+w");
+    app.wait_for_gone("id:reader-pane", Duration::from_secs(2))
+        .expect("mod+w closes reader without closing window");
+
+    // Reopen via Enter, go back via `mod+[`.
+    app.press_key("enter").expect("reopen focused conversation");
+    app.wait_for("id:reader-pane").expect("reader reopens");
+    app.press_key("mod+[").expect("close reader via mod+[");
+    app.wait_for_gone("id:reader-pane", Duration::from_secs(2))
+        .expect("mod+[ closes reader");
+
+    // 3. Unified Mail reply/forward modifier shortcuts (`mod+r` Reply, `mod+shift+r` Reply All,
+    // `mod+shift+f` Forward) — aligned with AppKit & GPUI.
+    app.press_key("mod+r").expect("Reply via mod+r");
+    app.wait_for("id:compose-body").expect("compose opens for Reply");
+    app.wait_for("Reply").expect("Reply title renders");
+    app.press_key("mod+w").expect("close Reply draft via mod+w");
+    app.wait_for_gone("id:compose-body", Duration::from_secs(2))
+        .expect("Reply draft closes on mod+w");
+
+    app.press_key("mod+shift+r").expect("Reply All via mod+shift+r");
+    app.wait_for("id:compose-body")
+        .expect("compose opens for Reply All");
+    app.wait_for("Reply All").expect("Reply All title renders");
+    app.press_key("mod+w").expect("close Reply All draft");
+    app.wait_for_gone("id:compose-body", Duration::from_secs(2))
+        .expect("Reply All draft closes");
+
+    app.press_key("mod+shift+f").expect("Forward via mod+shift+f");
+    app.wait_for("id:compose-body")
+        .expect("compose opens for Forward");
+    app.wait_for("Forward").expect("Forward title renders");
+    app.press_key("mod+w").expect("close Forward draft");
+    app.wait_for_gone("id:compose-body", Duration::from_secs(2))
+        .expect("Forward draft closes");
+
+    // 4. Unified Archive modifier (`ctrl+cmd+a` on macOS, `mod+shift+e` on Linux) + `mod+z` Undo.
+    let archive_key = if target_os == Os::MacOs {
+        "ctrl+cmd+a"
+    } else {
+        "mod+shift+e"
+    };
+    app.press_key(archive_key).expect("archive via modifier shortcut");
+    app.wait_for_gone(
+        "id:mail-list >> Native Shell prototype review & Friday demo",
+        Duration::from_secs(2),
+    )
+    .expect("conversation archived via unified modifier shortcut");
+    app.wait_for("Archived conversation")
+        .expect("archive toast appears");
+    app.press_key("mod+z").expect("undo archive via mod+z");
+    app.wait_for("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("conversation restored via mod+z");
+
+    // 5. Compose `mod+n` + Markdown formatting (`mod+b`, `mod+i`) on both macOS and Linux.
+    app.press_key("mod+n").expect("open new compose via mod+n");
+    app.wait_for("id:compose-body").expect("new compose opens");
+    app.type_text("id:compose-body", "hello")
+        .expect("type compose body");
+    app.press_key("mod+b").expect("insert bold markers via mod+b");
+    app.press_key("mod+i").expect("insert italic markers via mod+i");
+    let body_text = app
+        .screen()
+        .input_text("id:compose-body")
+        .expect("read compose body value")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        body_text.contains("**") && body_text.contains("*"),
+        "mod+b / mod+i should format compose body on {target_os:?}, got {body_text:?}"
+    );
+    // Dirty draft: `mod+w` opens discard confirmation; Escape dismisses confirm bar.
+    app.press_key("mod+w").expect("mod+w asks discard confirmation");
+    app.wait_for("Discard").expect("discard confirmation renders");
+    app.press("Discard").expect("discard test draft");
+    app.wait_for_gone("id:compose-body", Duration::from_secs(2))
+        .expect("draft discarded");
+
+    // 6. Section switching + Chat shortcuts (`mod+2`, `j`, `enter`, `mod+n`, `mod+w`).
+    app.press_key("mod+2").expect("switch to Chat via mod+2");
+    app.wait_for("Google Chat").expect("Chat section renders");
+    app.wait_for("Design & UI Architecture")
+        .expect("Chat spaces load");
+    app.press_key("j").expect("focus first Chat space via j");
+    app.press_key("enter").expect("open focused Chat space via Enter");
+    app.wait_for("id:chat-input").expect("Chat space opens");
+    app.press_key("mod+w").expect("close Chat space via mod+w");
+    app.wait_for_gone("id:chat-input", Duration::from_secs(2))
+        .expect("Chat space closes on mod+w");
+    app.press_key("mod+n").expect("open New Chat via mod+n");
+    app.wait_for("Start a conversation")
+        .expect("New Chat form opens");
+    app.press_key("mod+[").expect("close New Chat via mod+[");
+    app.wait_for_gone("Start a conversation", Duration::from_secs(2))
+        .expect("New Chat closes on mod+[");
+
+    // 7. Calendar shortcuts (`mod+3`, `d`, `a`, `mod+n` event editor, `mod+w` close).
+    app.press_key("mod+3").expect("switch to Calendar via mod+3");
+    app.wait_for("Agenda").expect("Calendar renders");
+    app.press_key("mod+n").expect("open New Event via mod+n");
+    app.wait_for("id:calendar-editor-modal")
+        .expect("Calendar event editor opens");
+    app.press_key("mod+w").expect("close Calendar editor via mod+w");
+    app.wait_for_gone("id:calendar-editor-modal", Duration::from_secs(2))
+        .expect("Calendar event editor closes on mod+w");
+
+    // 8. Settings (`mod+,` opens, `mod+w` closes back to previous section).
+    app.press_key("mod+,").expect("open Settings via mod+,");
+    app.wait_for("Appearance & Runtime")
+        .expect("Settings renders");
+    app.press_key("mod+w").expect("close Settings via mod+w");
+    app.wait_for("Agenda")
+        .expect("Settings returns to previous Calendar section on mod+w");
+
+    // Back to Mail via `mod+1`.
+    app.press_key("mod+1").expect("return to Mail via mod+1");
+    app.wait_for("Waiting on you").expect("Mail inbox renders");
+}
+
+#[test]
+fn unified_shortcuts_work_on_macos_and_linux() {
+    run_unified_shortcuts_flow(Os::MacOs);
+    run_unified_shortcuts_flow(Os::Linux);
+}
+
+#[test]
+fn shortcuts_input_focus_guards_do_not_hijack_typing() {
+    let (mut app, _guard) = start_app_with_os(Os::MacOs);
+
+    app.wait_for("Native Shell prototype review & Friday demo")
+        .expect("inbox loads");
+
+    // Open a conversation so a target message exists in both list and reader.
+    app.press("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("open conversation");
+    app.wait_for("id:reader-pane").expect("reader opens");
+
+    // 1. Focus Search via `mod+f` and press single-key + modifier Mail shortcuts while editing.
+    app.press_key("mod+f").expect("focus search via mod+f");
+    app.type_text("id:search-input", "proto")
+        .expect("type query in search input");
+    for key in ["e", "r", "s", "u", "d", "l", "c", "shift+/", "mod+r", "mod+backspace"] {
+        app.press_key(key)
+            .expect("key while search input focused");
+    }
+    assert!(
+        app.screen().layout("id:compose-body").unwrap().is_none(),
+        "typing r/c/mod+r in search must not open Compose"
+    );
+    assert!(
+        app.screen().layout("id:shortcuts-help-modal").unwrap().is_none(),
+        "typing ? in search must not open Shortcuts Help"
+    );
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_some(),
+        "pressing e/mod+backspace in search must not archive or trash the open conversation"
+    );
+
+    // Clear search with Escape, leaving reader open.
+    app.press_key("escape").expect("Escape clears search");
+    app.wait_for("id:mail-list >> Native Shell prototype review & Friday demo")
+        .expect("conversation still intact in inbox after typing in search");
+
+    // 2. Focus Quick Reply: single keys must type normally, `mod+b` formats Markdown,
+    // `mod+shift+o` moves reply to Compose Column, and Escape unfocuses before closing reader.
+    app.wait_for("id:quick-reply-input")
+        .expect("quick reply bar mounts");
+    app.type_text("id:quick-reply-input", "sounds good")
+        .expect("type quick reply");
+    app.press_key("e").expect("e in quick reply types instead of archiving");
+    app.press_key("mod+b").expect("mod+b formats quick reply");
+    let qr_text = app
+        .screen()
+        .input_text("id:quick-reply-input")
+        .expect("read quick reply text")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        qr_text.contains("**"),
+        "mod+b should insert bold Markdown in quick reply, got {qr_text:?}"
+    );
+    assert!(
+        app.screen().layout("id:mail-list >> Native Shell prototype review & Friday demo").unwrap().is_some(),
+        "typing in quick reply must not archive conversation"
+    );
+    // First Escape blurs Quick Reply without closing the reader; second Escape closes reader.
+    app.press_key("escape").expect("first Escape blurs quick reply");
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_some(),
+        "first Escape should blur Quick Reply and keep reader open"
+    );
+    app.press_key("escape").expect("second Escape closes reader");
+    app.wait_for_gone("id:reader-pane", Duration::from_secs(2))
+        .expect("second Escape closes reader");
 }

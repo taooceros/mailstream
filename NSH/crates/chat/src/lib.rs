@@ -17,14 +17,17 @@ mod spaces;
 mod state;
 mod timeline;
 
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
+use mailstream_nsh_core::shortcuts;
 use mailstream_nsh_core::store;
 use mailstream_nsh_core::swipe;
 use crate::media::image_lightbox_overlay;
 use crate::new_chat::{close_new_chat_form, new_chat_island};
 pub use crate::new_chat::open_new_chat_form;
-use crate::spaces::spaces_island;
+pub use crate::spaces::focus_search;
+use crate::spaces::{blur_search, move_space_focus, open_focused_space, spaces_island};
 use crate::state::{chat_state, close_space, close_thread};
 pub use crate::state::open_thread;
 use crate::timeline::{message_sheet_overlay, space_workspace};
@@ -53,6 +56,7 @@ pub fn handle_back() -> bool {
         close_space();
         true
     } else if !cs.space_query.with_untracked(|q| q.is_empty()) {
+        blur_search();
         cs.space_query.set(String::new());
         true
     } else {
@@ -60,14 +64,134 @@ pub fn handle_back() -> bool {
     }
 }
 
+/// Whether Chat currently has an open overlay, thread, new-chat form, or space that `mod+w`
+/// should close instead of closing the application window (reactive).
+pub fn can_close_tracked() -> bool {
+    let cs = chat_state();
+    let st = store::store();
+    cs.lightbox_image.with(Option::is_some)
+        || cs.message_sheet.with(Option::is_some)
+        || cs.reaction_picker_for.with(Option::is_some)
+        || cs.open_thread_id.with(Option::is_some)
+        || st.new_chat_open.get()
+        || st.active_chat.with(Option::is_some)
+}
+
+/// Closes the active Chat overlay, thread, new-chat form, or open space (`mod+w`), matching
+/// `GPUI/src/chat.rs::close_space`.
+pub fn handle_close() -> bool {
+    let cs = chat_state();
+    let st = store::store();
+    if cs.lightbox_image.get_untracked().is_some() {
+        cs.lightbox_image.set(None);
+        true
+    } else if cs.message_sheet.get_untracked().is_some() {
+        cs.message_sheet.set(None);
+        true
+    } else if cs.reaction_picker_for.get_untracked().is_some() {
+        cs.reaction_picker_for.set(None);
+        true
+    } else if cs.open_thread_id.get_untracked().is_some() {
+        close_thread();
+        true
+    } else if st.new_chat_open.get_untracked() {
+        close_new_chat_form();
+        true
+    } else if st.active_chat.get_untracked().is_some() {
+        close_space();
+        true
+    } else {
+        false
+    }
+}
+
+fn chat_list_ready() -> bool {
+    let cs = chat_state();
+    !shortcuts::is_help_open()
+        && cs.lightbox_image.get_untracked().is_none()
+        && cs.message_sheet.get_untracked().is_none()
+        && cs.reaction_picker_for.get_untracked().is_none()
+}
+
 pub fn chat_view() -> View {
     let s = store::store();
     let cs = chat_state();
 
-    // Chat-scoped keyboard shortcuts (active only while the Chat section is mounted).
-    on_key("cmd+n", |_| open_new_chat_form());
-    on_key("cmd+r", |_| store::refresh_chat());
-    on_key("escape", |_| {
+    // Chat-scoped keyboard shortcuts aligned with `GPUI/src/chat.rs` (active only while the Chat
+    // section is mounted).
+    let list_opts = KeyOptions {
+        when: When::NotEditing,
+        ..Default::default()
+    };
+    let nav_opts = KeyOptions {
+        when: When::NotEditing,
+        repeat: true,
+        ..Default::default()
+    };
+    let always_opts = KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key("mod+n", |_| {
+        if !shortcuts::is_help_open() {
+            open_new_chat_form();
+        }
+    });
+    on_key("mod+r", |_| {
+        if !shortcuts::is_help_open() {
+            store::refresh_chat();
+        }
+    });
+    on_key_with("j", nav_opts, |_| {
+        if chat_list_ready() {
+            move_space_focus(1);
+        }
+    });
+    on_key_with("down", nav_opts, |_| {
+        if chat_list_ready() {
+            move_space_focus(1);
+        }
+    });
+    on_key_with("k", nav_opts, |_| {
+        if chat_list_ready() {
+            move_space_focus(-1);
+        }
+    });
+    on_key_with("up", nav_opts, |_| {
+        if chat_list_ready() {
+            move_space_focus(-1);
+        }
+    });
+    on_key_with("enter", list_opts, |_| {
+        if chat_list_ready() {
+            open_focused_space();
+        }
+    });
+    on_key_with("o", list_opts, |_| {
+        if chat_list_ready() {
+            open_focused_space();
+        }
+    });
+    on_key_with("/", list_opts, |_| {
+        if chat_list_ready() {
+            focus_search();
+        }
+    });
+    on_key_with("mod+f", always_opts, |_| {
+        if chat_list_ready() {
+            focus_search();
+        }
+    });
+    on_key_with("mod+[", list_opts, |_| {
+        if !shortcuts::is_help_open() {
+            let _ = handle_back();
+        }
+    });
+    on_key_with("escape", always_opts, |_| {
+        if shortcuts::is_help_open() {
+            shortcuts::close_help();
+            return;
+        }
         let _ = handle_back();
     });
     view()

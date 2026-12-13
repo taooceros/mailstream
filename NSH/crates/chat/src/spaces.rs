@@ -18,9 +18,88 @@ use crate::avatar::chat_avatar;
 use crate::new_chat::open_new_chat_form;
 use crate::state::{chat_state, load_more_spaces, open_space};
 
+fn filtered_space_keys() -> Vec<(String, String)> {
+    let s = store::store();
+    let cs = chat_state();
+    let q = cs.space_query.with_untracked(|v| v.trim().to_lowercase());
+    s.chat_spaces.with_untracked(|opt| {
+        let Some(sp) = opt else {
+            return Vec::new();
+        };
+        sp.spaces
+            .iter()
+            .filter(|item| q.is_empty() || matches_query(item, &q))
+            .map(|item| (item.account.clone(), item.space.clone()))
+            .collect()
+    })
+}
+
+/// Moves keyboard focus through the visible Chat space list (`j`/`k`/`↓`/`↑`).
+pub fn move_space_focus(delta: isize) {
+    let keys = filtered_space_keys();
+    if keys.is_empty() {
+        return;
+    }
+    let cs = chat_state();
+    let s = store::store();
+    let current = cs
+        .focused_space
+        .get_untracked()
+        .filter(|k| keys.contains(k))
+        .or_else(|| s.active_chat.get_untracked().filter(|k| keys.contains(k)));
+    let next_idx = match current.and_then(|cur| keys.iter().position(|k| k == &cur)) {
+        Some(idx) => {
+            let max = (keys.len() - 1) as isize;
+            (idx as isize + delta).clamp(0, max) as usize
+        }
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                keys.len() - 1
+            }
+        }
+    };
+    cs.focused_space.set(Some(keys[next_idx].clone()));
+}
+
+/// Opens the keyboard-focused Chat space (`Enter` / `O`).
+pub fn open_focused_space() {
+    let keys = filtered_space_keys();
+    if keys.is_empty() {
+        return;
+    }
+    let cs = chat_state();
+    let target = cs
+        .focused_space
+        .get_untracked()
+        .filter(|k| keys.contains(k))
+        .or_else(|| keys.first().cloned());
+    if let Some((account, space)) = target {
+        cs.focused_space.set(Some((account.clone(), space.clone())));
+        open_space(account, space);
+    }
+}
+
+/// Focuses the Chat space search field (`/` / `mod+f`).
+pub fn focus_search() {
+    if let Some(r) = chat_state().search_input_ref.get_untracked() {
+        r.focus();
+    }
+}
+
+/// Removes keyboard focus from the Chat space search field.
+pub fn blur_search() {
+    if let Some(r) = chat_state().search_input_ref.get_untracked() {
+        r.blur();
+    }
+}
+
 pub fn spaces_island() -> View {
     let s = store::store();
     let cs = chat_state();
+    let search_handle = element_ref();
+    cs.search_input_ref.set(Some(search_handle));
 
     view()
         .w(move || {
@@ -180,6 +259,7 @@ pub fn spaces_island() -> View {
                         .child(icon(icons::SEARCH, 15.0, Colors::muted()))
                         .child(
                             input()
+                                .element_ref(&search_handle)
                                 .flex_1()
                                 .h(px(28.0))
                                 .bg(transparent_black())
@@ -436,10 +516,12 @@ fn no_chat_accounts_notice() -> View {
 
 fn space_row(sp: ChatSpace, account_dot: Option<AdaptiveColor>) -> View {
     let s = store::store();
+    let cs = chat_state();
     let acc = sp.account.clone();
     let space_id = sp.space.clone();
     let key_check = (acc.clone(), space_id.clone());
     let key_border = key_check.clone();
+    let key_press = key_check.clone();
     let tid = format!("chat-space-{}", sp.space.replace('/', "-"));
 
     let kind_badge = match sp.kind {
@@ -469,19 +551,26 @@ fn space_row(sp: ChatSpace, account_dot: Option<AdaptiveColor>) -> View {
         .bg(move || {
             if s.active_chat.get().as_ref() == Some(&key_check) {
                 Colors::selected_card()
+            } else if cs.focused_space.get().as_ref() == Some(&key_check) {
+                Colors::hover()
             } else {
                 AdaptiveColor::TRANSPARENT
             }
         })
         .border_color(move || {
-            if s.active_chat.get().as_ref() == Some(&key_border) {
+            if s.active_chat.get().as_ref() == Some(&key_border)
+                || cs.focused_space.get().as_ref() == Some(&key_border)
+            {
                 Colors::selected_rim()
             } else {
                 AdaptiveColor::TRANSPARENT
             }
         })
         .hover(|st| st.bg(Colors::half_lifted()))
-        .on_press(move || open_space(acc.clone(), space_id.clone()))
+        .on_press(move || {
+            cs.focused_space.set(Some(key_press.clone()));
+            open_space(acc.clone(), space_id.clone());
+        })
         // Unread dot gutter + avatar, the same leading column as mail rows
         .child(
             view()

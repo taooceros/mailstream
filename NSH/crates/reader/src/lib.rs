@@ -18,15 +18,76 @@ mod blitz;
 pub use blitz::{copy_active_selection, select_all_active_blitz};
 
 use nsh_base::input;
-use nsh_core::prelude::*;
+use nsh_core::keymap::When;
 use nsh_core::platform::Os;
+use nsh_core::prelude::*;
 use nsh_core::web_resource::WebResource;
 use mailstream_nsh_core::design::{
     Colors, adaptive, format_bytes, icon, icon_button, icons, island_shadow, pill_button, tag_chip,
 };
 use mailstream_nsh_core::engine::{self, Address, Attachment, InlineParts, MailWebView, Message, Thread};
+use mailstream_nsh_core::shortcuts;
 use mailstream_nsh_core::store::{self, ReaderRenderer};
 use mailstream_nsh_core::{avatars, invitation, tags};
+
+#[derive(Clone)]
+struct QuickReplyUi {
+    input_ref: Signal<Option<ElementRef>>,
+    selection: Signal<(u32, u32)>,
+}
+
+impl Default for QuickReplyUi {
+    fn default() -> Self {
+        Self {
+            input_ref: signal(None),
+            selection: signal((0, 0)),
+        }
+    }
+}
+
+fn quick_reply_ui() -> QuickReplyUi {
+    global::<QuickReplyUi>().get_untracked()
+}
+
+/// Removes keyboard focus from the inline Quick Reply field if focused.
+/// Returns `true` when Quick Reply was focused so Escape can unfocus it before closing the reader.
+pub fn blur_quick_reply() -> bool {
+    let s = store::store();
+    let was_focused = s.quick_reply_focused.get_untracked();
+    if let Some(r) = quick_reply_ui().input_ref.get_untracked() {
+        r.blur();
+    }
+    s.quick_reply_focused.set(false);
+    was_focused
+}
+
+fn apply_quick_reply_wrap(marker: &str) {
+    let s = store::store();
+    let qr = quick_reply_ui();
+    let current = s.quick_reply.get_untracked();
+    let sel = qr.selection.get_untracked();
+    let (updated, new_sel) = shortcuts::wrap_selection(&current, sel, marker);
+    s.quick_reply.set(updated);
+    qr.selection.set(new_sel);
+    if let Some(r) = qr.input_ref.get_untracked() {
+        r.focus();
+        r.set_selection(new_sel.0, new_sel.1);
+    }
+}
+
+fn apply_quick_reply_link() {
+    let s = store::store();
+    let qr = quick_reply_ui();
+    let current = s.quick_reply.get_untracked();
+    let sel = qr.selection.get_untracked();
+    let (updated, new_sel) = shortcuts::insert_link(&current, sel);
+    s.quick_reply.set(updated);
+    qr.selection.set(new_sel);
+    if let Some(r) = qr.input_ref.get_untracked() {
+        r.focus();
+        r.set_selection(new_sel.0, new_sel.1);
+    }
+}
 
 const ICON_DOWNLOAD: &str = include_str!("../../../../GPUI/assets/icons/download.svg");
 const ICON_HIDE_IMAGE: &str = include_str!("../../../../GPUI/assets/icons/hide_image.svg");
@@ -182,7 +243,7 @@ pub fn reader_island() -> View {
                                 },
                                 if mailstream_nsh_core::layout::is_compact() { 18.0 } else { 16.0 },
                                 Colors::glyph(),
-                                "Close reader",
+                                shortcuts::with_shortcut("Close reader", "mod+w"),
                                 store::close_reader,
                             )
                             .test_id("reader-close")
@@ -194,7 +255,10 @@ pub fn reader_island() -> View {
                                 if is_starred { icons::STAR_FILL } else { icons::STAR },
                                 16.0,
                                 if is_starred { Colors::star() } else { Colors::glyph() },
-                                "Star",
+                                shortcuts::with_shortcut(
+                                    if is_starred { "Unstar" } else { "Star" },
+                                    "s",
+                                ),
                                 with_active_id(store::toggle_star),
                             )
                             .into_element()
@@ -203,7 +267,7 @@ pub fn reader_island() -> View {
                             icons::MARK_UNREAD,
                             16.0,
                             Colors::glyph(),
-                            "Mark unread",
+                            shortcuts::with_shortcut("Mark unread", "u"),
                             move || {
                                 if let Some(id) = store::store()
                                     .active_thread
@@ -299,7 +363,7 @@ pub fn reader_island() -> View {
                                     icons::MOVE_INBOX,
                                     16.0,
                                     Colors::glyph(),
-                                    "Restore to Inbox",
+                                    shortcuts::with_shortcut("Move to Inbox", "mod+shift+i"),
                                     with_active_id(store::restore),
                                 )
                                 .into_element()
@@ -308,7 +372,7 @@ pub fn reader_island() -> View {
                                     icons::ARCHIVE,
                                     16.0,
                                     Colors::glyph(),
-                                    "Archive",
+                                    shortcuts::with_shortcut("Archive", "e"),
                                     with_active_id(store::archive),
                                 )
                                 .into_element()
@@ -318,7 +382,7 @@ pub fn reader_island() -> View {
                             icons::DELETE,
                             16.0,
                             Colors::glyph(),
-                            "Trash",
+                            shortcuts::with_shortcut("Move to Trash", "mod+backspace"),
                             with_active_id(store::trash),
                         )),
                 )
@@ -2076,6 +2140,9 @@ fn render_attachments(msg_id: &str, tiles: Vec<AttachmentTile>) -> View {
 
 fn quick_reply_bar() -> View {
     let s = store::store();
+    let qr = quick_reply_ui();
+    let input_handle = element_ref();
+    qr.input_ref.set(Some(input_handle));
     let has_text = computed(move || s.quick_reply.with(|q| !q.trim().is_empty()));
 
     view()
@@ -2087,8 +2154,25 @@ fn quick_reply_bar() -> View {
         .flex_row()
         .items_center()
         .gap(px(8.0))
+        // Bind ReplyBox send & Markdown formatting shortcuts only while Quick Reply has focus.
+        .child(dynamic(move || {
+            if s.quick_reply_focused.get() {
+                let always = KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                };
+                on_key_with("mod+enter", always, |_| store::send_quick_reply());
+                on_key_with("mod+b", always, |_| apply_quick_reply_wrap("**"));
+                on_key_with("mod+i", always, |_| apply_quick_reply_wrap("*"));
+                on_key_with("mod+k", always, |_| apply_quick_reply_link());
+                on_key_with("mod+shift+x", always, |_| apply_quick_reply_wrap("~~"));
+                on_key_with("mod+e", always, |_| apply_quick_reply_wrap("`"));
+            }
+            None::<View>
+        }))
         .child(
             input()
+                .element_ref(&input_handle)
                 .flex_1()
                 .h(px(34.0))
                 .px(px(11.0))
@@ -2102,7 +2186,12 @@ fn quick_reply_bar() -> View {
                 .placeholder("Quick reply…")
                 .return_key_type(ReturnKeyType::Send)
                 .value(move || s.quick_reply.get())
+                .on_focus(move || s.quick_reply_focused.set(true))
+                .on_blur(move || s.quick_reply_focused.set(false))
                 .on_change(move |v: &str| s.quick_reply.set(v.to_owned()))
+                .on_selection_change(move |sel: &Selection| {
+                    qr.selection.set((sel.start, sel.end));
+                })
                 .on_submit(move |_: &str| store::send_quick_reply())
                 .test_id("quick-reply-input"),
         )
@@ -2111,7 +2200,7 @@ fn quick_reply_bar() -> View {
                 icons::OPEN_IN_NEW,
                 15.0,
                 Colors::glyph(),
-                "Move to Compose Column (⇧⌘O)",
+                shortcuts::with_shortcut("Move to Compose Column", "mod+shift+o"),
                 store::move_quick_reply_to_compose,
             )
             .test_id("quick-reply-move"),

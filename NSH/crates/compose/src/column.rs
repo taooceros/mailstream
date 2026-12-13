@@ -372,31 +372,92 @@ impl DraftTab {
 
     /// Focuses To when empty, otherwise the body editor.
     pub fn focus_first(&self) {
+        let s = store::store();
+        s.quick_reply_focused.set(false);
+        s.search_focused.set(false);
         let to_empty = self.to_chips.with_untracked(|c| c.is_empty())
             && self.to_input.with_untracked(|s| s.trim().is_empty());
         if to_empty {
-            self.to_ref.focus();
+            self.focus_field(FocusField::To);
         } else {
-            self.body_ref.focus();
+            self.focus_field(FocusField::Body);
         }
     }
 
     /// Moves focus to the next field in To -> Cc -> (Bcc) -> Subject -> Body order.
     pub fn focus_next_after(&self, current: FocusField) {
         let show_bcc = self.show_bcc.get_untracked();
-        match current {
-            FocusField::To => self.cc_ref.focus(),
+        let next = match current {
+            FocusField::To => FocusField::Cc,
             FocusField::Cc => {
                 if show_bcc {
-                    self.bcc_ref.focus();
+                    FocusField::Bcc
                 } else {
-                    self.subject_ref.focus();
+                    FocusField::Subject
                 }
             }
-            FocusField::Bcc => self.subject_ref.focus(),
-            FocusField::Subject => self.body_ref.focus(),
-            FocusField::Body | FocusField::None => self.to_ref.focus(),
+            FocusField::Bcc => FocusField::Subject,
+            FocusField::Subject => FocusField::Body,
+            FocusField::Body | FocusField::None => FocusField::To,
+        };
+        self.focus_field(next);
+    }
+
+    /// Moves focus to the previous field in Body -> Subject -> (Bcc) -> Cc -> To order.
+    pub fn focus_prev_before(&self, current: FocusField) {
+        let show_bcc = self.show_bcc.get_untracked();
+        let prev = match current {
+            FocusField::To | FocusField::None => FocusField::Body,
+            FocusField::Cc => FocusField::To,
+            FocusField::Bcc => FocusField::Cc,
+            FocusField::Subject => {
+                if show_bcc {
+                    FocusField::Bcc
+                } else {
+                    FocusField::Cc
+                }
+            }
+            FocusField::Body => FocusField::Subject,
+        };
+        self.focus_field(prev);
+    }
+
+    fn focus_field(&self, field: FocusField) {
+        compose_store().focused_field.set(field);
+        match field {
+            FocusField::To => self.to_ref.focus(),
+            FocusField::Cc => self.cc_ref.focus(),
+            FocusField::Bcc => self.bcc_ref.focus(),
+            FocusField::Subject => self.subject_ref.focus(),
+            FocusField::Body => self.body_ref.focus(),
+            FocusField::None => {}
         }
+    }
+}
+
+/// Moves focus to the next (or previous, when `backwards` is true) field in the active draft.
+pub fn step_focus(backwards: bool) {
+    let cs = compose_store();
+    let Some(tab) = active_tab_untracked() else {
+        return;
+    };
+    if !backwards && accept_highlighted_suggestion() {
+        return;
+    }
+    let current = cs.focused_field.get_untracked();
+    if !backwards {
+        let recipient = match current {
+            FocusField::To => Some(RecipientField::To),
+            FocusField::Cc => Some(RecipientField::Cc),
+            FocusField::Bcc => Some(RecipientField::Bcc),
+            _ => None,
+        };
+        if let Some(rf) = recipient {
+            let _ = commit_recipient_input(&tab, rf);
+        }
+        tab.focus_next_after(current);
+    } else {
+        tab.focus_prev_before(current);
     }
 }
 
@@ -469,6 +530,11 @@ pub fn is_floating() -> bool {
 pub fn is_minimized() -> bool {
     let cs = compose_store();
     !cs.tabs.with(|t| t.is_empty()) && cs.stashed.get()
+}
+
+pub fn is_minimized_untracked() -> bool {
+    let cs = compose_store();
+    !cs.tabs.with_untracked(|t| t.is_empty()) && cs.stashed.get_untracked()
 }
 
 pub fn active_tab() -> Option<DraftTab> {
@@ -1274,6 +1340,40 @@ pub fn apply_format_link() {
     tab.body_selection.set(new_sel);
     tab.body_ref.focus();
     tab.body_ref.set_selection(new_sel.0, new_sel.1);
+}
+
+/// Pastes clipboard plain text directly into the active draft's body (`⌥⇧⌘V` on macOS,
+/// `Ctrl+Shift+V` elsewhere), matching `GPUI/src/compose.rs::PastePlainText`.
+pub fn paste_plain_text() {
+    let Some(tab) = active_tab_untracked() else {
+        return;
+    };
+    if tab.sending.get_untracked() {
+        return;
+    }
+    let draft_id = tab.id;
+    store::spawn_app(async move {
+        let plain = clipboard_text().await;
+        if plain.is_empty() {
+            return;
+        }
+        let Some(t) = compose_store()
+            .tabs
+            .with_untracked(|tabs| tabs.iter().find(|x| x.id == draft_id).cloned())
+        else {
+            return;
+        };
+        if t.sending.get_untracked() {
+            return;
+        }
+        let current = t.body.get_untracked();
+        let sel = t.body_selection.get_untracked();
+        let (updated, new_sel) = format::replace_selection(&current, sel, &plain);
+        t.body.set(updated);
+        t.body_selection.set(new_sel);
+        t.body_ref.focus();
+        t.body_ref.set_selection(new_sel.0, new_sel.1);
+    });
 }
 
 // MARK: - Sending

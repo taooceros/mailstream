@@ -195,7 +195,10 @@ fn header_bar() -> View {
                                 icons::REFRESH,
                                 16.0,
                                 Colors::glyph(),
-                                "Refresh calendars (⌘R)",
+                                mailstream_nsh_core::shortcuts::with_shortcut(
+                                    "Refresh calendars",
+                                    "mod+r",
+                                ),
                                 store::refresh_calendar,
                             )
                             .test_id("calendar-refresh"),

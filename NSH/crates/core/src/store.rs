@@ -432,6 +432,7 @@ pub struct AppStore {
     pub list_error: Signal<Option<String>>,
     pub search_query: Signal<String>,
     pub search_active: Signal<bool>,
+    pub search_focused: Signal<bool>,
     pub search_results: Signal<Vec<Conversation>>,
     pub search_refreshing: Signal<bool>,
     pub search_refresh_stale: Signal<bool>,
@@ -443,6 +444,7 @@ pub struct AppStore {
     pub loading_thread: Signal<bool>,
     pub thread_error: Signal<Option<String>>,
     pub quick_reply: Signal<String>,
+    pub quick_reply_focused: Signal<bool>,
     pub remote_content: Signal<HashMap<String, RemoteContent>>,
     pub remote_loaded: Signal<HashSet<String>>,
     pub remote_blocked_msgs: Signal<HashSet<String>>,
@@ -502,6 +504,7 @@ impl Default for AppStore {
             list_error: signal(None),
             search_query: signal(String::new()),
             search_active: signal(false),
+            search_focused: signal(false),
             search_results: signal(Vec::new()),
             search_refreshing: signal(false),
             search_refresh_stale: signal(false),
@@ -513,6 +516,7 @@ impl Default for AppStore {
             loading_thread: signal(false),
             thread_error: signal(None),
             quick_reply: signal(String::new()),
+            quick_reply_focused: signal(false),
             remote_content: signal(HashMap::new()),
             remote_loaded: signal(HashSet::new()),
             remote_blocked_msgs: signal(HashSet::new()),
@@ -548,6 +552,18 @@ impl Default for AppStore {
 
 pub fn store() -> AppStore {
     global::<AppStore>().get_untracked()
+}
+
+/// Whether a Mail-view inline text input (Search or Quick Reply) currently holds keyboard focus.
+pub fn is_editing_mail_input() -> bool {
+    let s = store();
+    s.search_focused.get_untracked() || s.quick_reply_focused.get_untracked()
+}
+
+/// Reactive version of [`is_editing_mail_input`] for desktop menu validation.
+pub fn is_editing_mail_input_tracked() -> bool {
+    let s = store();
+    s.search_focused.get() || s.quick_reply_focused.get()
 }
 
 /// Spawns an engine/store async task under the root `App` owner so re-rendering or recycling a
@@ -2551,6 +2567,7 @@ pub fn move_quick_reply_to_compose() {
     };
     let body = s.quick_reply.get_untracked();
     s.quick_reply.set(String::new());
+    s.quick_reply_focused.set(false);
     if let Some(h) = COMPOSE_HOOKS.get() {
         (h.open_moved_reply)(&thread, body, false);
     }

@@ -9,6 +9,7 @@ pub mod glass;
 pub mod invitation;
 pub mod layout;
 pub mod notifications;
+pub mod shortcuts;
 pub mod store;
 pub mod swipe;
 pub mod tags;

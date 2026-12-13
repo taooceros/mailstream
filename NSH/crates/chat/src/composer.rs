@@ -6,9 +6,11 @@
 
 use nsh_base::input;
 use nsh_core::file_dialog::OpenDialog;
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use mailstream_nsh_core::design::{Colors, format_bytes, icon, icon_button, icons};
+use mailstream_nsh_core::shortcuts;
 use mailstream_nsh_core::store;
 use crate::state::{
     Surface, add_composer_files, chat_state, file_url_to_path, remove_composer_attachment,
@@ -38,6 +40,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
 
     let dragging = signal(false);
     let composing = signal(false);
+    let focused = signal(false);
     let selection = signal((0u32, 0u32));
     let controlled_sel = signal((0u32, 0u32));
 
@@ -179,6 +182,22 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                 row.into_element()
             })
         }))
+        // Bind Google Chat formatting shortcuts via keymap only while this composer has focus so
+        // `mod+b`/`mod+i`/`mod+shift+x`/`mod+e` work consistently on macOS, Linux, Windows, and
+        // headless tests without colliding with Mail browse or native text fields.
+        .child(dynamic(move || {
+            if focused.get() {
+                let always = KeyOptions {
+                    when: When::Always,
+                    ..Default::default()
+                };
+                on_key_with("mod+b", always, move |_| apply_format("*"));
+                on_key_with("mod+i", always, move |_| apply_format("_"));
+                on_key_with("mod+shift+x", always, move |_| apply_format("~"));
+                on_key_with("mod+e", always, move |_| apply_format("`"));
+            }
+            None::<View>
+        }))
         // Rounded composer surface
         .child(
             view()
@@ -227,26 +246,14 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                                 .return_key_type(ReturnKeyType::Send)
                                 .value(move || draft_sig.get())
                                 .selected_range(move || controlled_sel.get())
+                                .on_focus(move || focused.set(true))
+                                .on_blur(move || focused.set(false))
                                 .on_change(move |v: &str| draft_sig.set(v.to_owned()))
                                 .on_selection_change(move |sel: &Selection| {
                                     selection.set((sel.start, sel.end));
                                 })
                                 .on_composition_change(move |comp: &Composition| {
                                     composing.set(comp.composing);
-                                })
-                                .on_key_down(move |ev: &KeyEvent| {
-                                    let cmd = ev.modifiers.cmd || ev.modifiers.ctrl;
-                                    if !cmd {
-                                        return;
-                                    }
-                                    let key = ev.key.to_ascii_lowercase();
-                                    match (key.as_str(), ev.modifiers.shift) {
-                                        ("b", false) => apply_format("*"),
-                                        ("i", false) => apply_format("_"),
-                                        ("e", false) => apply_format("`"),
-                                        ("x", true) => apply_format("~"),
-                                        _ => {}
-                                    }
                                 })
                                 .on_submit(move |_: &str| {
                                     if !composing.get_untracked() {
@@ -289,7 +296,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                                 .into_element()
                         })),
                 )
-                // Quiet formatting micro-bar (`⌘B`, `⌘I`, `⌘⇧X`, `⌘E`)
+                // Quiet formatting micro-bar (`⌘B`/`Ctrl+B`, `⌘I`, `⇧⌘X`, `⌘E`)
                 .child(
                     view()
                         .pl(px(36.0))
@@ -299,7 +306,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                         .child(fmt_button(
                             format!("{fmt_prefix}-bold"),
                             "B",
-                            "Bold (⌘B)",
+                            shortcuts::with_shortcut("Bold", "mod+b"),
                             true,
                             false,
                             move || apply_format("*"),
@@ -307,7 +314,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                         .child(fmt_button(
                             format!("{fmt_prefix}-italic"),
                             "I",
-                            "Italic (⌘I)",
+                            shortcuts::with_shortcut("Italic", "mod+i"),
                             false,
                             true,
                             move || apply_format("_"),
@@ -315,7 +322,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                         .child(fmt_button(
                             format!("{fmt_prefix}-strike"),
                             "S",
-                            "Strikethrough (⌘⇧X)",
+                            shortcuts::with_shortcut("Strikethrough", "mod+shift+x"),
                             false,
                             false,
                             move || apply_format("~"),
@@ -323,7 +330,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
                         .child(fmt_button(
                             format!("{fmt_prefix}-code"),
                             "</>",
-                            "Inline code (⌘E)",
+                            shortcuts::with_shortcut("Inline code", "mod+e"),
                             false,
                             false,
                             move || apply_format("`"),
@@ -335,7 +342,7 @@ pub fn chat_composer(surface: Surface, placeholder: String) -> View {
 fn fmt_button(
     tid: String,
     label: &'static str,
-    tip: &'static str,
+    tip: String,
     bold: bool,
     italic: bool,
     on_press: impl Fn() + 'static,

@@ -1,38 +1,39 @@
 //! Native macOS (and desktop) application menu bar wired via NSH's `set_application_menu`,
 //! aligned with `GPUI/src/lib.rs::menus()` and extended with `Mailbox` navigation.
 //!
-//! Menu structure:
+//! Menu structure (unified with `GPUI/src/lib.rs::menus()` and AppKit `AppDelegate.swift`):
 //! - **Mailstream**: About, Settings… (`⌘,`), Hide / Hide Others / Show All, Quit (`⌘Q`)
-//! - **File**: New Message (`⌘N`), New Chat (`⇧⌘N`), Close Draft / Close Window (`⌘W`)
+//! - **File**: New Message (`⌘N`), New Chat (`⌥⌘N`), Close Draft / Conversation / Window (`⌘W`)
 //! - **Edit**: Undo, Redo, Cut, Copy, Paste, Select All, Find… (`⌘F`)
-//! - **View**: Show/Hide Sidebar (`⌘\`), Back (`⌘[`), Mail (`⌘1`), Chat (`⌘2`), Calendar (`⌘3`),
-//!   Settings (`⌘4`), Show Frame Rate (`⇧⌘P`), Full Screen
-//! - **Mailbox**: Get New Mail (`⌘R`), Re-tag All Mail (`⇧⌘T`), Inbox / Starred / Drafts / Sent /
+//! - **View**: Show/Hide Sidebar (`⌃⌘S` on macOS, `Ctrl+\` elsewhere), Back (`⌘[`), Mail (`⌘1`),
+//!   Chat (`⌘2`), Calendar (`⌘3`), Settings (`⌘4`), Show Frame Rate (`⌥⌘P`), Full Screen
+//! - **Mailbox**: Get New Mail (`⇧⌘N`), Re-tag All Mail (`⇧⌘T`), Inbox / Starred / Drafts / Sent /
 //!   Archive / Trash
-//! - **Message**: Reply (`⇧⌘R`), Reply All (`⌥⌘R`), Forward (`⇧⌘F`), Mark as Read/Unread (`⇧⌘U`),
-//!   Star/Unstar (`⇧⌘L`), Waiting on You (`⇧⌘D`), Tag… (`⇧⌘G`), Archive (`⇧⌘E`), Move to Inbox
-//!   (`⇧⌘I`), Move to Trash (`⌘⌫`)
+//! - **Message**: Reply (`⌘R`), Reply All (`⇧⌘R`), Forward (`⇧⌘F`), Mark as Read/Unread (`⇧⌘U`),
+//!   Star/Unstar (`⇧⌘L`), Waiting on You (`⇧⌘D`), Tag… (`⇧⌘G`), Archive (`⌃⌘A` on macOS,
+//!   `Ctrl+Shift+E` elsewhere), Move to Inbox (`⇧⌘I`), Move to Trash (`⌘⌫`)
 //! - **Window**: Minimize, Zoom, Close
+//! - **Help**: Keyboard Shortcuts (`⌘/` / `?`)
 //!
-//! Only modifier-keyed shortcuts are assigned to native `NSMenuItem`s so single-letter Gmail
-//! shortcuts (`e`, `r`, `s`, `u`, `d`, `l`, `c`, `/`) continue to run via `When::NotEditing`
-//! keymaps without ever hijacking text fields or WebViews.
+//! Only modifier-keyed shortcuts are assigned to native menu items, and `Message` items carry
+//! `When::NotEditing` plus reactive text-focus guards so single-letter Gmail shortcuts and
+//! editing shortcuts (`⌘⌫`, `⌘A`, `⌘Z`) never hijack focused text fields or WebViews.
 
 use nsh_core::desktop::MenuRole;
 use nsh_core::element::desktop::{MenuItem, set_application_menu};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use crate::engine::MailboxRole;
 use crate::store::{self, MailboxTarget, ReplyMode, Section};
-use crate::swipe::{self, COMPACT_WIDTH};
-use crate::ui::{compose, list, tags};
+use crate::ui::{self, calendar, chat, compose, list, shortcuts};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MenuState {
     section: Section,
     sidebar_open: bool,
     fps_on: bool,
-    compose_open: bool,
+    close_label: Option<&'static str>,
     has_message: bool,
     can_go_back: bool,
     read_label: &'static str,
@@ -57,45 +58,64 @@ pub fn install() {
             let selected_id = s.selected_id.get();
             let open_bundle = s.open_bundle.get();
             let search_active = s.search_active.get();
-            let compose_open = compose::is_open();
+            let compose_active = compose::is_open() && !compose::is_minimized();
+            let editing_input = store::is_editing_mail_input_tracked();
+            let help_open = shortcuts::is_help_open_tracked();
+            let close_label = ui::in_app_close_label_tracked();
 
             let in_mail = section == Section::Mail;
-            let has_message = in_mail && selected_id.is_some();
-            let can_go_back =
-                in_mail && (selected_id.is_some() || open_bundle.is_some() || search_active);
+            let targets = if in_mail {
+                list::action_target_ids_tracked()
+            } else {
+                Vec::new()
+            };
+            let has_message =
+                in_mail && !compose_active && !editing_input && !help_open && !targets.is_empty();
+            let can_go_back = help_open
+                || match section {
+                    Section::Mail => {
+                        selected_id.is_some() || open_bundle.is_some() || search_active
+                    }
+                    Section::Chat => chat::can_close_tracked(),
+                    Section::Calendar => calendar::can_close_tracked(),
+                    Section::Settings => true,
+                };
 
-            let selected_conv = selected_id
-                .as_deref()
-                .and_then(store::find_conversation);
-            let read_label = match selected_conv.as_ref() {
-                Some(c) if c.unread => "Mark as Read",
-                Some(_) => "Mark as Unread",
-                None => "Mark as Read/Unread",
+            let target_convs: Vec<_> = targets
+                .iter()
+                .filter_map(|id| store::find_conversation(id))
+                .collect();
+            let read_label = if target_convs.is_empty() {
+                "Mark as Read/Unread"
+            } else if target_convs.iter().any(|c| c.unread) {
+                "Mark as Read"
+            } else {
+                "Mark as Unread"
             };
-            let star_label = match selected_conv.as_ref() {
-                Some(c) if c.starred => "Unstar",
-                Some(_) => "Star",
-                None => "Star/Unstar",
+            let star_label = if target_convs.is_empty() {
+                "Star/Unstar"
+            } else if target_convs.iter().all(|c| c.starred) {
+                "Unstar"
+            } else {
+                "Star"
             };
-            let waiting_label = match selected_conv.as_ref() {
-                Some(c) if c.waiting => "Resolve Waiting on You",
-                _ => "Waiting on You",
+            let waiting_label = if target_convs.iter().any(|c| c.waiting) {
+                "Resolve Waiting on You"
+            } else {
+                "Waiting on You"
             };
-            let can_waiting = selected_conv
-                .as_ref()
-                .is_none_or(|c| c.waiting || c.can_mark_waiting());
-            let can_archive = selected_conv
-                .as_ref()
-                .is_none_or(|c| c.can_archive());
-            let can_restore = selected_conv
-                .as_ref()
-                .is_some_and(|c| c.can_restore());
+            let can_waiting = target_convs.is_empty()
+                || target_convs
+                    .iter()
+                    .any(|c| c.waiting || c.can_mark_waiting());
+            let can_archive = target_convs.is_empty() || target_convs.iter().any(|c| c.can_archive());
+            let can_restore = target_convs.iter().any(|c| c.can_restore());
 
             MenuState {
                 section,
                 sidebar_open,
                 fps_on,
-                compose_open,
+                close_label,
                 has_message,
                 can_go_back,
                 read_label,
@@ -112,7 +132,7 @@ pub fn install() {
                 section,
                 sidebar_open,
                 fps_on,
-                compose_open,
+                close_label,
                 has_message,
                 can_go_back,
                 read_label,
@@ -122,6 +142,9 @@ pub fn install() {
                 can_archive,
                 can_restore,
             } = menu_state.get();
+
+            let sidebar_key = shortcuts::sidebar_menu_shortcut();
+            let archive_key = shortcuts::archive_menu_shortcut();
 
             let menus = vec![
                 // 1. Mailstream (App menu)
@@ -149,16 +172,18 @@ pub fn install() {
                             .shortcut("mod+n")
                             .on_select(store::open_compose_new),
                         MenuItem::new("New Chat")
-                            .shortcut("mod+shift+n")
+                            .shortcut("mod+alt+n")
                             .on_select(|| {
                                 store::select_section(Section::Chat);
                                 store::open_new_chat_picker();
                             }),
                         MenuItem::separator(),
-                        if compose_open {
-                            MenuItem::new("Close Draft")
+                        if let Some(label) = close_label {
+                            MenuItem::new(label)
                                 .shortcut("mod+w")
-                                .on_select(compose::request_close_active)
+                                .on_select(|| {
+                                    let _ = ui::handle_close_in_app();
+                                })
                         } else {
                             MenuItem::role(MenuRole::Close).label("Close Window")
                         },
@@ -178,10 +203,7 @@ pub fn install() {
                         MenuItem::separator(),
                         MenuItem::new("Find…")
                             .shortcut("mod+f")
-                            .on_select(|| {
-                                store::select_section(Section::Mail);
-                                list::focus_search();
-                            }),
+                            .on_select(ui::focus_active_search),
                     ],
                 ),
                 // 4. View
@@ -193,21 +215,14 @@ pub fn install() {
                         } else {
                             "Show Sidebar"
                         })
-                        .shortcut("mod+\\")
+                        .shortcut(sidebar_key)
                         .checked(sidebar_open)
-                        .on_select(|| {
-                            let compact =
-                                window().width.0 > 0.0 && window().width.0 < COMPACT_WIDTH;
-                            if compact {
-                                swipe::toggle_compact_drawer();
-                            } else {
-                                store::store().sidebar_open.update(|v| *v = !*v);
-                            }
-                        }),
+                        .on_select(ui::toggle_sidebar),
                         MenuItem::new("Back")
                             .shortcut("mod+[")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!can_go_back)
-                            .on_select(go_back),
+                            .on_select(ui::go_back),
                         MenuItem::separator(),
                         MenuItem::new("Mail")
                             .shortcut("mod+1")
@@ -227,7 +242,7 @@ pub fn install() {
                             .on_select(|| store::select_section(Section::Settings)),
                         MenuItem::separator(),
                         MenuItem::new("Show Frame Rate")
-                            .shortcut("mod+shift+p")
+                            .shortcut("mod+alt+p")
                             .checked(fps_on)
                             .on_select(store::toggle_fps),
                         MenuItem::separator(),
@@ -239,8 +254,8 @@ pub fn install() {
                     "Mailbox",
                     [
                         MenuItem::new("Get New Mail")
-                            .shortcut("mod+r")
-                            .on_select(store::refresh_all),
+                            .shortcut("mod+shift+n")
+                            .on_select(ui::refresh_active_section),
                         MenuItem::new("Re-tag All Mail")
                             .shortcut("mod+shift+t")
                             .on_select(store::retag_all),
@@ -258,47 +273,97 @@ pub fn install() {
                     "Message",
                     [
                         MenuItem::new("Reply")
-                            .shortcut("mod+shift+r")
+                            .shortcut("mod+r")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(|| reply_active(ReplyMode::Reply)),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::reply_active(ReplyMode::Reply);
+                                }
+                            }),
                         MenuItem::new("Reply All")
-                            .shortcut("mod+alt+r")
+                            .shortcut("mod+shift+r")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(|| reply_active(ReplyMode::ReplyAll)),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::reply_active(ReplyMode::ReplyAll);
+                                }
+                            }),
                         MenuItem::new("Forward")
                             .shortcut("mod+shift+f")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(|| reply_active(ReplyMode::Forward)),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::reply_active(ReplyMode::Forward);
+                                }
+                            }),
                         MenuItem::separator(),
                         MenuItem::new(read_label)
                             .shortcut("mod+shift+u")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(toggle_read_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::toggle_read_active();
+                                }
+                            }),
                         MenuItem::new(star_label)
                             .shortcut("mod+shift+l")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(toggle_star_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::toggle_star_active();
+                                }
+                            }),
                         MenuItem::new(waiting_label)
                             .shortcut("mod+shift+d")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message || !can_waiting)
-                            .on_select(toggle_waiting_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::toggle_waiting_active();
+                                }
+                            }),
                         MenuItem::new("Tag…")
                             .shortcut("mod+shift+g")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(tag_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::tag_active();
+                                }
+                            }),
                         MenuItem::separator(),
                         MenuItem::new("Archive")
-                            .shortcut("mod+shift+e")
+                            .shortcut(archive_key)
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message || !can_archive)
-                            .on_select(archive_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::archive_active();
+                                }
+                            }),
                         MenuItem::new("Move to Inbox")
                             .shortcut("mod+shift+i")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message || !can_restore)
-                            .on_select(restore_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::restore_active();
+                                }
+                            }),
                         MenuItem::new("Move to Trash")
                             .shortcut("mod+backspace")
+                            .shortcut_when(When::NotEditing)
                             .disabled(!has_message)
-                            .on_select(trash_active),
+                            .on_select(|| {
+                                if ui::mail_browse_ready() {
+                                    ui::trash_active();
+                                }
+                            }),
                     ],
                 ),
                 // 7. Window
@@ -311,6 +376,13 @@ pub fn install() {
                         MenuItem::role(MenuRole::Close),
                     ],
                 ),
+                // 8. Help
+                MenuItem::submenu(
+                    "Help",
+                    [MenuItem::new("Keyboard Shortcuts")
+                        .shortcut("mod+/")
+                        .on_select(shortcuts::toggle_help)],
+                ),
             ];
 
             set_application_menu(Some(menus));
@@ -322,101 +394,4 @@ fn mailbox_item(label: &'static str, role: MailboxRole, shortcut: &'static str) 
     MenuItem::new(label)
         .shortcut(shortcut)
         .on_select(move || store::select_mailbox(MailboxTarget::Unified(role)))
-}
-
-fn go_back() {
-    let st = store::store();
-    if st.selected_id.get_untracked().is_some() {
-        store::close_reader();
-    } else if st.open_bundle.get_untracked().is_some() {
-        store::close_bundle();
-    } else if st.search_active.get_untracked() || !st.search_query.get_untracked().is_empty() {
-        list::blur_search();
-        store::clear_search();
-    }
-}
-
-fn reply_active(mode: ReplyMode) {
-    if let Some(id) = list::action_target_ids().into_iter().next() {
-        store::open_compose_for_conversation(id, mode);
-    }
-}
-
-fn toggle_read_active() {
-    let ids = list::action_target_ids();
-    if ids.is_empty() {
-        return;
-    }
-    let any_unread = ids
-        .iter()
-        .filter_map(|id| store::find_conversation(id))
-        .any(|c| c.unread);
-    store::set_read_many(ids, any_unread);
-}
-
-fn toggle_star_active() {
-    let ids = list::action_target_ids();
-    if ids.is_empty() {
-        return;
-    }
-    let all_starred = ids
-        .iter()
-        .filter_map(|id| store::find_conversation(id))
-        .all(|c| c.starred);
-    store::set_starred_many(ids, !all_starred);
-}
-
-fn toggle_waiting_active() {
-    let ids: Vec<String> = list::action_target_ids()
-        .into_iter()
-        .filter(|id| {
-            store::find_conversation(id).is_some_and(|c| c.waiting || c.can_mark_waiting())
-        })
-        .collect();
-    if ids.is_empty() {
-        return;
-    }
-    let any_waiting = ids
-        .iter()
-        .filter_map(|id| store::find_conversation(id))
-        .any(|c| c.waiting);
-    let target_ids: Vec<String> = if any_waiting {
-        ids.into_iter()
-            .filter(|id| store::find_conversation(id).is_some_and(|c| c.waiting))
-            .collect()
-    } else {
-        ids
-    };
-    store::set_waiting_many(target_ids, !any_waiting);
-}
-
-fn tag_active() {
-    let ids = list::action_target_ids();
-    if !ids.is_empty() {
-        tags::open_for(ids, None);
-    }
-}
-
-fn archive_active() {
-    let ids = list::action_target_ids();
-    if !ids.is_empty() {
-        list::clear_selection();
-        store::archive_many(ids);
-    }
-}
-
-fn restore_active() {
-    let ids = list::action_target_ids();
-    if !ids.is_empty() {
-        list::clear_selection();
-        store::restore_many(ids);
-    }
-}
-
-fn trash_active() {
-    let ids = list::action_target_ids();
-    if !ids.is_empty() {
-        list::clear_selection();
-        store::trash_many(ids);
-    }
 }

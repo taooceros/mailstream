@@ -505,7 +505,22 @@ pub fn action_target_ids() -> Vec<String> {
     candidate.into_iter().collect()
 }
 
-/// Focuses the mail list search input (`/` shortcut).
+/// Reactive version of [`action_target_ids`] for desktop menu item enablement and labels.
+pub fn action_target_ids_tracked() -> Vec<String> {
+    let picked = selected_ids_tracked();
+    if !picked.is_empty() {
+        return picked;
+    }
+    let s = store::store();
+    let candidate = s
+        .focused_id
+        .get()
+        .filter(|id| !is_bundle_key(id) && store::find_conversation(id).is_some())
+        .or_else(|| s.selected_id.get());
+    candidate.into_iter().collect()
+}
+
+/// Focuses the mail list search input (`/` or `mod+f` shortcut).
 pub fn focus_search() {
     if let Some(r) = ui_state().search_input_ref.get_untracked() {
         r.focus();
@@ -517,6 +532,7 @@ pub fn blur_search() {
     if let Some(r) = ui_state().search_input_ref.get_untracked() {
         r.blur();
     }
+    store::store().search_focused.set(false);
 }
 
 /// Computes the clamped mail list width in split mode given available `mail_width` beside sidebar.
@@ -1312,6 +1328,8 @@ fn search_bar() -> View {
                         .placeholder("Search mail…")
                         .return_key_type(ReturnKeyType::Search)
                         .value(move || s.search_query.get())
+                        .on_focus(move || s.search_focused.set(true))
+                        .on_blur(move || s.search_focused.set(false))
                         .on_change(move |v: &str| store::run_search(v.to_owned()))
                         .on_submit(move |v: &str| store::run_search(v.to_owned()))
                         .test_id("search-input"),
