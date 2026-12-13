@@ -2237,3 +2237,170 @@ fn active_search_refreshes_after_engine_conversation_events() {
     app.wait_for("Native Shell prototype review & Friday demo")
         .expect("Event::Conversations must refresh active search results after Undo");
 }
+
+#[test]
+fn resolve_waiting_on_you_top_level_on_android_and_desktop() {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_seed();
+
+    // 1. Android phone viewport (390×844): one-tap Resolve directly on Waiting-on-you row,
+    //    top-level Reader toolbar, clickable Reader waiting pill, and Tag sheet — zero submenus.
+    {
+        let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
+        cfg.viewport = Size {
+            width: px(390.0),
+            height: px(844.0),
+        };
+        cfg.environment.os = Os::Android;
+        #[cfg(target_os = "macos")]
+        let mut app = Headless::start_with_text_engine(
+            cfg,
+            nsh_platform_macos::CoreTextEngine::default,
+        )
+        .expect("android phone headless app starts");
+        #[cfg(not(target_os = "macos"))]
+        let mut app = Headless::start(cfg).expect("android phone headless app starts");
+
+        app.wait_for("Waiting on you").expect("Android inbox loads Waiting on you");
+        app.wait_for("Native Shell prototype review & Friday demo")
+            .expect("Waiting conversation renders");
+
+        // Direct Level-1 Resolve pill on the Waiting-on-you row itself (no hover / long-press / submenu)
+        let resolve_btn = app
+            .screen()
+            .layout("id:row-resolve-sam@example.com|m-design-1@nsh.example")
+            .expect("query row-resolve button")
+            .expect("Waiting-on-you row renders inline Resolve button on Android");
+        assert!(
+            resolve_btn.bounds.origin.x.0 + resolve_btn.bounds.size.width.0 <= 390.0,
+            "row Resolve button fits inside 390px phone viewport: {:?}",
+            resolve_btn.bounds
+        );
+        app.press("id:row-resolve-sam@example.com|m-design-1@nsh.example")
+            .expect("tap inline Resolve button on Android Waiting-on-you row");
+        app.wait_for("Resolved Waiting on you")
+            .expect("inline row Resolve shows confirmation toast");
+        assert!(
+            app.screen().layout("id:reader-pane").unwrap().is_none(),
+            "tapping inline row Resolve must not open the reader"
+        );
+
+        // Undo restores the Waiting-on-you item so we can verify Reader & Tag sheet flows too
+        app.wait_for("Undo").expect("Resolve toast offers Undo");
+        app.press("Undo").expect("undo inline Resolve");
+        app.wait_for("id:row-resolve-sam@example.com|m-design-1@nsh.example")
+            .expect("Undo restores Waiting-on-you row and inline Resolve button");
+        app.press("Native Shell prototype review & Friday demo")
+            .expect("open waiting conversation in Android Reader");
+        app.wait_for("id:reader-resolve-button")
+            .expect("Reader top-level toolbar shows Resolve button");
+        app.wait_for("id:reader-waiting-pill")
+            .expect("Reader header shows clickable Waiting on you · Resolve pill");
+
+        let tb_btn = app
+            .screen()
+            .layout("id:reader-resolve-button")
+            .unwrap()
+            .expect("reader-resolve-button layout");
+        assert!(
+            tb_btn.bounds.origin.x.0 + tb_btn.bounds.size.width.0 <= 390.0,
+            "reader toolbar Resolve button fits inside 390px viewport: {:?}",
+            tb_btn.bounds
+        );
+
+        // Tap clickable Waiting-on-you pill -> immediately resolves & updates toolbar live
+        app.press("id:reader-waiting-pill")
+            .expect("tap Waiting on you · Resolve pill in Reader");
+        app.wait_for_gone("id:reader-waiting-pill", Duration::from_secs(2))
+            .expect("Waiting on you pill disappears immediately on resolve");
+        app.wait_for("id:reader-waiting-button")
+            .expect("toolbar switches live to Mark as Waiting on you button");
+
+        // Mark back as Waiting on you from toolbar -> both Resolve controls reappear live
+        app.press("id:reader-waiting-button")
+            .expect("re-mark Waiting on you from Reader toolbar");
+        app.wait_for("id:reader-resolve-button")
+            .expect("toolbar switches live back to Resolve button");
+        app.wait_for("id:reader-waiting-pill")
+            .expect("Waiting on you pill reappears live");
+
+        // Resolve directly from Reader top-level toolbar button
+        app.press("id:reader-resolve-button")
+            .expect("tap Resolve button in Reader top-level toolbar");
+        app.wait_for_gone("id:reader-waiting-pill", Duration::from_secs(2))
+            .expect("toolbar Resolve clears Waiting on you live");
+        app.wait_for("id:reader-waiting-button")
+            .expect("toolbar updates to Mark as Waiting on you after resolve");
+
+        // Tag sheet also exposes top-level Mark / Resolve Waiting on you
+        app.press("id:reader-tag-button")
+            .expect("open Tag sheet from Reader");
+        app.wait_for("id:tag-waiting-toggle")
+            .expect("Tag sheet shows top-level Waiting on you toggle");
+        app.press("id:tag-waiting-toggle")
+            .expect("mark Waiting on you from Tag sheet");
+        app.wait_for("Resolve Waiting on you")
+            .expect("Tag sheet toggle switches to Resolve Waiting on you");
+        app.press("id:tag-waiting-toggle")
+            .expect("resolve Waiting on you from Tag sheet");
+        app.wait_for_gone("id:reader-waiting-pill", Duration::from_secs(2))
+            .expect("Tag sheet Resolve clears Waiting on you");
+
+        // Restore seeded waiting state via Undo so subsequent tests see clean fixture
+        app.press("Undo").expect("restore seeded waiting state");
+        app.wait_for("id:reader-waiting-pill")
+            .expect("Undo restores waiting state");
+    }
+
+    // 2. Desktop (1240×800): top-level context menu puts Resolve Waiting on You first,
+    //    and row inline Resolve pill works in one click without hover or opening the reader.
+    {
+        let mut cfg = EngineConfig::new(Root::of::<mailstream_nsh::App>());
+        cfg.viewport = Size {
+            width: px(1240.0),
+            height: px(800.0),
+        };
+        cfg.environment.os = Os::MacOs;
+        #[cfg(target_os = "macos")]
+        let mut app = Headless::start_with_text_engine(
+            cfg,
+            nsh_platform_macos::CoreTextEngine::default,
+        )
+        .expect("desktop headless app starts");
+        #[cfg(not(target_os = "macos"))]
+        let mut app = Headless::start(cfg).expect("desktop headless app starts");
+
+        app.wait_for("Waiting on you").expect("desktop inbox loads");
+        app.right_click("id:mail-list >> Q4 Desktop & Mobile Roadmap Sign-off")
+            .expect("right-click Waiting-on-you row");
+        let entries = app.menu().expect("context menu opens");
+        assert_eq!(
+            entries.first().map(|e| e.label.as_str()),
+            Some("Resolve Waiting on You"),
+            "Resolve Waiting on You must be the first top-level context menu item: {:?}",
+            entries.iter().map(|e| &e.label).collect::<Vec<_>>()
+        );
+        app.choose_menu_item("Resolve Waiting on You")
+            .expect("resolve Waiting on you from top-level context menu");
+        app.wait_for("Resolved Waiting on you")
+            .expect("context menu Resolve confirms via toast");
+
+        // Click inline Resolve button directly on the remaining desktop Waiting-on-you row
+        // (no hover or secondary menu required)
+        app.press("id:mail-list >> label:Resolve Waiting on you")
+            .expect("click inline Resolve button on desktop row");
+        app.wait_for_gone("Waiting on you", Duration::from_secs(2))
+            .expect("resolving the last Waiting-on-you row clears the Waiting on you section");
+        assert!(
+            app.screen().layout("id:reader-pane").unwrap().is_none(),
+            "clicking desktop inline Resolve must not open the reader"
+        );
+
+        // Restore both seeded waiting items via Undo
+        app.press("Undo").expect("restore second waiting item");
+        app.wait_for("Waiting on you").expect("Waiting on you restored");
+        app.press_key("mod+z").expect("restore first waiting item");
+    }
+
+    drop(guard);
+}

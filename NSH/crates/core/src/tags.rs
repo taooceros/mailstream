@@ -342,11 +342,11 @@ pub fn tag_editor_overlay() -> impl IntoElement {
         };
 
         let ids_title = ids.clone();
+        let ids_wait = ids.clone();
         let ids_cats = ids.clone();
         let ids_held = ids.clone();
         let ids_submit = ids.clone();
         let ids_offers = ids;
-
         Some(
             view()
                 .absolute()
@@ -405,6 +405,88 @@ pub fn tag_editor_overlay() -> impl IntoElement {
                                     close,
                                 )),
                         )
+                        // Top-level Waiting on you resolve/mark toggle
+                        .child(dynamic(move || {
+                            let targets = tag_targets(&ids_wait);
+                            let any_waiting = targets.iter().any(|c| c.waiting);
+                            let wait_ids: Vec<String> = if any_waiting {
+                                targets
+                                    .iter()
+                                    .filter(|c| c.waiting)
+                                    .map(|c| c.id.clone())
+                                    .collect()
+                            } else {
+                                targets
+                                    .iter()
+                                    .filter(|c| c.can_mark_waiting())
+                                    .map(|c| c.id.clone())
+                                    .collect()
+                            };
+                            if wait_ids.is_empty() {
+                                return None;
+                            }
+                            Some(
+                                view()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor(Cursor::Pointer)
+                                    .test_id("tag-waiting-toggle")
+                                    .label(if any_waiting {
+                                        "Resolve Waiting on you"
+                                    } else {
+                                        "Mark as Waiting on you"
+                                    })
+                                    .role(AccessibilityRole::Button)
+                                    .bg(if any_waiting {
+                                        Colors::waiting_fill()
+                                    } else {
+                                        Colors::background()
+                                    })
+                                    .border_color(if any_waiting {
+                                        Colors::waiting()
+                                    } else {
+                                        Colors::border()
+                                    })
+                                    .hover(|st| st.bg(Colors::hover()))
+                                    .active(|st| st.bg(Colors::pressed()))
+                                    .on_press(move || {
+                                        store::set_waiting_many(wait_ids.clone(), !any_waiting);
+                                    })
+                                    .child(icon(
+                                        if any_waiting {
+                                            icons::CHECK_CIRCLE
+                                        } else {
+                                            icons::SCHEDULE
+                                        },
+                                        16.0,
+                                        if any_waiting {
+                                            Colors::on_waiting_fill()
+                                        } else {
+                                            Colors::glyph()
+                                        },
+                                    ))
+                                    .child(
+                                        text(if any_waiting {
+                                            "Resolve Waiting on you"
+                                        } else {
+                                            "Mark as Waiting on you"
+                                        })
+                                        .flex_1()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if any_waiting {
+                                            Colors::on_waiting_fill()
+                                        } else {
+                                            Colors::text()
+                                        }),
+                                    ),
+                            )
+                        }))
                         // Category picker (reactive to target categories without unmounting input)
                         .child(
                             view()

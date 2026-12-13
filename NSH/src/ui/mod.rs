@@ -241,7 +241,8 @@ pub fn shell() -> impl IntoElement {
             let ids: Vec<String> = list::action_target_ids()
                 .into_iter()
                 .filter(|id| {
-                    store::find_conversation(id).is_some_and(|c| c.can_mark_waiting())
+                    store::find_conversation(id)
+                        .is_some_and(|c| c.waiting || c.can_mark_waiting())
                 })
                 .collect();
             if !ids.is_empty() {
@@ -249,7 +250,14 @@ pub fn shell() -> impl IntoElement {
                     .iter()
                     .filter_map(|id| store::find_conversation(id))
                     .any(|c| c.waiting);
-                store::set_waiting_many(ids, !any_waiting);
+                let target_ids: Vec<String> = if any_waiting {
+                    ids.into_iter()
+                        .filter(|id| store::find_conversation(id).is_some_and(|c| c.waiting))
+                        .collect()
+                } else {
+                    ids
+                };
+                store::set_waiting_many(target_ids, !any_waiting);
             }
         }
     });

@@ -772,15 +772,20 @@ fn selection_bar() -> View {
     let count = picked.len();
     let any_unread = picked.iter().any(|c| c.unread);
     let all_starred = !picked.is_empty() && picked.iter().all(|c| c.starred);
-    let waitable: Vec<String> = picked
-        .iter()
-        .filter(|c| c.can_mark_waiting())
-        .map(|c| c.id.clone())
-        .collect();
-    let any_waiting = picked
-        .iter()
-        .filter(|c| c.can_mark_waiting())
-        .any(|c| c.waiting);
+    let any_waiting = picked.iter().any(|c| c.waiting);
+    let waitable: Vec<String> = if any_waiting {
+        picked
+            .iter()
+            .filter(|c| c.waiting)
+            .map(|c| c.id.clone())
+            .collect()
+    } else {
+        picked
+            .iter()
+            .filter(|c| c.can_mark_waiting())
+            .map(|c| c.id.clone())
+            .collect()
+    };
     let archivable: Vec<String> = picked
         .iter()
         .filter(|c| c.can_archive())
@@ -894,7 +899,7 @@ fn selection_bar() -> View {
                             Colors::glyph()
                         },
                         if any_waiting {
-                            "Resolve"
+                            "Resolve Waiting on you"
                         } else {
                             "Mark as Waiting on You"
                         },
@@ -1812,15 +1817,45 @@ fn recycled_conversation_row(
                                     }),
                                 )
                                 .child(
-                                    icon(icons::REPLY, 13.0, Colors::waiting()).state_inline_style(
-                                        move || {
+                                    view()
+                                        .h(px(19.0))
+                                        .px(px(6.5))
+                                        .rounded_full()
+                                        .bg(Colors::waiting_fill())
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .flex_shrink_0()
+                                        .cursor(Cursor::Pointer)
+                                        .label("Resolve Waiting on you")
+                                        .role(AccessibilityRole::Button)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .active(|st| st.bg(Colors::pressed()))
+                                        .state_inline_style(move || {
                                             if is_waiting.get() {
                                                 nsh_core::element::Style::default()
                                             } else {
                                                 hidden_inline_style()
                                             }
-                                        },
-                                    ),
+                                        })
+                                        .on_press(move || {
+                                            let cid = conv_id.get_untracked();
+                                            if !cid.is_empty() {
+                                                store::resolve_waiting(cid);
+                                            }
+                                        })
+                                        .child(icon(
+                                            icons::CHECK_CIRCLE,
+                                            11.5,
+                                            Colors::on_waiting_fill(),
+                                        ))
+                                        .child(
+                                            text("Resolve")
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Colors::on_waiting_fill())
+                                                .number_of_lines(1),
+                                        ),
                                 ),
                         )
                         .child(
@@ -2027,12 +2062,32 @@ fn recycled_conversation_row(
                     .items_center()
                     .gap(px(2.0))
                     .state_inline_style(move || {
-                        if is_hovered.get() {
+                        if is_hovered.get() && !mailstream_nsh_core::layout::is_compact() {
                             nsh_core::element::Style::default()
                         } else {
                             hidden_inline_style()
                         }
                     })
+                    .child(
+                        mini_action(
+                            icons::CHECK_CIRCLE,
+                            Colors::waiting(),
+                            "Resolve Waiting on you",
+                            move || {
+                                let id = conv_id.get_untracked();
+                                if !id.is_empty() {
+                                    store::resolve_waiting(id);
+                                }
+                            },
+                        )
+                        .state_inline_style(move || {
+                            if is_waiting.get() {
+                                nsh_core::element::Style::default()
+                            } else {
+                                hidden_inline_style()
+                            }
+                        }),
+                    )
                     .child(
                         mini_action(icons::ARCHIVE, Colors::glyph(), "Archive", move || {
                             let id = conv_id.get_untracked();
@@ -2338,6 +2393,8 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
     let id_avatar = id.clone();
     let id_avatar_tap = id.clone();
     let id_tag = id.clone();
+    let id_resolve = id.clone();
+    let id_resolve_hover = id.clone();
     let id_star = id.clone();
     let id_arch = id.clone();
     let id_trash = id.clone();
@@ -2582,6 +2639,40 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                     .items_center()
                                     .gap(px(6.0))
                                     .flex_shrink_0()
+                                    .when(waiting, |v| {
+                                        let cid = id_resolve.clone();
+                                        let tid = format!("row-resolve-{}", cid);
+                                        v.child(
+                                            view()
+                                                .h(px(26.0))
+                                                .px(px(9.0))
+                                                .rounded_full()
+                                                .bg(Colors::waiting_fill())
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .cursor(Cursor::Pointer)
+                                                .test_id(&tid)
+                                                .label("Resolve Waiting on you")
+                                                .role(AccessibilityRole::Button)
+                                                .active(|st| st.bg(Colors::pressed()))
+                                                .on_press(move || {
+                                                    store::resolve_waiting(cid.clone())
+                                                })
+                                                .child(icon(
+                                                    icons::CHECK_CIRCLE,
+                                                    13.5,
+                                                    Colors::on_waiting_fill(),
+                                                ))
+                                                .child(
+                                                    text("Resolve")
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(Colors::on_waiting_fill())
+                                                        .number_of_lines(1),
+                                                ),
+                                        )
+                                    })
                                     .when_some(first_topic, |v, topic| {
                                         let dot_color = tags::topic_color(&topic);
                                         let cid = id_tag.clone();
@@ -2803,7 +2894,40 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                                     )
                                 })
                                 .when(waiting, |v| {
-                                    v.child(icon(icons::REPLY, 13.0, Colors::waiting()))
+                                    let cid = id_resolve.clone();
+                                    let tid = format!("row-resolve-{}", cid);
+                                    v.child(
+                                        view()
+                                            .h(px(19.0))
+                                            .px(px(6.5))
+                                            .rounded_full()
+                                            .bg(Colors::waiting_fill())
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .flex_shrink_0()
+                                            .cursor(Cursor::Pointer)
+                                            .test_id(&tid)
+                                            .label("Resolve Waiting on you")
+                                            .role(AccessibilityRole::Button)
+                                            .hover(|st| st.bg(Colors::hover()))
+                                            .active(|st| st.bg(Colors::pressed()))
+                                            .on_press(move || {
+                                                store::resolve_waiting(cid.clone())
+                                            })
+                                            .child(icon(
+                                                icons::CHECK_CIRCLE,
+                                                11.5,
+                                                Colors::on_waiting_fill(),
+                                            ))
+                                            .child(
+                                                text("Resolve")
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Colors::on_waiting_fill())
+                                                    .number_of_lines(1),
+                                            ),
+                                    )
                                 }),
                         )
                         .child(
@@ -2939,10 +3063,12 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
         .child(dynamic({
             let id_check = id.clone();
             move || {
-                let is_hovered = s.hovered_id.get().as_deref() == Some(id_check.as_str());
+                let is_hovered = !mailstream_nsh_core::layout::is_compact()
+                    && s.hovered_id.get().as_deref() == Some(id_check.as_str());
                 if !is_hovered {
                     return None;
                 }
+                let id_resolve = id_resolve_hover.clone();
                 let id_arch = id_arch.clone();
                 let id_trash = id_trash.clone();
                 let id_read = id_read.clone();
@@ -2962,6 +3088,14 @@ pub fn conversation_row(conv: Conversation, rule: bool) -> View {
                         .flex_row()
                         .items_center()
                         .gap(px(2.0))
+                        .when(waiting, |v| {
+                            v.child(mini_action(
+                                icons::CHECK_CIRCLE,
+                                Colors::waiting(),
+                                "Resolve Waiting on you",
+                                move || store::resolve_waiting(id_resolve.clone()),
+                            ))
+                        })
                         .when(can_archive, |v| {
                             v.child(mini_action(
                                 icons::ARCHIVE,

@@ -39,6 +39,20 @@ pub fn open_for_row(id: String, at: Point<Points>) {
     let all = |pred: fn(&Conversation) -> bool| targets.iter().all(pred);
 
     let mut items: Vec<MenuItem> = Vec::new();
+    // Group 0: Resolve Waiting on You directly at top level when any target is waiting
+    if targets.iter().any(|c| c.waiting) {
+        let wait_ids: Vec<String> = targets
+            .iter()
+            .filter(|c| c.waiting)
+            .map(|c| c.id.clone())
+            .collect();
+        items.push(
+            MenuItem::new("Resolve Waiting on You")
+                .icon(icon_uri(icons::CHECK_CIRCLE))
+                .on_select(move || store::set_waiting_many(wait_ids.clone(), false)),
+        );
+        items.push(MenuItem::separator());
+    }
 
     // Group 1: Reply / Reply All / Forward (single conversation only)
     if targets.len() == 1 {
@@ -104,28 +118,18 @@ pub fn open_for_row(id: String, at: Point<Points>) {
     items.push(MenuItem::separator());
 
     // Group 3: Waiting on you & Tag…
-    if any(Conversation::can_mark_waiting) {
-        let resolve = targets
-            .iter()
-            .filter(|c| c.can_mark_waiting())
-            .any(|c| c.waiting);
+    let can_wait_or_resolve = targets.iter().any(|c| c.waiting || c.can_mark_waiting());
+    let resolve_waiting = targets.iter().any(|c| c.waiting);
+    if can_wait_or_resolve && !resolve_waiting {
         let wait_ids: Vec<String> = targets
             .iter()
             .filter(|c| c.can_mark_waiting())
             .map(|c| c.id.clone())
             .collect();
         items.push(
-            MenuItem::new(if resolve {
-                "Resolve"
-            } else {
-                "Mark as Waiting on You"
-            })
-            .icon(icon_uri(if resolve {
-                icons::CHECK_CIRCLE
-            } else {
-                icons::SCHEDULE
-            }))
-            .on_select(move || store::set_waiting_many(wait_ids.clone(), !resolve)),
+            MenuItem::new("Mark as Waiting on You")
+                .icon(icon_uri(icons::SCHEDULE))
+                .on_select(move || store::set_waiting_many(wait_ids.clone(), true)),
         );
     }
 

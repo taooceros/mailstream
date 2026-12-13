@@ -1942,30 +1942,13 @@ pub fn restore(id: String) {
     });
 }
 
+pub fn resolve_waiting(id: String) {
+    set_waiting_many(vec![id], false);
+}
+
 pub fn toggle_waiting(id: String) {
-    let next = !store()
-        .conversations
-        .with_untracked(|list| list.iter().find(|c| c.id == id).is_some_and(|c| c.waiting));
-    mutate_conversation(&id, |c| c.waiting = next);
-    spawn_app(async move {
-        if let Err(err) = engine::engine()
-            .tag(vec![id.clone()], None, Some(next), None, None, None)
-            .await
-        {
-            mutate_conversation(&id, |c| c.waiting = !next);
-            show_toast(format!("Tag update failed: {err}"), None, true);
-        } else {
-            show_toast(
-                if next {
-                    "Marked as Waiting on you"
-                } else {
-                    "Cleared Waiting on you"
-                },
-                None,
-                false,
-            );
-        }
-    });
+    let next = !find_conversation(&id).is_some_and(|c| c.waiting);
+    set_waiting_many(vec![id], next);
 }
 
 pub fn undo_action(step: Option<u64>) {
@@ -2152,6 +2135,18 @@ pub fn set_waiting_many(ids: Vec<String>, waiting: bool) {
             .await
         {
             Ok(res) => {
+                if !res.failed.is_empty() {
+                    for f in &res.failed {
+                        mutate_conversation_by_id(&f.id, |c| c.waiting = !waiting);
+                    }
+                    let err = res
+                        .failed
+                        .first()
+                        .map(|f| f.message.as_str())
+                        .unwrap_or("unknown error");
+                    show_toast(format!("Tag update failed: {err}"), None, true);
+                    return;
+                }
                 let msg = if waiting {
                     if count == 1 {
                         "Marked as Waiting on you".to_owned()
@@ -2159,9 +2154,9 @@ pub fn set_waiting_many(ids: Vec<String>, waiting: bool) {
                         format!("Marked {count} as Waiting on you")
                     }
                 } else if count == 1 {
-                    "Cleared Waiting on you".to_owned()
+                    "Resolved Waiting on you".to_owned()
                 } else {
-                    format!("Cleared Waiting on you ({count})")
+                    format!("Resolved Waiting on you ({count})")
                 };
                 show_toast(msg, res.undo, false);
             }

@@ -64,7 +64,7 @@ pub fn install() {
             };
             let can_waiting = selected_conv
                 .as_ref()
-                .is_none_or(|c| c.can_mark_waiting());
+                .is_none_or(|c| c.waiting || c.can_mark_waiting());
             let can_archive = selected_conv
                 .as_ref()
                 .is_none_or(|c| c.can_archive());
@@ -318,7 +318,9 @@ fn toggle_star_active() {
 fn toggle_waiting_active() {
     let ids: Vec<String> = list::action_target_ids()
         .into_iter()
-        .filter(|id| store::find_conversation(id).is_some_and(|c| c.can_mark_waiting()))
+        .filter(|id| {
+            store::find_conversation(id).is_some_and(|c| c.waiting || c.can_mark_waiting())
+        })
         .collect();
     if ids.is_empty() {
         return;
@@ -327,7 +329,14 @@ fn toggle_waiting_active() {
         .iter()
         .filter_map(|id| store::find_conversation(id))
         .any(|c| c.waiting);
-    store::set_waiting_many(ids, !any_waiting);
+    let target_ids: Vec<String> = if any_waiting {
+        ids.into_iter()
+            .filter(|id| store::find_conversation(id).is_some_and(|c| c.waiting))
+            .collect()
+    } else {
+        ids
+    };
+    store::set_waiting_many(target_ids, !any_waiting);
 }
 
 fn tag_active() {

@@ -116,15 +116,42 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
     let id_trash = id.clone();
     let id_read = id.clone();
     let id_wait = id.clone();
+    let id_wait_pill = id.clone();
     let id_tag = id.clone();
     let id_tag_btn = id.clone();
     let category = thread.conversation.category;
     let topic_labels = thread.conversation.labels.clone();
     let starred = thread.messages.iter().any(|m| m.starred);
-    let is_waiting = s.conversations.with_untracked(|list| {
-        list.iter()
-            .find(|c| c.id == id)
-            .is_some_and(|c| c.waiting)
+    let initial_waiting = thread.conversation.waiting;
+    let initial_can_wait = thread.conversation.can_mark_waiting();
+    let id_wait_state = id.clone();
+    let is_waiting = computed(move || {
+        let live = s
+            .conversations
+            .with(|list| list.iter().find(|c| c.id == id_wait_state).map(|c| c.waiting))
+            .or_else(|| {
+                s.search_results
+                    .with(|list| list.iter().find(|c| c.id == id_wait_state).map(|c| c.waiting))
+            });
+        live.unwrap_or(initial_waiting)
+    });
+    let id_can_wait_state = id.clone();
+    let can_mark_waiting = computed(move || {
+        let live = s
+            .conversations
+            .with(|list| {
+                list.iter()
+                    .find(|c| c.id == id_can_wait_state)
+                    .map(engine::Conversation::can_mark_waiting)
+            })
+            .or_else(|| {
+                s.search_results.with(|list| {
+                    list.iter()
+                        .find(|c| c.id == id_can_wait_state)
+                        .map(engine::Conversation::can_mark_waiting)
+                })
+            });
+        live.unwrap_or(initial_can_wait)
     });
     let can_restore = s.conversations.with_untracked(|list| {
         list.iter()
@@ -245,13 +272,78 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
                             "Mark unread",
                             move || store::set_read(id_read.clone(), false),
                         ))
-                        .child(icon_button(
-                            icons::SCHEDULE,
-                            16.0,
-                            if is_waiting { Colors::waiting() } else { Colors::glyph() },
-                            "Toggle Waiting on you",
-                            move || store::toggle_waiting(id_wait.clone()),
-                        ))
+                        .child(dynamic(move || {
+                            let waiting = is_waiting.get();
+                            let can_wait = can_mark_waiting.get();
+                            if !waiting && !can_wait {
+                                return None;
+                            }
+                            let cid = id_wait.clone();
+                            if waiting {
+                                let compact = mailstream_nsh_core::layout::is_compact();
+                                let btn = if compact {
+                                    view()
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(8.0))
+                                        .bg(Colors::waiting_fill())
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(Cursor::Pointer)
+                                        .test_id("reader-resolve-button")
+                                        .label("Resolve Waiting on you")
+                                        .role(AccessibilityRole::Button)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .active(|st| st.bg(Colors::pressed()))
+                                        .on_press(move || store::resolve_waiting(cid.clone()))
+                                        .child(icon(
+                                            icons::CHECK_CIRCLE,
+                                            16.5,
+                                            Colors::on_waiting_fill(),
+                                        ))
+                                } else {
+                                    view()
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .rounded(px(8.0))
+                                        .bg(Colors::waiting_fill())
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor(Cursor::Pointer)
+                                        .test_id("reader-resolve-button")
+                                        .label("Resolve Waiting on you")
+                                        .role(AccessibilityRole::Button)
+                                        .hover(|st| st.bg(Colors::hover()))
+                                        .active(|st| st.bg(Colors::pressed()))
+                                        .on_press(move || store::resolve_waiting(cid.clone()))
+                                        .child(icon(
+                                            icons::CHECK_CIRCLE,
+                                            15.0,
+                                            Colors::on_waiting_fill(),
+                                        ))
+                                        .child(
+                                            text("Resolve")
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(Colors::on_waiting_fill()),
+                                        )
+                                };
+                                Some(btn.into_element())
+                            } else {
+                                Some(
+                                    icon_button(
+                                        icons::SCHEDULE,
+                                        16.0,
+                                        Colors::glyph(),
+                                        "Mark as Waiting on you",
+                                        move || store::set_waiting_many(vec![cid.clone()], true),
+                                    )
+                                    .test_id("reader-waiting-button")
+                                    .into_element(),
+                                )
+                            }
+                        }))
                         .child(if can_restore {
                             icon_button(
                                 icons::MOVE_INBOX,
@@ -363,13 +455,42 @@ fn thread_view(thread: Thread, pinned_thread_id: Signal<Option<String>>) -> View
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .when(is_waiting, |v| {
-                                            v.child(tag_chip(
-                                                "Waiting on you",
-                                                Colors::waiting_fill(),
-                                                Colors::on_waiting_fill(),
-                                            ))
-                                        })
+                                        .child(dynamic(move || {
+                                            if !is_waiting.get() {
+                                                return None;
+                                            }
+                                            let cid = id_wait_pill.clone();
+                                            Some(
+                                                view()
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(Colors::waiting_fill())
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .cursor(Cursor::Pointer)
+                                                    .test_id("reader-waiting-pill")
+                                                    .label("Resolve Waiting on you")
+                                                    .role(AccessibilityRole::Button)
+                                                    .hover(|st| st.bg(Colors::hover()))
+                                                    .active(|st| st.bg(Colors::pressed()))
+                                                    .on_press(move || {
+                                                        store::resolve_waiting(cid.clone())
+                                                    })
+                                                    .child(icon(
+                                                        icons::CHECK_CIRCLE,
+                                                        12.5,
+                                                        Colors::on_waiting_fill(),
+                                                    ))
+                                                    .child(
+                                                        text("Waiting on you · Resolve")
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(Colors::on_waiting_fill()),
+                                                    ),
+                                            )
+                                        }))
                                         .when(!thread.conversation.tag.is_empty(), |v| {
                                             v.child(tag_chip(
                                                 thread.conversation.tag.clone(),
