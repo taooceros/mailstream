@@ -5,13 +5,13 @@
 <h1 align="center">Mailstream</h1>
 
 <p align="center">
-  <strong>A fast, fluid desktop email client for Gmail and Outlook, built for humans and AI agents.</strong>
+  <strong>A fast, fluid cross-platform email client for Gmail and Outlook, built for humans and AI agents.</strong>
 </p>
 
 <p align="center">
   <a href="#overview">Overview</a> •
   <a href="#features">Features</a> •
-  <a href="#download">Download</a> •
+  <a href="#download--platforms">Download</a> •
   <a href="#quick-start">Quick Start</a> •
   <a href="#cli--agent-automation">CLI & Agents</a> •
   <a href="#architecture">Architecture</a> •
@@ -22,9 +22,9 @@
 
 ## Overview
 
-Mailstream is a modern, keyboard-first desktop mail client engineered for speed, privacy, and programmable automation. It connects directly from your Mac or PC to Google and Microsoft APIs over HTTPS—no proprietary sync servers, no third-party proxies, and zero external access to your email data.
+Mailstream is a modern, keyboard-first mail client for **macOS, Linux, Windows, and Android**, engineered for speed, privacy, and programmable automation. It connects directly from your device to Google and Microsoft APIs over HTTPS (and optional Gmail IMAP)—no proprietary sync servers, no third-party proxies, and zero external access to your email data.
 
-Designed after macOS Liquid Glass with Dia's floating islands, Mailstream delivers a native 120 FPS experience powered by a multithreaded Rust engine, local Turso SQLite storage, and an on-device AI triage pipeline.
+Powered by a shared multithreaded Rust engine, local Turso SQLite storage, and an on-device AI triage pipeline, Mailstream's primary front end (**NSH**, Native Shell) delivers a native 120 FPS experience with macOS 26 Liquid Glass, GTK 4 on Linux, native Windows UI, and an adaptive mobile shell on Android.
 
 <p align="center">
   <picture>
@@ -37,22 +37,30 @@ Designed after macOS Liquid Glass with Dia's floating islands, Mailstream delive
 
 ## Features
 
-### ⚡ 120 FPS Native Desktop Performance
-- **ProMotion Smoothness**: Every animation and list transition runs at 120 Hz with hardware-accelerated rendering and zero frame drops.
+### ⚡ 120 FPS Native Cross-Platform Performance
+- **ProMotion Smoothness**: Sustained 120 Hz display-link rendering with virtualized lists, in-place cell recycling, and off-main-thread mail switching.
 - **Instant Local Cache**: Backed by [Turso SQLite](https://github.com/tursodatabase/turso) with multi-process WAL (`mail.db`). App launch paints immediately from disk before hitting the network.
-- **Pre-warmed Reader**: Conversation bodies load asynchronously when hovering or focusing list rows, rendering instantly upon opening.
+- **Pre-warmed Reader**: Conversation bodies load asynchronously when hovering or focusing list rows, rendering instantly via `WKWebView` on macOS or the Blitz HTML renderer on Linux, Windows, and Android.
 
 ### 🔒 Zero Middleman, True Direct Privacy
-- **Direct-to-Provider**: Communicates directly with the Gmail API, Microsoft Graph, and Google Chat API over encrypted HTTPS from your device.
-- **Local Credentials**: Refresh tokens are sealed directly in your macOS Keychain or Windows DPAPI (on Linux, a file only you can read in `~/.local/share/Mailstream`). No central server ever sees your tokens, passwords, or emails.
-- **Strict Content Sandboxing**: Remote images are blocked by default for untrusted senders, and message bodies are isolated in sandboxed iframes with page scripts disabled.
+- **Direct-to-Provider**: Communicates directly with the Gmail API (with optional Gmail IMAP IDLE wakeup and pooled IMAP search), Microsoft Graph, and Google Chat API over encrypted HTTPS from your device.
+- **Local Credentials**: Refresh tokens are sealed directly in your macOS Keychain, Windows DPAPI, Android app-private storage, or a `0600` file on Linux (`~/.local/share/Mailstream`). No central server ever sees your tokens, passwords, or emails.
+- **Strict Content Sandboxing**: Remote images are blocked by default for untrusted senders, and message bodies are isolated in sandboxed views with page scripts disabled.
 
 ### 🧠 Smart Inbox & On-Device AI Triage
-- **Automatic Categorization**: Organizes inbound mail into **Notifications**, **Newsletters**, and **Invitations** tiles without cluttering your personal correspondence.
-- **"Waiting on you" Detection**: Automatically highlights messages requiring your reply, action, approval, or RSVP under a dedicated triage header.
-- **100% On-Device AI**: Powered by Apple Intelligence on macOS (`aiTagging.backend apple`) or local LLMs via `omp`. Your message bodies never leave your machine for categorization.
+- **Automatic Categorization**: Organizes inbound mail into **Notifications**, **Newsletters**, and **Invitations** bundles (with a **Categorizing** bundle while new mail is classified) without cluttering your personal correspondence.
+- **"Waiting on you" Detection & One-Tap Resolve**: Automatically highlights messages requiring your reply, action, approval, or RSVP under a dedicated triage header, with one-tap **Resolve Waiting on you** across list rows, reader, tag sheet, and menus.
+- **100% On-Device AI with Per-Device Control**: Powered by Apple Intelligence on macOS (`aiTagging.backend apple`) or local LLMs via `omp`. Choose which paired devices run AI tagging (`aiTagging.devicesMode`) so only designated machines spend compute. Your message bodies never leave your machine for categorization.
 - **Auto-Read for Stale Alerts**: Optionally auto-marks outdated marketing newsletters and resolved notification badges as read.
-- **Tags Synced Across Devices**: Every Gmail and Outlook account's tags sync both ways with the server unless switched off per account (`aiTagging.localOnlyAccounts`): as Gmail labels or Outlook categories named People, Notifications, Newsletters, Invitations and Waiting on you, and topic labels as `Mailstream/<topic>` (nested under Mailstream in Gmail). So Mailstream on your other devices shows the same tags, mail one device tagged isn't tagged again on another, and the tags show in Gmail and Outlook too. Labels are never deleted.
+- **Tags Synced Across Devices**: Every Gmail and Outlook account's tags sync both ways with the server unless switched off per account (`aiTagging.localOnlyAccounts`)—as Gmail labels or Outlook categories named `People`, `Notifications`, `Newsletters`, `Invitations`, `Waiting on you`, and topic labels `Mailstream/<topic>`—and also sync across paired devices over **iroh Sync Group** and **CloudDrop**. Labels are never deleted.
+
+### 🔑 Instant OTP Notifications
+- **Local OTP Extraction**: Extracts one-time verification codes locally from incoming mail, paired with Gmail IMAP IDLE wakeup and Android FCM silent push wake for near-instant delivery.
+- **TimeSensitive Alerts & One-Tap Copy**: Delivers TimeSensitive system notifications with a one-tap **Copy** action and a dedicated toggle in Settings.
+
+### 🔄 Peer-to-Peer Device Sync & CloudDrop
+- **iroh Sync Group**: Encrypted peer-to-peer sync of settings, trusted senders, and conversation tags across your devices—plus direct peer-to-peer mail body sharing (`mailstream/mail/1`) to save Gmail and Outlook REST API quota.
+- **Optional Cloudflare Fallback (`SyncDrop/`)**: AES-256-GCM encrypted Durable Object relay so devices that are never online at the same time still stay in sync.
 
 ### 💬 Unified Communication: Chat & Calendar
 - **Google Chat**: Integrated Google Workspace Chat spaces and direct messages directly in your sidebar, complete with real-time updates and threaded replies.
@@ -64,23 +72,26 @@ Designed after macOS Liquid Glass with Dia's floating islands, Mailstream delive
 - **Native CLI (`mailstream`)**: Every action the app can perform—listing, searching, viewing, tagging, archiving, drafting, and sending—can be run from the terminal or invoked by background scripts.
 - **Structured JSON Protocol**: Interacts over a lightweight local Unix domain socket (`control.sock`) or Windows named pipe. Perfect for integration with autonomous coding and productivity agents.
 
-### ⌨️ Keyboard-Centric Productivity
+### ⌨️ Keyboard-Centric & Gesture Productivity
 - Single-key triage shortcuts: `e` (archive), `⌫` (trash), `u` (toggle read), `s` (star), `r` (reply), `a` (reply all), `f` (forward).
-- Instant multi-account search (`⌘F`) matching across local cache and server bodies.
-- Two-finger trackpad back-swipe and `Esc` navigation.
+- Multi-draft Compose Column with contact autocomplete, attachments, and Markdown formatting (including HTML-to-Markdown paste).
+- Instant multi-account search (`⌘F`) matching across local cache, server bodies, and pooled Gmail IMAP search (up to 500 results).
+- Native two-finger trackpad swipe gestures on macOS, row swipe actions on Android, and `Esc` navigation.
 
 ---
 
-## Download
+## Download & Platforms
 
-| Platform | Target | Requirements |
-| :--- | :--- | :--- |
-| **macOS** | `Mailstream GPUI.app` | macOS 26 or later (Apple Silicon) |
-| **Linux** | `mailstream-gpui` | Build from source: see `GPUI/README.md` |
+**NSH** (`NSH/`, Native Shell) is the primary front end for all new features across desktop and mobile. The **GPUI** (`GPUI/`) and **AppKit** (`Sources/MailstreamKit/`) front ends remain maintained; **Flutter** (`Flutter/`) is paused (MS-300).
 
-The Flutter front end (`Flutter/`, the only one on Windows) is paused (MS-300): it stays in the repository, but CI no longer builds or publishes it, and its signed updates have stopped.
+| Platform | Primary (NSH) | Other Front Ends | Requirements |
+| :--- | :--- | :--- | :--- |
+| **macOS** | `Mailstream NSH.app` (`./scripts/install.sh --fresh nsh`) | `Mailstream GPUI.app`, `Mailstream.app` | macOS 26 or later (Apple Silicon) |
+| **Linux** | `mailstream-nsh` (`./scripts/install.sh --fresh nsh`) | `mailstream-gpui` (`GPUI/README.md`) | GTK 4 (provided by `devenv shell`) |
+| **Windows** | `mailstream-nsh.exe` | `mailstream-gpui.exe` | Windows 10/11 x64 |
+| **Android** | Signed arm64-v8a APK (`NSH/build-apk.sh`) | — | Android (arm64-v8a) |
 
-Pre-built binaries are generated on every push to `main` via GitHub Actions (`.github/workflows/build.yml`). You can download the latest nightly disk images (`Mailstream-GPUI.dmg`, `Mailstream.dmg`) from the repository's Actions artifacts or Releases.
+Pre-built macOS disk images (`Mailstream-GPUI.dmg`, `Mailstream.dmg`) and standalone Linux CLI binaries (`mailstream-linux-x86_64.tar.gz`, `mailstream-linux-aarch64.tar.gz`) are generated on `main` via GitHub Actions (`.github/workflows/build.yml`) and published to Releases.
 
 > **macOS Note**: When downloading ad-hoc signed nightly builds, remove the quarantine flag prior to first launch:
 > ```sh
@@ -104,10 +115,10 @@ Pre-built binaries are generated on every push to `main` via GitHub Actions (`.g
 
 ## CLI & Agent Automation
 
-Mailstream is designed from the ground up to be inspected and driven by developer tools and AI agents. Link the bundled CLI binary into your path (on macOS; `scripts/install.sh gpui` on Linux links `~/.local/opt/mailstream-gpui/mailstream` automatically):
+Mailstream is designed from the ground up to be inspected and driven by developer tools and AI agents. Link the bundled CLI binary into your path (on Linux, `scripts/install.sh nsh` or `gpui` links `~/.local/bin/mailstream` automatically):
 
 ```sh
-ln -s '/Applications/Mailstream GPUI.app/Contents/MacOS/mailstream' ~/.local/bin/mailstream
+ln -s '/Applications/Mailstream NSH.app/Contents/MacOS/mailstream' ~/.local/bin/mailstream
 ```
 
 ### Essential CLI Commands
@@ -273,12 +284,15 @@ Mailstream decouples front-end presentation from core email synchronisation and 
 
 | Layer | Key Components | Role |
 | :--- | :--- | :--- |
-| **Flutter UI** (paused, MS-300) | `Flutter/lib/` | High-performance desktop UI featuring macOS Liquid Glass styling, multi-column navigation, Dia's floating islands, and an HTML reader drawn by Blitz (WebKit on its renderer switch). |
-| **FFI Bridge** | `FFI/` | Rust UniFFI crate exposing typed async APIs, models, and real-time Darwin change notifications to Dart and C hosts. |
-| **Rust Engine** | `Engine/` | Core business logic running on Tokio: account synchronization, Turso SQLite database management, OAuth token refresh, MIME serialization, and Unix domain socket control server. |
+| **NSH UI** (Primary) | `NSH/`, `NSH/crates/*`, `NSH/android/` | Primary cross-platform Native Shell front end (macOS 26 Liquid Glass, Linux GTK 4, Windows, Android) split into modular workspace crates (`core`, `mail`, `reader`, `compose`, `chat`, `calendar`, `settings`). |
+| **GPUI UI** | `GPUI/` | Hardware-accelerated GPUI desktop front end for macOS, Linux, and Windows. |
+| **AppKit UI** | `Sources/MailstreamKit/` | Native Swift/AppKit macOS front end. |
+| **Flutter UI** (paused, MS-300) | `Flutter/lib/` | Paused desktop front end; kept in-repo but no longer built or updated. |
+| **FFI Bridge** | `FFI/` | Rust UniFFI crate exposing typed async APIs, models, HTML reader helpers (`mail_html.rs`), and real-time change notifications. |
+| **Rust Engine** | `Engine/` | Core business logic running on Tokio: multi-account sync, Gmail IMAP IDLE & search, Turso SQLite cache, OAuth, MIME, local OTP extraction, AI tagging, iroh Sync Group, and the control socket IPC server. |
 | **Turso DB** | `Support/SQLite.swift`, `.turso/` | Embedded Turso database engine running multi-process WAL mode (`mail.db-tshm`) for concurrent UI and background process reads. |
-| **Push Relay** | `Push/` | Stateless Cloudflare Worker relay forwarding Google Pub/Sub push notifications and Microsoft Graph webhooks over a single WebSocket to the local client. |
-| **Sync Drop** | `SyncDrop/` | Optional Cloudflare Worker holding device sync's encrypted settings copies for devices that are never online together. |
+| **Push Relay** | `Push/` | Stateless Cloudflare Worker relay forwarding Google Pub/Sub push notifications, Microsoft Graph webhooks, and Android FCM wakes to the client. |
+| **Sync Drop** | `SyncDrop/` | Optional Cloudflare Worker holding AES-256-GCM encrypted device sync copies for devices that are never online together. |
 
 ---
 
@@ -316,31 +330,29 @@ The relay receives webhook calls from Gmail Pub/Sub and Microsoft Graph, forward
 ## Building from Source
 
 ### Prerequisites
-- **macOS**: macOS 26+, Xcode Command Line Tools, Flutter 3.x, Rust (cargo), Python 3.
-- **Windows**: Windows 11/10 x64, Visual Studio 2022 (C++ desktop workload), Flutter, Rust.
-- **Linux**: Flutter, Rust (rustup), clang/libclang, CMake, Ninja, pkg-config, and GTK 3, GLib and fontconfig development files (`devenv shell` provides all but Rust). Build steps: `Flutter/README.md` ▸ Linux. The GPUI front end also needs Wayland or X11 (xcb), xkbcommon and the Vulkan loader, which `devenv shell` provides too: `devenv shell -- GPUI/run.sh` (`GPUI/README.md`).
+- **macOS**: macOS 26+, Xcode Command Line Tools, Rust (cargo), Python 3.
+- **Linux**: Rust (rustup), Python 3, and `devenv shell` (provides GTK 4 for NSH, plus Wayland/X11, xkbcommon, Vulkan, and GStreamer for GPUI).
+- **Windows**: Windows 10/11 x64, Visual Studio 2022 (C++ desktop workload), Rust (cargo).
+- **Android**: Rust `aarch64-linux-android` target, Android NDK, and Android SDK build-tools (no Gradle required).
 
-### Build Steps (macOS Flutter, paused)
-
-Flutter is paused (MS-300): these steps are kept for when it resumes; engine changes no longer keep it compiling, and `scripts/install.sh` refuses `flutter`.
+### Build & Install (NSH, Primary)
 
 ```sh
-# 1. Build the Turso embedded SQLite library (first-time only)
-./scripts/turso.sh
+# macOS (installs /Applications/Mailstream NSH.app) or Linux (installs ~/.local/opt/mailstream-nsh)
+./scripts/install.sh --fresh nsh
 
-# 2. Build the Rust FFI engine and generate Dart bindings
-CONFIG=release DART_OUT=$PWD/Flutter/packages/mailstream/lib/src python3 scripts/ffi.py
-
-# 3. Build and sign the Flutter desktop application
-cd Flutter
-flutter build macos --release
-../scripts/sign.sh "build/macos/Build/Products/Release/Mailstream Flutter.app"
+# Android (builds a signed arm64-v8a APK; set ANDROID_USE_DEBUG_KEYSTORE=1 for a local debug key)
+NSH/build-apk.sh release
 ```
 
-To install the GPUI front end directly to `/Applications` (`GPUI/README.md`):
+### Other Front Ends
+
 ```sh
-./scripts/install.sh gpui
+# GPUI (macOS /Applications/Mailstream GPUI.app or Linux ~/.local/opt/mailstream-gpui; see GPUI/README.md)
+./scripts/install.sh --fresh gpui
 ```
+
+Flutter (`Flutter/`) is paused (MS-300): engine changes no longer keep it compiling, and `scripts/install.sh` refuses `flutter`.
 
 ---
 
