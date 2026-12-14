@@ -77,6 +77,12 @@ const PUSH_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Hard upper bound for one mailbox's first-page fetch so a single stalled backend call can
 /// never wedge `refresh_keys` (`is_loading()` / `Polling`) or `mailstream mail list`.
 const FIRST_PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Hard upper bound for account identity / mailbox / count fetches so a stalled provider can
+/// never leave `state.connecting` locked or starve background tasks (MS-521).
+const ACCOUNT_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Hard upper bound for one account's provider search so `mail.search` never hangs indefinitely
+/// or leaks control-socket connections (MS-521).
+const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Quick retry before showing a "can't connect" banner after a single transient background error
 /// on an already-connected account.
 const TRANSIENT_GRACE_RETRY: std::time::Duration =
@@ -105,6 +111,40 @@ impl Drop for PassGuard {
             }
             drop(state);
             self.mail.events.emit_soon("sync");
+        }
+    }
+}
+
+/// RAII guard ensuring `state.connecting` is always cleared even if `connect_account` panics or
+/// is cancelled (MS-521).
+struct ConnectingGuard {
+    mail: Arc<Mail>,
+    account: String,
+    active: bool,
+}
+
+impl Drop for ConnectingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.mail.state().connecting.remove(&self.account);
+        }
+    }
+}
+
+/// RAII guard ensuring `state.immediate_running` / `immediate_queued` are always cleared even if
+/// an IMAP IDLE immediate-refresh task panics or is cancelled (MS-521).
+struct ImmediateGuard {
+    mail: Arc<Mail>,
+    account: String,
+    active: bool,
+}
+
+impl Drop for ImmediateGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.mail.state();
+            state.immediate_running.remove(&self.account);
+            state.immediate_queued.remove(&self.account);
         }
     }
 }
@@ -529,10 +569,12 @@ impl Mail {
         if !self.state().connecting.insert(name.clone()) {
             return;
         }
+        let mut connecting = ConnectingGuard { mail: self.clone(), account: name.clone(), active: true };
         self.load_account(&name).await;
         let (accounts, keys) = {
             let mut state = self.state();
             state.connecting.remove(&name);
+            connecting.active = false;
             let keys: Vec<MailboxKey> = Self::default_keys(&state)
                 .into_iter()
                 .filter(|key| key.account == name && !fetching.contains(key))
@@ -775,7 +817,18 @@ impl Mail {
     async fn load_account(self: &Arc<Self>, name: &str) {
         let Some(backend) = self.backend(name) else { return };
         let started_at = self.state().overlay.clock();
-        let (identity, fresh) = tokio::join!(backend.identity(), backend.mailboxes(false));
+        let (identity, fresh) = tokio::join!(
+            async {
+                tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.identity())
+                    .await
+                    .unwrap_or_else(|_| Err(ApiError::new(0, "Loading this account timed out.")))
+            },
+            async {
+                tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.mailboxes(false))
+                    .await
+                    .unwrap_or_else(|_| Err(ApiError::new(0, "Loading mailboxes timed out.")))
+            },
+        );
         match fresh {
             Ok(fresh) => {
                 let mut state = self.state();
@@ -838,7 +891,10 @@ impl Mail {
         let mail = self.clone();
         tokio::spawn(async move {
             let started_at = mail.state().overlay.clock();
-            let fresh = match backend.mailboxes(true).await {
+            let fresh = match tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.mailboxes(true))
+                .await
+                .unwrap_or_else(|_| Err(ApiError::new(0, "Refreshing mailbox counts timed out.")))
+            {
                 Ok(fresh) => fresh,
                 Err(error) => {
                     // Background sidebar count polls only surface genuine auth expiry; transient
@@ -1135,6 +1191,7 @@ impl Mail {
         }
         let (mail, account) = (self.clone(), account.to_string());
         tokio::spawn(async move {
+            let mut guard = ImmediateGuard { mail: mail.clone(), account: account.clone(), active: true };
             let mut last_pass;
             let mut ok;
             loop {
@@ -1152,6 +1209,7 @@ impl Mail {
                     } else {
                         state.immediate_running.remove(&account);
                         state.immediate_queued.remove(&account);
+                        guard.active = false;
                         false
                     }
                 };
@@ -1692,7 +1750,12 @@ impl Mail {
             .into_iter()
             .filter_map(|(key, cursor)| self.backend(&key.account).map(|backend| (key, cursor, backend)))
             .map(|(key, cursor, backend)| async move {
-                let result = backend.envelopes(&key.mailbox, Some(&cursor), PAGE_SIZE, Priority::Interactive).await;
+                let result = tokio::time::timeout(
+                    FIRST_PAGE_TIMEOUT,
+                    backend.envelopes(&key.mailbox, Some(&cursor), PAGE_SIZE, Priority::Interactive),
+                )
+                .await
+                .unwrap_or_else(|_| Err(ApiError::new(0, "Loading more messages timed out.")));
                 (key, cursor, result)
             })
             .collect();
@@ -1752,7 +1815,12 @@ impl Mail {
                 .into_iter()
                 .filter_map(|(key, stale)| self.backend(&key.account).map(|backend| (key, stale, backend)))
                 .map(|(key, stale, backend)| async move {
-                    let result = backend.envelopes(&key.mailbox, None, PAGE_SIZE, Priority::Interactive).await;
+                    let result = tokio::time::timeout(
+                        FIRST_PAGE_TIMEOUT,
+                        backend.envelopes(&key.mailbox, None, PAGE_SIZE, Priority::Interactive),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(ApiError::new(0, "Refreshing this mailbox timed out.")));
                     (key, stale, result)
                 })
                 .collect();
@@ -1980,6 +2048,18 @@ impl Mail {
         held: bool,
         quick: bool,
     ) -> AgentListing {
+        self.agent_search_with_timeout(accounts, query, page_size, held, quick, SEARCH_TIMEOUT).await
+    }
+
+    async fn agent_search_with_timeout(
+        self: &Arc<Self>,
+        accounts: &[String],
+        query: &str,
+        page_size: usize,
+        held: bool,
+        quick: bool,
+        timeout: std::time::Duration,
+    ) -> AgentListing {
         let jobs: Vec<(String, Arc<Backend>)> =
             accounts.iter().filter_map(|account| self.backend(account).map(|backend| (account.clone(), backend))).collect();
         let mut failures: Vec<String> = accounts
@@ -1997,7 +2077,9 @@ impl Mail {
                     let hits = self.held_search(&account, query).await;
                     return (account, Ok(hits));
                 }
-                let result = backend.search(query, page_size, quick).await;
+                let result = tokio::time::timeout(timeout, backend.search(query, page_size, quick))
+                    .await
+                    .unwrap_or_else(|_| Err(ApiError::new(0, "Searching this account timed out.")));
                 (account, result)
             })
             .collect();
@@ -2684,6 +2766,9 @@ impl Mail {
         if cleared {
             self.events.emit_soon("problems");
         }
+        if let Some(backend) = self.backend(account) {
+            backend.clear_imap_cooldown();
+        }
         self.idle_reconnect.send_modify(|generation| *generation = generation.wrapping_add(1));
         if already_connecting {
             return;
@@ -2910,6 +2995,86 @@ mod tests {
         assert!(!mail.is_loading(), "is_loading() must return to false after a panicked pass");
         assert!(mail.state().last_refresh.is_none(), "aborted pass must not advance last_refresh");
         drop(mail);
+        drop(engine);
+        cleanup(&config);
+    }
+
+    #[test]
+    fn immediate_and_connecting_guards_clear_state_on_panic() {
+        use crate::testkit::{FakeServer, Reply, cleanup, server_config};
+        let server = FakeServer::start(|_| Reply::status(404, json!({})));
+        let config = server_config(&server);
+        let engine = crate::Engine::start(config.clone());
+        let mail = engine.core.mail.clone();
+        {
+            let mut state = mail.state();
+            state.connecting.insert("uw@example.edu".into());
+            state.immediate_running.insert("uw@example.edu".into());
+            state.immediate_queued.insert("uw@example.edu".into());
+        }
+        let mail_for_task = mail.clone();
+        let join = engine.runtime.block_on(async move {
+            tokio::spawn(async move {
+                let _c = ConnectingGuard { mail: mail_for_task.clone(), account: "uw@example.edu".into(), active: true };
+                let _i = ImmediateGuard { mail: mail_for_task, account: "uw@example.edu".into(), active: true };
+                panic!("simulated task panic");
+            })
+            .await
+        });
+        assert!(join.is_err());
+        let state = mail.state();
+        assert!(!state.connecting.contains("uw@example.edu"));
+        assert!(!state.immediate_running.contains("uw@example.edu"));
+        assert!(!state.immediate_queued.contains("uw@example.edu"));
+        drop(state);
+        drop(mail);
+        drop(engine);
+        cleanup(&config);
+    }
+
+    #[test]
+    fn agent_search_times_out_stalled_account_without_blocking_others() {
+        use crate::testkit::{FakeServer, Reply, cleanup, engine_for, wait_until};
+        let server = FakeServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/token") => Reply::json(json!({ "access_token": "at", "expires_in": 3600 })),
+            ("GET", "/gmail/v1/users/me/profile") => {
+                Reply::json(json!({ "emailAddress": "uw@example.edu", "historyId": "1" }))
+            }
+            ("GET", "/gmail/v1/users/me/settings/sendAs") => Reply::json(json!({ "sendAs": [] })),
+            ("GET", "/gmail/v1/users/me/labels") => {
+                Reply::json(json!({ "labels": [{ "id": "INBOX", "name": "INBOX", "type": "system" }] }))
+            }
+            ("GET", "/gmail/v1/users/me/messages") if req.param("q") == Some("hello") => {
+                // Stall far beyond the search timeout.
+                Reply::json(json!({ "messages": [] })).after(std::time::Duration::from_secs(5))
+            }
+            ("GET", "/gmail/v1/users/me/messages") => Reply::json(json!({ "messages": [] })),
+            ("GET", "/gmail/v1/users/me/history") => Reply::json(json!({ "historyId": "1" })),
+            _ => Reply::status(404, json!({})),
+        });
+        let (engine, config) = engine_for(&server, &[("uw@example.edu", "google")]);
+        wait_until("mailboxes loaded", || engine.core.mail.state().mailboxes.contains_key("uw@example.edu"));
+
+        let mail = engine.core.mail.clone();
+        let start = std::time::Instant::now();
+        let listing = engine.runtime.block_on(async move {
+            mail.agent_search_with_timeout(
+                &["uw@example.edu".to_string()],
+                "hello",
+                25,
+                false,
+                true,
+                std::time::Duration::from_millis(120),
+            )
+            .await
+        });
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(2), "search took {elapsed:?}");
+        assert!(
+            listing.failures.iter().any(|f| f.contains("uw@example.edu") && f.contains("timed out")),
+            "expected timeout failure, got {:?}",
+            listing.failures
+        );
         drop(engine);
         cleanup(&config);
     }

@@ -123,6 +123,12 @@ impl Backend {
         }
     }
 
+    pub fn clear_imap_cooldown(&self) {
+        if let Self::Gmail(gmail) = self {
+            gmail.clear_imap_cooldown();
+        }
+    }
+
     /// Messages anywhere but spam and trash matching `query` in the provider's own syntax.
     /// `quick`: Gmail leaves the attachment check of messages it hasn't shown before for later
     /// (Outlook's answer carries it anyway).

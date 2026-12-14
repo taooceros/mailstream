@@ -221,6 +221,11 @@ impl Gmail {
         self.imap.run_idle_loop(foreground, reconnect, on_exists).await;
     }
 
+    /// Clears any temporary IMAP disable cooldown (e.g. after re-authenticating an account).
+    pub fn clear_imap_cooldown(&self) {
+        self.imap.clear_disabled();
+    }
+
     pub async fn identity(&self) -> Result<crate::backend::Identity, ApiError> {
         #[derive(Deserialize)]
         struct Profile {

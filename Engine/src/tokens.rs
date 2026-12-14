@@ -11,7 +11,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 
 use crate::keychain::{Keychain, KeychainError, SignIns};
-use crate::oauth::{BuiltInClients, OAuth, OAuthClient, OAuthError, Provider, TokenResponse};
+use crate::oauth::{BuiltInClients, OAuth, OAuthClient, OAuthError, Provider};
 
 /// Why there is no token.
 #[derive(Clone, Debug)]
@@ -48,7 +48,11 @@ struct Access {
     expiry: Instant,
 }
 
-type Refresh = Shared<BoxFuture<'static, Result<TokenResponse, OAuthError>>>;
+type Refresh = Shared<BoxFuture<'static, Result<String, TokenError>>>;
+
+/// Hard upper bound for one OAuth token refresh so a stalled transport can never leave a shared
+/// refresh flight wedged indefinitely.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// A refresh in flight, shared by every caller for that account.
 struct Flight {
@@ -76,7 +80,7 @@ pub struct Tokens {
     keychain: Keychain,
     oauth: Arc<OAuth>,
     built_in: BuiltInClients,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 /// A token closer than this to expiring is refreshed first.
@@ -93,7 +97,7 @@ impl Tokens {
     ) -> Self {
         let state =
             State { accounts, access: HashMap::new(), flights: HashMap::new(), next_flight: 0, sign_ins: None };
-        Self { keychain, oauth, built_in, state: Mutex::new(state) }
+        Self { keychain, oauth, built_in, state: Arc::new(Mutex::new(state)) }
     }
 
     fn built_in(&self, provider: Provider) -> Option<OAuthClient> {
@@ -102,7 +106,7 @@ impl Tokens {
 
     /// A current access token for `account`. Runs on the engine's runtime.
     pub async fn token(&self, account: &str) -> Result<String, TokenError> {
-        let (id, refresh) = {
+        let refresh = {
             let mut state = self.state.lock().expect("tokens lock");
             if let Some(cached) = state.access.get(account)
                 && cached.expiry.saturating_duration_since(Instant::now()) > MARGIN
@@ -113,7 +117,7 @@ impl Tokens {
                 return Err(TokenError::sign_in_again(account));
             };
             if let Some(flight) = state.flights.get(account) {
-                (flight.id, flight.refresh.clone())
+                flight.refresh.clone()
             } else {
                 let stored = state.stored(&self.keychain)?.clone();
                 let Some(refresh_token) = stored.refresh_tokens.get(account).cloned() else {
@@ -128,51 +132,70 @@ impl Tokens {
                 if !stored.clients.contains_key(account) {
                     state.set_client(&self.keychain, &client, account)?;
                 }
-                let oauth = self.oauth.clone();
-                let task = tokio::spawn(async move { oauth.refresh(&refresh_token, provider, &client, &scopes).await });
-                let refresh: Refresh =
-                    async move { task.await.unwrap_or_else(|error| Err(OAuthError::new("failed", error.to_string()))) }
-                        .boxed()
-                        .shared();
                 state.next_flight += 1;
                 let id = state.next_flight;
+                let oauth = self.oauth.clone();
+                let shared_state = self.state.clone();
+                let keychain = self.keychain.clone();
+                let account_name = account.to_string();
+                // Clean up `flights`, persist rotated refresh tokens, and cache the access token
+                // inside the spawned task itself so cancelling all waiters (e.g. FIRST_PAGE_TIMEOUT)
+                // never leaks a stale or stuck flight (MS-521).
+                let task = tokio::spawn(async move {
+                    let work = tokio::spawn(async move {
+                        tokio::time::timeout(
+                            REFRESH_TIMEOUT,
+                            oauth.refresh(&refresh_token, provider, &client, &scopes),
+                        )
+                        .await
+                        .unwrap_or_else(|_| Err(OAuthError::new("timeout", "The request timed out.")))
+                    });
+                    let outcome = work
+                        .await
+                        .unwrap_or_else(|error| Err(OAuthError::new("failed", error.to_string())));
+                    let mut state = shared_state.lock().expect("tokens lock");
+                    let current = state.flights.get(&account_name).is_some_and(|flight| flight.id == id);
+                    match outcome {
+                        Err(error) => {
+                            if current {
+                                state.flights.remove(&account_name);
+                            }
+                            if matches!(
+                                error.code.as_str(),
+                                "invalid_grant" | "interaction_required" | "consent_required" | "login_required"
+                            ) {
+                                Err(TokenError::sign_in_again(&account_name))
+                            } else {
+                                Err(TokenError::Failed(error.message))
+                            }
+                        }
+                        Ok(response) => {
+                            // A sign-in or removal meanwhile supersedes this flight.
+                            if current {
+                                state.flights.remove(&account_name);
+                                if let Some(rotated) = &response.refresh_token {
+                                    state.set_refresh_token(&keychain, rotated, &account_name)?;
+                                }
+                                let lifetime = Duration::from_secs(response.expires_in.unwrap_or(3600).max(0) as u64);
+                                state.access.insert(
+                                    account_name,
+                                    Access { token: response.access_token.clone(), expiry: Instant::now() + lifetime },
+                                );
+                            }
+                            Ok(response.access_token)
+                        }
+                    }
+                });
+                let refresh: Refresh = async move {
+                    task.await.unwrap_or_else(|error| Err(TokenError::Failed(error.to_string())))
+                }
+                .boxed()
+                .shared();
                 state.flights.insert(account.to_string(), Flight { id, refresh: refresh.clone() });
-                (id, refresh)
+                refresh
             }
         };
-        let result = refresh.await;
-        let mut state = self.state.lock().expect("tokens lock");
-        let current = state.flights.get(account).is_some_and(|flight| flight.id == id);
-        match result {
-            Err(error) => {
-                if current {
-                    state.flights.remove(account);
-                }
-                if matches!(
-                    error.code.as_str(),
-                    "invalid_grant" | "interaction_required" | "consent_required" | "login_required"
-                ) {
-                    return Err(TokenError::sign_in_again(account));
-                }
-
-                Err(TokenError::Failed(error.message))
-            }
-            Ok(response) => {
-                // The first waiter back records the result; a sign-in or removal meanwhile supersedes it.
-                if current {
-                    state.flights.remove(account);
-                    if let Some(rotated) = &response.refresh_token {
-                        state.set_refresh_token(&self.keychain, rotated, account)?;
-                    }
-                    let lifetime = Duration::from_secs(response.expires_in.unwrap_or(3600).max(0) as u64);
-                    state.access.insert(
-                        account.to_string(),
-                        Access { token: response.access_token.clone(), expiry: Instant::now() + lifetime },
-                    );
-                }
-                Ok(response.access_token)
-            }
-        }
+        refresh.await
     }
 
     /// Starts over from a fresh sign-in: stores `refresh_token` with the `client` that issued it,
@@ -442,5 +465,61 @@ mod tests {
         assert!(left.refresh_tokens.is_empty() && left.clients.is_empty());
         // The client stays remembered for the next sign-in.
         assert_eq!(left.last_clients["google"], picked);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_flight_clears_and_caches_after_caller_cancellation() {
+        let keychain = TestKeychain::new();
+        let mut sign_ins = SignIns::default();
+        sign_ins.refresh_tokens.insert("m@x.com".into(), "old".into());
+        sign_ins.clients.insert("m@x.com".into(), client("ms-client"));
+        keychain.0.store(&sign_ins).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let server = FakeServer::start(move |_| {
+            let call = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            Reply::json(serde_json::json!({
+                "access_token": format!("at{call}"),
+                "expires_in": 3600,
+                "refresh_token": "rotated-rt"
+            }))
+            .after(Duration::from_millis(80))
+        });
+        let shared = Arc::new(tokens(&keychain, &format!("{}/token", server.base), BuiltInClients::new()));
+
+        // Caller times out before the OAuth endpoint responds.
+        let timed_out = tokio::time::timeout(Duration::from_millis(15), shared.token("m@x.com")).await;
+        assert!(timed_out.is_err());
+
+        // Background task finishes on its own, clears `flights`, persists rotated RT, and caches AT.
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(!shared.state.lock().unwrap().flights.contains_key("m@x.com"));
+        assert_eq!(keychain.0.load().unwrap().refresh_tokens["m@x.com"], "rotated-rt");
+        assert_eq!(shared.token("m@x.com").await.unwrap(), "at1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Transient failure while caller is cancelled must also clear `flights` so a later caller retries.
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let err_counted = err_calls.clone();
+        let err_server = FakeServer::start(move |_| {
+            let call = err_counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                Reply::status(503, serde_json::json!({ "error": "temporarily_unavailable" }))
+                    .after(Duration::from_millis(80))
+            } else {
+                Reply::json(serde_json::json!({ "access_token": "recovered", "expires_in": 3600 }))
+            }
+        });
+        let mut sign_ins = keychain.0.load().unwrap();
+        sign_ins.refresh_tokens.insert("g@x.com".into(), "rt-g".into());
+        sign_ins.clients.insert("g@x.com".into(), client("g-client"));
+        keychain.0.store(&sign_ins).unwrap();
+        let shared_err = Arc::new(tokens(&keychain, &format!("{}/token", err_server.base), BuiltInClients::new()));
+        let timed_out = tokio::time::timeout(Duration::from_millis(15), shared_err.token("g@x.com")).await;
+        assert!(timed_out.is_err());
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(!shared_err.state.lock().unwrap().flights.contains_key("g@x.com"));
+        assert_eq!(shared_err.token("g@x.com").await.unwrap(), "recovered");
+        assert_eq!(err_calls.load(Ordering::SeqCst), 2);
     }
 }

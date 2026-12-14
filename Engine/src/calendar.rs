@@ -36,6 +36,31 @@ mod list;
 const FRESH: f64 = 5.0 * 60.0;
 /// How often the timer looks for copies that got old.
 const CHECK: Duration = Duration::from_secs(60);
+/// Hard upper bound for one account's calendar refresh so a stalled provider can never leave
+/// `account.fetching` stuck true indefinitely (MS-521).
+const CALENDAR_FETCH_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// RAII guard ensuring `account.fetching` is cleared even if `CalendarStore::fetch` panics or is
+/// cancelled (MS-521).
+struct FetchGuard {
+    store: Arc<CalendarStore>,
+    account: String,
+    active: bool,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.store.state();
+        if let Some(account) = state.accounts.get_mut(&self.account) {
+            account.fetching = false;
+        }
+        drop(state);
+        self.store.events.emit_soon("calendar");
+    }
+}
 /// The window fetched: from this many days back to this many on, counted from today.
 const PAST_DAYS: i64 = 7;
 const FUTURE_DAYS: i64 = 60;
@@ -332,7 +357,8 @@ impl CalendarStore {
         }
     }
 
-    async fn fetch(&self, name: String, provider: crate::Provider, interactive: bool) {
+    async fn fetch(self: Arc<Self>, name: String, provider: crate::Provider, interactive: bool) {
+        let mut guard = FetchGuard { store: self.clone(), account: name.clone(), active: true };
         loop {
             let Some((writes, choices, mut parts)) = ({
                 let state = self.state();
@@ -359,19 +385,29 @@ impl CalendarStore {
                         graph: &self.graph,
                         priority: if interactive { Priority::Interactive } else { Priority::Background },
                     };
-                    fetch_calendars(&remote, &choices, &mut parts, &from, &until).await.map_err(|error| error.message)
+                    tokio::time::timeout(
+                        CALENDAR_FETCH_TIMEOUT,
+                        fetch_calendars(&remote, &choices, &mut parts, &from, &until),
+                    )
+                    .await
+                    .unwrap_or_else(|_| Err(crate::api::ApiError::new(0, "Refreshing calendar timed out.")))
+                    .map_err(|error| error.message)
                 }
                 None => Err(format!("{name} needs to sign in again (Settings > Accounts).")),
             };
             let mut state = self.state();
             // A fetch that outlived its account's sign-out.
-            let Some(account) = state.accounts.get_mut(&name) else { return };
+            let Some(account) = state.accounts.get_mut(&name) else {
+                guard.active = false;
+                return;
+            };
             if account.writes != writes {
                 // Changed from here meanwhile: this answer may predate the change.
                 drop(state);
                 continue;
             }
             account.fetching = false;
+            guard.active = false;
             match result {
                 Ok((calendars, fetched)) => {
                     // Calendars gone from the list (unsubscribed, sharing taken back) go with their events.
@@ -729,5 +765,43 @@ impl UserStateHost for CalendarStateHost {
                 self.0.fetch_due(|_| false);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{FakeServer, Reply, cleanup, server_config, sign_in_all, wait_until};
+
+    #[test]
+    fn fetch_guard_clears_fetching_when_task_panics() {
+        let server = FakeServer::start(|_| Reply::status(404, serde_json::json!({})));
+        let config = server_config(&server);
+        sign_in_all(
+            &config,
+            &[serde_json::json!({
+                "id": "outlook@example.com",
+                "provider": "microsoft",
+                "label": "Outlook",
+                "scopes": ["openid", "https://graph.microsoft.com/Mail.ReadWrite", "https://graph.microsoft.com/Calendars.ReadWrite"]
+            })],
+        );
+        let engine = crate::Engine::start(config.clone());
+        let calendar = engine.core.calendar.clone();
+        wait_until("calendar account registered", || calendar.state().accounts.contains_key("outlook@example.com"));
+        calendar.state().accounts.get_mut("outlook@example.com").unwrap().fetching = true;
+        let store = calendar.clone();
+        let join = engine.runtime.block_on(async move {
+            tokio::spawn(async move {
+                let _guard = FetchGuard { store, account: "outlook@example.com".into(), active: true };
+                panic!("simulated calendar fetch panic");
+            })
+            .await
+        });
+        assert!(join.is_err());
+        assert!(!calendar.state().accounts["outlook@example.com"].fetching);
+        drop(calendar);
+        drop(engine);
+        cleanup(&config);
     }
 }

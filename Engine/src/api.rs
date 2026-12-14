@@ -361,6 +361,9 @@ pub fn retry(status: u16, body: &[u8]) -> Option<Retry> {
 
 /// Attempts at a request the provider keeps throttling before giving up.
 const RATE_LIMIT_ATTEMPTS: u32 = 6;
+/// Hard Tokio timeout wrapping each HTTP attempt (above `HTTP`'s 30 s client timeout) so a
+/// stalled hyper/h2 future can never hold a concurrency permit indefinitely (MS-521).
+const REQUEST_HARD_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// One request: method, URL, headers and body.
 #[derive(Clone, Debug)]
@@ -622,7 +625,6 @@ impl Api {
     ) -> Result<Response, ApiError> {
         let repeatable = idempotent.unwrap_or(request.method != reqwest::Method::POST);
         let semaphore = if priority == Priority::Interactive { &self.interactive } else { &self.background };
-        let _permit = semaphore.acquire().await.map_err(|_| ApiError::new(0, "The request was cancelled."))?;
         let mut refreshed = false;
         let mut attempt = 0u32;
         loop {
@@ -633,29 +635,41 @@ impl Api {
                 budget.spend(cost, priority).await;
             }
             let token = self.tokens.token(&self.account).await.map_err(ApiError::from)?;
-            let mut builder = HTTP.request(request.method.clone(), &request.url).bearer_auth(&token);
-            for (name, value) in &request.headers {
-                builder = builder.header(name, value);
-            }
-            if let Some(body) = &request.body {
-                builder = builder.body(body.clone());
-            }
-            let response = match builder.send().await {
-                Ok(response) => response,
+            // Hold the concurrency permit only across the actual HTTP round-trip, never across
+            // quota waits, token refreshes, or retry backoffs so one retrying request cannot
+            // starve sibling requests on the same account (MS-521).
+            let transport = {
+                let _permit = semaphore.acquire().await.map_err(|_| ApiError::new(0, "The request was cancelled."))?;
+                let mut builder = HTTP.request(request.method.clone(), &request.url).bearer_auth(&token);
+                for (name, value) in &request.headers {
+                    builder = builder.header(name, value);
+                }
+                if let Some(body) = &request.body {
+                    builder = builder.body(body.clone());
+                }
+                tokio::time::timeout(REQUEST_HARD_TIMEOUT, async move {
+                    let response = builder.send().await?;
+                    let status = response.status().as_u16();
+                    let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(String::from);
+                    let content_type = header("content-type");
+                    let retry_after = header("retry-after").and_then(|value| value.trim().parse::<f64>().ok());
+                    let body = response.bytes().await?.to_vec();
+                    Ok::<_, reqwest::Error>((status, content_type, retry_after, body))
+                })
+                .await
+            };
+            let (status, content_type, retry_after, body) = match transport {
+                Ok(Ok(reply)) => reply,
                 // A timeout already waited the client's whole 30 s: no second wait.
-                Err(error)
+                Ok(Err(error))
                     if repeatable && attempt < 3 && !error.is_timeout() && (error.is_connect() || error.is_request()) =>
                 {
                     tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
                     continue;
                 }
-                Err(error) => return Err(ApiError::new(0, network_message(&error))),
+                Ok(Err(error)) => return Err(ApiError::new(0, network_message(&error))),
+                Err(_) => return Err(ApiError::new(0, "The request timed out.")),
             };
-            let status = response.status().as_u16();
-            let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(String::from);
-            let content_type = header("content-type");
-            let retry_after = header("retry-after").and_then(|value| value.trim().parse::<f64>().ok());
-            let body = response.bytes().await.map_err(|error| ApiError::new(0, network_message(&error)))?.to_vec();
             match status {
                 200..=299 => return Ok(Response { status, content_type, body }),
                 401 if !refreshed => {
@@ -1170,5 +1184,71 @@ mod tests {
             let body = response.bytes().await.unwrap_or_else(|error| panic!("request {request}: {error:?}"));
             assert_eq!(body.len(), BODY);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_pause_releases_semaphore_permit_for_concurrent_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::oauth::{OAuth, OAuthClient, OAuthConfig, Provider};
+        use crate::testkit::{FakeServer, Reply};
+        use crate::tokens::SignedIn;
+
+        let name = format!("mailstream-api-permit-{}-{}", std::process::id(), crate::testkit::unique());
+        let dir = std::env::temp_dir().join(&name);
+        let keychain = crate::keychain::Keychain::new(format!("dev.mailstream.test.{name}"), &dir);
+        let oauth = Arc::new(OAuth::new(OAuthConfig::default()));
+        let tokens = Arc::new(Tokens::new(keychain, oauth, crate::BuiltInClients::new(), std::collections::HashMap::new()));
+        tokens
+            .install(
+                "me@x.com",
+                SignedIn { provider: Provider::Microsoft, scopes: vec![] },
+                &OAuthClient { id: "c".into(), secret: None },
+                "rt",
+                "at",
+                3600,
+            )
+            .unwrap();
+        let api = Arc::new(Api::graph("me@x.com", tokens)); // 1 background permit
+
+        let slow_calls = Arc::new(AtomicUsize::new(0));
+        let counted = slow_calls.clone();
+        let server = FakeServer::start(move |req| {
+            if req.path == "/slow" {
+                let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Reply::status(429, serde_json::json!({ "error": { "message": "throttled" } }))
+                        .header("Retry-After", "1");
+                }
+                return Reply::json(serde_json::json!({ "ok": true }));
+            }
+            Reply::json(serde_json::json!({ "fast": true }))
+        });
+
+        let api_slow = api.clone();
+        let slow_url = format!("{}/slow", server.base);
+        let slow_task = tokio::spawn(async move {
+            api_slow.send(Request::get(slow_url), Priority::Background, Some(true), 0).await
+        });
+
+        // Wait until the first request has hit 429 and entered its 1 s Retry-After pause.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while slow_calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let start = std::time::Instant::now();
+        let fast = api
+            .send(Request::get(format!("{}/fast", server.base)), Priority::Background, Some(true), 0)
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(fast.status, 200);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "second background request waited {elapsed:?} for the first request's Retry-After pause"
+        );
+        assert_eq!(slow_task.await.unwrap().unwrap().status, 200);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -371,6 +371,10 @@ impl ImapClient {
         self.state.lock().expect("IMAP state").disabled_until = Some(Instant::now() + DISABLED_COOLDOWN);
     }
 
+    pub(super) fn clear_disabled(&self) {
+        self.state.lock().expect("IMAP state").disabled_until = None;
+    }
+
     /// The held quick search's matches when they are `query`'s and still fresh.
     fn take_held(&self, query: &str) -> Option<Matches> {
         let mut state = self.state.lock().expect("IMAP state");
