@@ -9,6 +9,7 @@ pub mod seed;
 #[cfg(all(target_os = "macos", feature = "seed"))]
 pub mod shots;
 pub mod ui;
+pub mod updates;
 use nsh_core::{
     element::desktop::{current_window, window as app_window},
     prelude::*,
@@ -28,6 +29,7 @@ pub fn App() -> impl IntoElement {
     ui::compose::register_hooks();
     swipe::prefetch_preferences();
     desktop_menu::install();
+    updates::start();
     let mut win = app_window()
         .id("main")
         .title("Mailstream")

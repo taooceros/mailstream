@@ -411,7 +411,11 @@ All testing happens before that (MS-176): each code agent checks its own change 
 and one cheap agent then installs `main`'s tip for every issue waiting and checks only that the
 install worked. Automatic GPUI CI releases and signed Sparkle updates were removed in MS-519
 (`.github/workflows/publish-gpui-update.yml` runs only by hand, like Flutter's
-`.github/workflows/publish-update.yml`, paused since MS-300).
+`.github/workflows/publish-update.yml`, paused since MS-300). Mailstream NSH on macOS updates
+itself through Native Shell's own updater (MS-523, `NSH/src/updates.rs`): each push to `main`
+that changes it runs `.github/workflows/publish-nsh-update.yml`, which publishes a signed build
+to the `updates` release for the nightly's copies; the install batch's local installs carry no
+update configuration (`scripts/nsh-bundle.sh`'s `NSH_UPDATES`) and never update themselves.
 
 The code agent:
 

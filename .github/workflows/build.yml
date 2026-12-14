@@ -22,6 +22,9 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The whole history: the bundle's version counts its commits (below).
+          fetch-depth: 0
 
       - name: Toolchain
         run: |
@@ -34,18 +37,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: nsh-macos-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
+          key: nsh-macos-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'NSH/release/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
           restore-keys: nsh-macos-
 
       - name: Build NSH and CLI (release, macOS arm64)
         run: cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
 
       # An app bundle signed ad hoc without OAuth clients or push settings; signing in reads
-      # config.json from the support directory (scripts/app-config.sh).
+      # config.json from the support directory (scripts/app-config.sh). It updates itself to the
+      # signed builds publish-nsh-update.yml publishes (NSH_UPDATES, MS-523), numbered as they are
+      # (0.1.N, N the commits up to it), so it is never offered its own or an older commit.
       - name: App bundle and disk image
         run: |
           APP="build/dmg/Mailstream NSH.app"
-          ./scripts/nsh-bundle.sh "$APP"
+          NSH_UPDATES=1 BUILD_NUMBER=$(git rev-list --count HEAD) ./scripts/nsh-bundle.sh "$APP"
           ./scripts/sign.sh "$APP"
           ln -s /Applications build/dmg/Applications
           hdiutil create -volname "Mailstream NSH" -srcfolder build/dmg -fs HFS+ -format UDZO -ov Mailstream-NSH-macos-arm64.dmg
@@ -305,7 +310,7 @@ jobs:
           - Android (arm64-v8a): \`mailstream-nsh-arm64-release.apk\`
           - Linux headless CLI (static musl): \`mailstream-linux-x86_64.tar.gz\`, \`mailstream-linux-aarch64.tar.gz\`
 
-          macOS (\`Mailstream-NSH-macos-arm64.dmg\`): \`Mailstream NSH.app\` is signed ad hoc without bundled OAuth clients or push settings (reads \`config.json\` from the support directory). After dragging to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream NSH.app\"\` before the first launch.
+          macOS (\`Mailstream-NSH-macos-arm64.dmg\`): \`Mailstream NSH.app\` is signed ad hoc without bundled OAuth clients or push settings (reads \`config.json\` from the support directory). After dragging to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream NSH.app\"\` before the first launch. It then updates itself to the signed builds in the \`updates\` release (Mailstream > Check for Updates…).
 
           Linux desktop (\`Mailstream-NSH-linux-*.tar.gz\`): contains \`mailstream-nsh\` and \`mailstream\` linked against system glibc and GTK 4 (built on Ubuntu 24.04; requires glibc >= 2.39 and GTK >= 4.14).
 

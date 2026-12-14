@@ -31,7 +31,10 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
-nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg"] }
+# `updater`: NSH's self-update (`nsh/updater`, MS-523), active only in bundles that carry an
+# update configuration (`src/updates.rs`); `nsh-base` for its update prompt's UI set.
+nsh-base = { version = "0.9", default-features = false }
+nsh-platform-macos = { version = "0.9", default-features = false, features = ["svg", "updater"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGEvent", "CGEventTypes", "CGImage"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "CAGradientLayer", "CALayer", "CATransaction"] }

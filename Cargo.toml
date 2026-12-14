@@ -19,6 +19,7 @@ members = [
     "NSH/crates/chat",
     "NSH/crates/calendar",
     "NSH/crates/settings",
+    "NSH/release",
 ]
 default-members = [
     "Engine",
@@ -33,6 +34,7 @@ default-members = [
     "NSH/crates/chat",
     "NSH/crates/calendar",
     "NSH/crates/settings",
+    "NSH/release",
 ]
 # Not members: the patched copies of crates.io crates ([patch.crates-io] below) in GPUI/vendor and
 # Engine/vendor, AndroidPoc's vendored gpui-mobile, and Flutter's Linux runner, which only Flutter's

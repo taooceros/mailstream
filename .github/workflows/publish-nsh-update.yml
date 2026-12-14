@@ -1,0 +1,104 @@
+name: Publish signed NSH update
+
+# Mailstream NSH on macOS updates itself through NSH's own updater (MS-523, NSH/src/updates.rs):
+# every push to main that changes the app builds it, signs it with the shared certificate,
+# prepares its archive and signed latest.json (NSH/release) and publishes them to the `updates`
+# release (scripts/publish-nsh-update.py), which installed copies check.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'NSH/**'
+      - 'Engine/**'
+      - 'FFI/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/nsh-bundle.sh'
+      - 'scripts/apple-tagger.py'
+      - 'scripts/sign.sh'
+      - 'scripts/release-sign.sh'
+      - 'scripts/ci-publish.sh'
+      - 'scripts/publish-nsh-update.py'
+      - '.github/workflows/publish-nsh-update.yml'
+  workflow_dispatch:
+
+# One publication at a time, in push order, never cancelled halfway.
+concurrency:
+  group: publish-nsh-update
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: updates
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
+      UPDATE_PUBLIC_KEY: ${{ vars.MAILSTREAM_UPDATE_PUBLIC_KEY }}
+      NSH_UPDATES: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The whole history: the version counts its commits.
+          fetch-depth: 0
+      - name: Require configured trust and signing material
+        env:
+          HAS_CERTIFICATE: ${{ secrets.MAILSTREAM_SIGNING_P12 != '' }}
+          HAS_CERTIFICATE_PASSWORD: ${{ secrets.MAILSTREAM_SIGNING_P12_PASSWORD != '' }}
+          HAS_UPDATE_KEY: ${{ secrets.MAILSTREAM_UPDATE_PRIVATE_KEY != '' }}
+        run: |
+          test -n "$UPDATE_PUBLIC_KEY" || { echo 'Missing approved public update key'; exit 1; }
+          test "$HAS_CERTIFICATE" = true || { echo 'Missing shared Apple signing certificate'; exit 1; }
+          test "$HAS_CERTIFICATE_PASSWORD" = true || { echo 'Missing Apple signing certificate password'; exit 1; }
+          test "$HAS_UPDATE_KEY" = true || { echo 'Missing update signing seed'; exit 1; }
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          cargo --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nsh-macos-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'NSH/release/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
+          restore-keys: nsh-macos-
+      # 0.1.N, N the commits up to this one, as the nightly's bundle numbers itself, so a copy is
+      # never offered the build of its own or an earlier commit (scripts/publish-nsh-update.py).
+      - name: Choose build number
+        run: echo "BUILD_NUMBER=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+      - name: Build release
+        run: |
+          echo "Building Mailstream NSH 0.1.$BUILD_NUMBER"
+          cargo build --release -p mailstream-nsh -p mailstream-engine -p mailstream-nsh-release \
+            --bin mailstream-nsh --bin mailstream --bin mailstream-nsh-release
+          ./scripts/nsh-bundle.sh
+      - name: Release notes
+        run: |
+          mkdir -p build
+          printf '[`%s`](https://github.com/%s/commit/%s) %s\n' "$(printf '%s' "$GITHUB_SHA" | cut -c1-8)" \
+            "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$(git log -1 --format=%s)" > build/update-notes.md
+      - name: Sign and prepare authenticated package
+        env:
+          CERTIFICATE: ${{ secrets.MAILSTREAM_SIGNING_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAILSTREAM_SIGNING_P12_PASSWORD }}
+          UPDATE_KEY: ${{ secrets.MAILSTREAM_UPDATE_PRIVATE_KEY }}
+          UPDATE_NOTES: build/update-notes.md
+        run: ./scripts/ci-publish.sh 'build/Mailstream NSH.app'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Mailstream-NSH-authenticated-update-${{ github.sha }}
+          path: build/update/
+          retention-days: 14
+      - name: Publish to the updates release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/publish-nsh-update.py publish build/update

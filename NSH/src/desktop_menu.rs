@@ -2,7 +2,8 @@
 //! aligned with `GPUI/src/lib.rs::menus()` and extended with `Mailbox` navigation.
 //!
 //! Menu structure (unified with `GPUI/src/lib.rs::menus()` and AppKit `AppDelegate.swift`):
-//! - **Mailstream**: About, Settings… (`⌘,`), Hide / Hide Others / Show All, Quit (`⌘Q`)
+//! - **Mailstream**: About, Check for Updates… (published macOS bundles only, `updates`),
+//!   Settings… (`⌘,`), Hide / Hide Others / Show All, Quit (`⌘Q`)
 //! - **File**: New Message (`⌘N`), New Chat (`⌥⌘N`), Close Draft / Conversation / Window (`⌘W`)
 //! - **Edit**: Undo, Redo, Cut, Copy, Paste, Select All, Find… (`⌘F`)
 //! - **View**: Show/Hide Sidebar (`⌃⌘S` on macOS, `Ctrl+\` elsewhere), Back (`⌘[`), Mail (`⌘1`),
@@ -27,6 +28,7 @@ use nsh_core::prelude::*;
 use crate::engine::MailboxRole;
 use crate::store::{self, MailboxTarget, ReplyMode, Section};
 use crate::ui::{self, calendar, chat, compose, list, shortcuts};
+use crate::updates;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MenuState {
@@ -150,19 +152,23 @@ pub fn install() {
                 // 1. Mailstream (App menu)
                 MenuItem::submenu(
                     "Mailstream",
-                    [
-                        MenuItem::role(MenuRole::About).label("About Mailstream"),
-                        MenuItem::separator(),
-                        MenuItem::new("Settings…")
-                            .shortcut("mod+,")
-                            .on_select(|| store::select_section(Section::Settings)),
-                        MenuItem::separator(),
-                        MenuItem::role(MenuRole::Hide).label("Hide Mailstream"),
-                        MenuItem::role(MenuRole::HideOthers),
-                        MenuItem::role(MenuRole::ShowAll),
-                        MenuItem::separator(),
-                        MenuItem::role(MenuRole::Quit).label("Quit Mailstream"),
-                    ],
+                    [MenuItem::role(MenuRole::About).label("About Mailstream")]
+                        .into_iter()
+                        .chain(updates::enabled().then(|| {
+                            MenuItem::new("Check for Updates…").on_select(updates::check_now)
+                        }))
+                        .chain([
+                            MenuItem::separator(),
+                            MenuItem::new("Settings…")
+                                .shortcut("mod+,")
+                                .on_select(|| store::select_section(Section::Settings)),
+                            MenuItem::separator(),
+                            MenuItem::role(MenuRole::Hide).label("Hide Mailstream"),
+                            MenuItem::role(MenuRole::HideOthers),
+                            MenuItem::role(MenuRole::ShowAll),
+                            MenuItem::separator(),
+                            MenuItem::role(MenuRole::Quit).label("Quit Mailstream"),
+                        ]),
                 ),
                 // 2. File
                 MenuItem::submenu(

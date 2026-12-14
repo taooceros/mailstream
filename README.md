@@ -97,6 +97,8 @@ Pre-built NSH releases for macOS (`Mailstream-NSH-macos-arm64.dmg`), Linux deskt
 > ```sh
 > xattr -dr com.apple.quarantine "/Applications/Mailstream NSH.app"
 > ```
+>
+> The macOS app from the nightly then keeps itself up to date: every push to `main` that changes it publishes a signed build to the `updates` release (`.github/workflows/publish-nsh-update.yml`), which the app checks through Native Shell's built-in updater shortly after launch and every 6 hours, and on **Mailstream › Check for Updates…**. Copies installed with `./scripts/install.sh` don't update themselves.
 
 ---
 

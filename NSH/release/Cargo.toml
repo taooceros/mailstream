@@ -1,0 +1,11 @@
+[package]
+name = "mailstream-nsh-release"
+version = "0.1.0"
+edition = "2024"
+description = "Prepares Mailstream NSH's signed self-updates for NSH's updater (MS-523)"
+publish = false
+
+[dependencies]
+# The same crate (and Cargo.lock version) the app checks its updates with.
+nsh-updater = "0.9"
+serde_json = "1"

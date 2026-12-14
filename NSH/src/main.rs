@@ -121,6 +121,18 @@ fn main() -> std::process::ExitCode {
         mailstream_nsh::notifications::install_macos_delegate();
         mailstream_nsh::swipe::install_macos_trackpad_monitor();
         force_appkit_appearance(appearance);
+        // A published bundle updates itself (MS-523): NSH reads its update configuration as the
+        // asset `nsh-updater.json`, keeps downloads and the prompt's choices in `updates/` of the
+        // data folder (else `Application Support/default`, the Rust root having no app id), and
+        // asks in `nsh/base`'s update window (its `text_view` part), else in a plain alert.
+        if let Some(assets) = mailstream_nsh::updates::assets_dir() {
+            options.asset_base = Some(nsh_core::image::AssetBase::Directory(assets));
+            options.data_dir = Some(mailstream_engine::support_directory().join("NSH"));
+            platform::set_ui_sets(vec![nsh_base::registry_of([
+                nsh_base::parts::core as nsh_base::parts::Part,
+                nsh_base::parts::text_view,
+            ])]);
+        }
     }
 
     let result = platform::run_app(
