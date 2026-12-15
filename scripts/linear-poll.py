@@ -77,19 +77,20 @@ writes as the app's profile URL) goes to that machine alone, whatever the issue:
 user and the other machines address it. Another machine's app reaches it only that way. Labels and
 teams play no part in who works a delegated issue.
 Routing (MS-388): one poller, the router (ROUTER, an app id, default the Mac's `mac-omp`; empty
-turns routing off), delegates the issues the user filed and nobody delegated, so they reach a
+turns routing off), delegates the `MS` issues the user filed and nobody delegated, so they reach a
 machine; the other pollers never do, so two of them can't race or, running different versions of
-the rule, undo each other. Each full pass it reads up to 20 issues in Todo (state type
-`unstarted`), delegated to nobody, filed by a workspace member at least ROUTE_AFTER seconds ago
+the rule, undo each other. The router and its machine rules cover team ROUTED_TEAM (`MS`) alone
+(MS-525): it never reads, delegates or comments on an issue of any other team (`WIN`, `MRV`,
+`HET`), which stays with whoever the user delegates it to. Each full pass it reads up to 20 `MS`
+issues in Todo (state type `unstarted`), delegated to nobody, filed by a workspace member at least ROUTE_AFTER seconds ago
 (default 120: time for the user to delegate or mention a machine themselves) and without
 sub-issues (a parent is tracked through them), and skips any with a comment by an app (a machine
 already answered there, or it was routed before) or a comment naming a machine's app (that machine
 has it). Agents' own issues are never routed: their creator is an app. Each goes to the machine
-whose app its title or description names, when it names exactly one; else an `MS` issue naming
-macOS-only work (MAC_TERMS: Mac, macOS, AppKit, Liquid Glass, Xcode, `/Applications`, `bench.sh`,
+whose app its title or description names, when it names exactly one; else, when it names macOS-only work
+(MAC_TERMS: Mac, macOS, AppKit, Liquid Glass, Xcode, `/Applications`, `bench.sh`,
 signing and notarizing, Keychain, the menu bar, ⌘ shortcuts; AGENTS.md, Polling session, MS-254)
-and no Linux (LINUX_TERMS) to `mac-omp`; else its team's machine (TEAM_APPS: `MS` to `linux-omp`,
-`WIN` to `windows-omp`, `MRV` and `HET` to `saturn-omp`); a team without one stays undelegated.
+and no Linux (LINUX_TERMS), to `mac-omp`; else to `linux-omp`.
 Right before writing it reads the issue again and skips it when any of that changed. It sets the
 delegate (that machine's poller claims it on its next pass, as for any delegation), records a
 `routed` event in the ledger (scripts/poll_ledger.py) and comments on the issue where it sent it
@@ -205,7 +206,7 @@ FORMER = {MAC_OMP: [OMP]}  # see Machines
 CURRENT = {old: app for app, olds in FORMER.items() for old in olds}
 ROUTER = os.environ.get("ROUTER", MAC_OMP)  # see Routing
 ROUTE_AFTER = int(os.environ.get("ROUTE_AFTER", "120"))
-TEAM_APPS = {"MS": LINUX_OMP, "WIN": WINDOWS_OMP, "MRV": SATURN_OMP, "HET": SATURN_OMP}
+ROUTED_TEAM = "MS"  # the only team the router touches (Routing, MS-525)
 MAC_TERMS = re.compile(  # macOS-only work (AGENTS.md, Polling session, MS-254); `mac` also matches `macos27`, `mac上`
     r"(?<![a-z])(?:mac(?:os|book)?|osx|appkit|xcode|keychain|apple intelligence|liquid glass|menu ?bar|dmg)(?![a-z])"
     r"|(?<![a-z])(?:codesign|notari[sz]|cmd ?[+-])|bench\.sh|/applications(?![a-z])|mailstream\.app|⌘|液态玻璃|菜单栏|钥匙串",
@@ -494,7 +495,8 @@ ROUTE_FIELDS = """{ id identifier title description team { key } delegate { id }
 
 UNROUTED = """
   unrouted: issues(first: 20, orderBy: createdAt, filter: { delegate: { null: true },
-    state: { type: { eq: "unstarted" } }, creator: { app: { eq: false } }, createdAt: { lt: $before } }) {
+    state: { type: { eq: "unstarted" } }, team: { key: { eq: \"""" + ROUTED_TEAM + """\" } }, creator: { app: { eq: false } },
+    createdAt: { lt: $before } }) {
     nodes """ + ROUTE_FIELDS + """ }"""
 
 ROUTE_CHECK = "query($id: String!) { issue(id: $id) " + ROUTE_FIELDS + " }"
@@ -753,24 +755,25 @@ def plan(data, running, known):
 
 
 def routable(issue, apps):
-    """Whether the router may delegate an issue (Routing): in Todo, delegated to nobody, filed by a
-    member, without sub-issues, and no comment on it by an app or naming a machine's app."""
-    return (issue["delegate"] is None and issue["state"]["type"] == "unstarted" and member(issue["creator"])
+    """Whether the router may delegate an issue (Routing): in team ROUTED_TEAM, in Todo, delegated to
+    nobody, filed by a member, without sub-issues, and no comment on it by an app or naming a
+    machine's app."""
+    return (issue["team"]["key"] == ROUTED_TEAM and issue["delegate"] is None
+            and issue["state"]["type"] == "unstarted" and member(issue["creator"])
             and not issue["children"]["nodes"]
             and not any((c["user"] or {}).get("app") is True or named(c["body"], apps) for c in issue["comments"]["nodes"]))
 
 
 def destination(issue, apps):
-    """The app an issue nobody delegated goes to and why (Routing); None when its team has no machine."""
+    """The app an `MS` issue nobody delegated goes to and why (Routing)."""
     text = f"{issue['title']}\n{issue['description'] or ''}"
     names = {CURRENT.get(app, app) for app in named(text, apps)}
     if len(names) == 1:
         return names.pop(), "named"
-    team = issue["team"]["key"]
-    mac = MAC_TERMS.search(text) if team == "MS" else None
+    mac = MAC_TERMS.search(text)
     if mac and not LINUX_TERMS.search(text):
         return MAC_OMP, f"mac:{mac.group(0)}"
-    return (TEAM_APPS[team], "team") if team in TEAM_APPS else None
+    return LINUX_OMP, "team"
 
 
 def route_note(line, error):
@@ -784,11 +787,9 @@ def route_note(line, error):
         reason = f"标题或描述里点名了 {to}。"
     elif why.startswith("mac:"):
         reason = f"它提到「{why[4:]}」，按 AGENTS.md 属于需要 macOS 的工作，交给 Mac。"
-    elif line["team"] == "MS":
+    else:
         reason = ("Mailstream 的工作默认交给 Linux，标题和描述里没有需要 macOS 的内容（AGENTS.md 的标准：macOS 打包签名、"
                   "装到 /Applications、bench.sh、Mac 菜单和快捷键、AppKit 版、Liquid Glass）。")
-    else:
-        reason = f"{line['team']} 团队的 issue 都交给这台机器。"
     return (f"{TAG} 这个 issue 建好后一直没指派给任何机器，已自动指派给 {to}，它的轮询会接手。依据：{reason}"
             "指派错了就直接改 delegate；接手的 agent 发现它要另一台机器做，也会转过去。（MS-388）")
 
