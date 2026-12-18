@@ -18,6 +18,7 @@ on:
       - 'scripts/sign.sh'
       - 'scripts/release-sign.sh'
       - 'scripts/ci-publish.sh'
+      - 'scripts/ci-certificate.sh'
       - 'scripts/publish-nsh-update.py'
       - '.github/workflows/publish-nsh-update.yml'
   workflow_dispatch:

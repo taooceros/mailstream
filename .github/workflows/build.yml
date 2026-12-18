@@ -18,8 +18,12 @@ jobs:
   macos:
     runs-on: macos-26
     timeout-minutes: 60
+    # The `updates` environment holds the shared signing certificate and admits main only, so
+    # builds of main sign with it and pull requests build without it (ad hoc).
+    environment: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'updates' || '' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.4.app/Contents/Developer
+      SIGNED: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,15 +47,25 @@ jobs:
       - name: Build NSH and CLI (release, macOS arm64)
         run: cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
 
-      # An app bundle signed ad hoc without OAuth clients or push settings; signing in reads
-      # config.json from the support directory (scripts/app-config.sh). It updates itself to the
-      # signed builds publish-nsh-update.yml publishes (NSH_UPDATES, MS-523), numbered as they are
-      # (0.1.N, N the commits up to it), so it is never offered its own or an older commit.
+      # An app bundle without OAuth clients or push settings; signing in reads config.json from
+      # the support directory (scripts/app-config.sh). On main it is signed with the shared
+      # certificate like the updates (release-sign.sh), so macOS lets every later build read the
+      # saved sign-ins; an ad-hoc bundle is pinned to its own hash and leaves them alone
+      # (Engine/src/keychain.rs). It updates itself to the signed builds publish-nsh-update.yml
+      # publishes (NSH_UPDATES, MS-523), numbered as they are (0.1.N, N the commits up to it), so
+      # it is never offered its own or an older commit.
       - name: App bundle and disk image
+        env:
+          CERTIFICATE: ${{ secrets.MAILSTREAM_SIGNING_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAILSTREAM_SIGNING_P12_PASSWORD }}
         run: |
           APP="build/dmg/Mailstream NSH.app"
           NSH_UPDATES=1 BUILD_NUMBER=$(git rev-list --count HEAD) ./scripts/nsh-bundle.sh "$APP"
-          ./scripts/sign.sh "$APP"
+          if [ "$SIGNED" = true ]; then
+            ./scripts/ci-certificate.sh ./scripts/release-sign.sh "$APP" "$GITHUB_SHA"
+          else
+            ./scripts/sign.sh "$APP"
+          fi
           ln -s /Applications build/dmg/Applications
           hdiutil create -volname "Mailstream NSH" -srcfolder build/dmg -fs HFS+ -format UDZO -ov Mailstream-NSH-macos-arm64.dmg
 
@@ -310,7 +324,7 @@ jobs:
           - Android (arm64-v8a): \`mailstream-nsh-arm64-release.apk\`
           - Linux headless CLI (static musl): \`mailstream-linux-x86_64.tar.gz\`, \`mailstream-linux-aarch64.tar.gz\`
 
-          macOS (\`Mailstream-NSH-macos-arm64.dmg\`): \`Mailstream NSH.app\` is signed ad hoc without bundled OAuth clients or push settings (reads \`config.json\` from the support directory). After dragging to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream NSH.app\"\` before the first launch. It then updates itself to the signed builds in the \`updates\` release (Mailstream > Check for Updates…).
+          macOS (\`Mailstream-NSH-macos-arm64.dmg\`): \`Mailstream NSH.app\` is signed with the shared Apple Development certificate (team K7HG6KZNNP, not notarized) without bundled OAuth clients or push settings (reads \`config.json\` from the support directory). After dragging to Applications, run \`xattr -dr com.apple.quarantine \"/Applications/Mailstream NSH.app\"\` before the first launch. It then updates itself to the signed builds in the \`updates\` release (Mailstream > Check for Updates…).
 
           Linux desktop (\`Mailstream-NSH-linux-*.tar.gz\`): contains \`mailstream-nsh\` and \`mailstream\` linked against system glibc and GTK 4 (built on Ubuntu 24.04; requires glibc >= 2.39 and GTK >= 4.14).
 
