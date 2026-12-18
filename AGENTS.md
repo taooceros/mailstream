@@ -405,6 +405,10 @@ it is not moved mid-way.
 - Test only what you changed: build, then exercise the parts your change touches (the view, flow
   or command you edited). Don't re-run the whole app checklist or every CLI case after each
   change; we iterate in small steps.
+- A unit test that needs tens of seconds (device sync at scale, say) is `#[ignore = "slow: …"]`
+  and named `slow_…`: `cargo test` skips it, and `build.yml`'s `engine-slow-tests` runs every
+  one on each pull request and push (`cargo test -p mailstream-engine --lib -- --ignored slow_`).
+  Run it yourself only when you change what it covers.
 
 ## Release delivery
 

@@ -450,6 +450,44 @@ async fn reopen_recovers_missing_blobs_and_persists_vouched_issuer() {
     b.shutdown().await;
 }
 
+/// Joining a group that already holds many entries used to wedge sync for good: the docs actor
+/// waited on the live actor, the live actor on the events `follow` had not taken, and `follow`
+/// on a read only the docs actor could answer. 300 entries already wedged it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: ~7 s of loopback sync; CI's engine-slow-tests runs it"]
+async fn slow_joining_a_group_with_many_entries_takes_them_all_and_stays_responsive() {
+    use crate::tagging::{Category, SyncedTag};
+
+    const TAGS: usize = 300;
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup = MemoryLookup::new();
+    let a = open(&folder_a, &lookup).await;
+    let b = open(&folder_b, &lookup).await;
+    a.create_group().await.unwrap();
+    let tag = SyncedTag { category: Category::Newsletter, to_respond: false, labels: Vec::new(), waiting_until: None, manual: false };
+    let writes = (0..TAGS).map(|n| (format!("<msg-{n}@mail.example.com>"), Some(tag.clone()), 1_000)).collect();
+    a.set_tags(writes).await.unwrap();
+
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+    let start = Instant::now();
+    loop {
+        let tags = tokio::time::timeout(Duration::from_secs(3), b.tags_snapshot())
+            .await
+            .expect("B's sync stopped answering while taking the group's entries")
+            .unwrap()
+            .tags;
+        if tags.len() == TAGS {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "B took {} of {TAGS} tags", tags.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let status = tokio::time::timeout(Duration::from_secs(3), b.status()).await.expect("B's status stopped answering");
+    assert!(status.namespace.is_some());
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 /// MS-503: conversation tags (including `<msg@id>` and `/` fallback keys), tombstones and
 /// `v1/tag-epoch` sync between paired replicas, survive `create_group` carryover (dropping
 /// pre-epoch tags), and stay isolated from `core_snapshot()`.

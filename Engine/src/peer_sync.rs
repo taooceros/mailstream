@@ -1960,6 +1960,12 @@ impl Record {
 
 /// Counts the group's remote changes once readable, and lets in (or shuts out) the devices `doc`
 /// admits (or removed) as those entries become readable.
+///
+/// Never awaits the doc itself: iroh-docs' actor waits on the live actor to take each inserted
+/// entry's event, and the live actor on this loop to take it, so a doc read here wedges all
+/// three once a large sync fills their channels. The gate reloads in a task of its own instead,
+/// once per burst of admissions and downloads, and counts a change after each reload so what
+/// follows the changes sees the devices it lets in.
 fn follow<E: Send + 'static>(
     events: impl Stream<Item = std::result::Result<LiveEvent, E>> + Send + 'static,
     changes: watch::Sender<u64>,
@@ -1968,6 +1974,19 @@ fn follow<E: Send + 'static>(
     inner: Weak<Inner>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let reload = Arc::new(Notify::new());
+        let loader = tokio::spawn({
+            let (reload, doc, changes) = (reload.clone(), doc.clone(), changes.clone());
+            async move {
+                loop {
+                    reload.notified().await;
+                    gate.load(&doc).await;
+                    changes.send_modify(|count| *count += 1);
+                }
+            }
+        });
+        // Aborting `follow` drops this future, and with it the loader.
+        let _loader = AbortOnDrop(loader);
         let mut events = pin!(events);
         while let Some(event) = events.next().await {
             let admission = matches!(
@@ -1977,7 +1996,7 @@ fn follow<E: Send + 'static>(
             );
             // A value that finished downloading may be an admission's or a removal's.
             if admission || matches!(event, Ok(LiveEvent::ContentReady { .. })) {
-                gate.load(&doc).await;
+                reload.notify_one();
             }
             if let Ok(
                 LiveEvent::InsertRemote { ref entry, content_status: ContentStatus::Complete, .. },
@@ -2009,6 +2028,15 @@ fn follow<E: Send + 'static>(
             }
         }
     })
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Realigns after each network change and wake while `inner` lives, and runs a low-frequency
