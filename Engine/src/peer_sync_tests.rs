@@ -57,6 +57,7 @@ async fn paired_devices_converge_after_editing_offline() {
     .await;
     assert_eq!(trusted(&paired, "alice@example.com"), Some(Stamped { value: true, at: 1_000 }));
     assert_eq!(paired.devices[&id_a].platform, std::env::consts::OS);
+    assert!(!paired.devices[&id_a].outdated(), "a device of this build speaks its protocols");
     until("A to see B", &a, |snapshot| snapshot.devices.contains_key(&id_b)).await;
     assert_eq!(a.status().await.namespace, b.status().await.namespace);
     assert!(*changes.borrow_and_update() > 0, "B counted A's entries as changes");
@@ -448,6 +449,20 @@ async fn reopen_recovers_missing_blobs_and_persists_vouched_issuer() {
     assert!(recovered.pending.is_empty(), "all missing blobs recovered: {recovered:#?}");
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// MS-529: a device record from before versions were recorded reads as outdated, so its device is
+/// asked to update; one listing every protocol this build speaks does not.
+#[test]
+fn a_device_record_without_this_builds_protocols_is_outdated() {
+    use crate::peer_sync::{Device, PROTOCOLS};
+
+    let old: Device = serde_json::from_str(r#"{"name":"Pixel","platform":"android","lastSeen":1}"#).unwrap();
+    assert!(old.outdated());
+    let current = Device { protocols: PROTOCOLS.iter().map(|p| p.to_string()).collect(), ..old.clone() };
+    assert!(!current.outdated());
+    let partial = Device { protocols: vec!["docs/0".into()], ..old };
+    assert!(partial.outdated());
 }
 
 /// Joining a group that already holds many entries used to wedge sync for good: the docs actor

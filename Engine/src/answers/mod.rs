@@ -134,6 +134,12 @@ pub struct SyncDevice {
     /// Gets this group's signed-in accounts (MS-376): admitted, with a credential key announced.
     #[serde(default)]
     pub accounts: bool,
+    /// The app's version it reported; None when it reported none (MS-529).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Lacks a sync protocol this device speaks: it should update Mailstream (MS-529).
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 /// Cross-device settings sync (`sync.status`, `sync.enable`, …).

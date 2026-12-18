@@ -2675,6 +2675,10 @@ impl Settings {
                     if peer.accounts {
                         meta.push_str(" · Has your accounts");
                     }
+                    if let Some(version) = &peer.version {
+                        meta.push_str(&format!(" · {version}"));
+                    }
+                    let outdated = peer.outdated;
                     let id = peer.id.clone();
                     let device = div()
                         .flex()
@@ -2688,7 +2692,13 @@ impl Settings {
                                 .flex_col()
                                 .gap(px(2.))
                                 .child(div().font_weight(FontWeight::MEDIUM).truncate().child(peer.name.clone()))
-                                .child(div().text_size(px(text::CAPTION)).text_color(p.muted).truncate().child(meta)),
+                                .child(div().text_size(px(text::CAPTION)).text_color(p.muted).truncate().child(meta))
+                                .when(outdated, |d| {
+                                    // MS-529: it lacks a sync protocol this device speaks.
+                                    d.child(div().text_size(px(text::CAPTION)).text_color(p.danger).child(
+                                        "Runs an older Mailstream: update it on that device to keep syncing.",
+                                    ))
+                                }),
                         )
                         .child(
                             button(

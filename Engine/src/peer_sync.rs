@@ -22,7 +22,9 @@
 //! - `v1/trusted/<lowercased address>`: `{"trusted": true|false, "at": …}`; untrusting writes
 //!   `trusted: false` (a tombstone), never deletes.
 //! - `v1/setting/<key>`: `{"value": <json>, "at": …}`.
-//! - `v1/meta/device/<endpoint id>`: `{"name": …, "platform": …, "lastSeen": …}`.
+//! - `v1/meta/device/<endpoint id>`: `{"name": …, "platform": …, "lastSeen": …, "version": …,
+//!   "protocols": […]}`: `version` the app's (left out outside an app), `protocols` the sync
+//!   protocols it speaks (PROTOCOLS, MS-529); a record without them is from before MS-529.
 //! - `v1/admit/<endpoint id>`: `{"by": <endpoint id>, "at": …}`: device `by` admitted it; with
 //!   `"removed": true`, device `by` removed it from the group (MS-396). The latest `at` holds.
 //! - `v1/account/<lowercased address>` (MS-376): `{"record": <accounts.json record>|null, "at": …}`;
@@ -128,6 +130,9 @@ const PREFIX: &str = "v1/";
 const TRUSTED: &str = "v1/trusted/";
 const SETTING: &str = "v1/setting/";
 const DEVICE: &str = "v1/meta/device/";
+/// The sync protocols this build speaks, which every device writes into its record (MS-529): a
+/// device lacking one of them is out of date and asked to update (MS-527 moves to Loro next).
+pub const PROTOCOLS: &[&str] = &["docs/1"];
 const ADMITTED: &str = "v1/admit/";
 /// The door's ALPN ([`Door`]).
 const ADMIT_ALPN: &[u8] = b"mailstream/admit/1";
@@ -204,6 +209,19 @@ pub struct Device {
     pub platform: String,
     /// Unix ms.
     pub last_seen: u64,
+    /// The app's version; None from tools, tests and devices from before MS-529.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The sync protocols it speaks; empty from devices from before MS-529.
+    #[serde(default)]
+    pub protocols: Vec<String>,
+}
+
+impl Device {
+    /// Whether it lacks a sync protocol this build speaks, and so should update (MS-529).
+    pub fn outdated(&self) -> bool {
+        PROTOCOLS.iter().any(|protocol| !self.protocols.iter().any(|spoken| spoken == protocol))
+    }
 }
 
 /// The group's state as this replica reads it.
@@ -1478,7 +1496,13 @@ impl Inner {
 
     /// Records this device's name, platform and the time in the group.
     async fn describe(&self, doc: &Doc) -> Result<()> {
-        let device = Device { name: device_name(), platform: std::env::consts::OS.to_string(), last_seen: now_ms() };
+        let device = Device {
+            name: device_name(),
+            platform: std::env::consts::OS.to_string(),
+            last_seen: now_ms(),
+            version: crate::bundle::short_version(),
+            protocols: PROTOCOLS.iter().map(|protocol| protocol.to_string()).collect(),
+        };
         self.put(doc, format!("{DEVICE}{}", self.endpoint().id()), &device).await
     }
 
