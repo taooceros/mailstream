@@ -543,7 +543,7 @@ async fn batch_get<T: serde::de::DeserializeOwned>(
             Ok(api::multipart_parts(&response.body, &response_boundary))
         }
     };
-    api.batch(ids.to_vec(), batch_size(unit_cost), "Gmail", true, send, |id, part| match part.status {
+    api.batch(ids.to_vec(), batch_size(unit_cost), "Gmail", true, priority, send, |id, part| match part.status {
         200 => {
             let value =
                 serde_json::from_slice::<T>(&part.body).map_err(|error| ApiError::unexpected_answer(&endpoints.batch_host(), error))?;

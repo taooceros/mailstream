@@ -969,6 +969,44 @@ fn an_account_that_fails_says_so_on_its_own_and_loads_once_it_answers() {
     cleanup(&config);
 }
 
+/// MS-537: a Gmail account whose listing Gmail refuses for load said "Refreshing this mailbox
+/// timed out." after 90 s. It now says at once that Gmail is rate-limiting it, and until when.
+#[test]
+fn a_rate_limited_gmail_account_says_so_at_once() {
+    let counters = GmailCounters { tokens: AtomicUsize::new(0), labels: AtomicUsize::new(0), listings: AtomicUsize::new(0) };
+    let metadata = gmail_metadata();
+    let resume = (chrono::Utc::now() + chrono::TimeDelta::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let server = FakeServer::start(move |request| {
+        if request.path == "/token" {
+            return token_reply(&counters.tokens);
+        }
+        if request.path == "/gmail/v1/users/me/messages" {
+            return Reply::status(
+                429,
+                json!({ "error": {
+                    "code": 429,
+                    "message": format!("User-rate limit exceeded.  Retry after {resume}"),
+                    "errors": [{ "reason": "rateLimitExceeded" }],
+                } }),
+            );
+        }
+        gmail_reply(request, &counters, &metadata)
+    });
+    let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
+    let limited = |text: &str| text.starts_with("Gmail is rate-limiting this account; it takes requests again after ");
+    wait_until("mailboxes", || {
+        call(&engine, "mailboxes", json!({})).unwrap()["me@gmail.com"].as_array().is_some_and(|boxes| !boxes.is_empty())
+    });
+    let start = std::time::Instant::now();
+    let listing = call(&engine, "mail.list", json!({ "account": "me@gmail.com", "mailbox": "inbox" })).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5), "listing took {:?}", start.elapsed());
+    let failures = listing["failures"].as_array().unwrap();
+    assert!(failures.iter().any(|failure| failure.as_str().is_some_and(|text| text.contains(" Inbox: Gmail is rate-limiting"))), "{listing}");
+    wait_until("the account's problem", || account_status(&engine, "me@gmail.com").1.as_str().is_some_and(limited));
+    drop(engine);
+    cleanup(&config);
+}
+
 #[test]
 fn expired_token_reports_needs_reauth_and_reauth_recovers_in_place() {
     let expired = Arc::new(AtomicBool::new(false));

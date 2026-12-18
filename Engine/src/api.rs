@@ -1,7 +1,12 @@
 //! Authorized HTTPS requests for one account, as the Swift engine's `API`
 //! (`Sources/MailstreamKit/Backend/API.swift`) sends them. A 401 drops the access token and
 //! refreshes once; rate limiting (429, or Google's 403 rate-limit reasons, which never ran)
-//! backs off and repeats, pausing the account's `QuotaBudget` meanwhile; 5xx and dropped
+//! waits as long as the provider asks (Retry-After, or the time Google's message names) and
+//! repeats, but only within the request's `patience`: past it the request fails at once with
+//! `ApiError::rate_limited`, which says until when, rather than running into a caller's timeout
+//! (MS-537). A Gmail refusal (a request that spends quota) also pauses the account's
+//! `QuotaBudget`, so other Gmail requests fail fast instead of asking again meanwhile; Chat,
+//! Calendar or Contacts limiting the account leave its mail alone. 5xx and dropped
 //! connections repeat only requests that may run twice. Every request gives up after `HTTP`'s
 //! 30 s, and one that ran out of time is not sent again: a provider that stops answering costs
 //! each request one wait, and the next refresh asks again (MS-278). Concurrency is bounded per
@@ -77,6 +82,17 @@ impl ApiError {
     /// An answer that came back but does not say what it should; the request itself succeeded.
     pub fn malformed(message: impl Into<String>) -> Self {
         Self::new(200, message)
+    }
+
+    /// `service` refuses the account's requests for load for `delay` from now (MS-537).
+    pub fn rate_limited(service: &str, delay: Duration) -> Self {
+        let resume = if delay < Duration::from_secs(60) {
+            format!("in {} s", delay.as_secs().max(1))
+        } else {
+            let at = chrono::Local::now() + chrono::TimeDelta::from_std(delay).unwrap_or_default();
+            format!("after {}", at.format("%H:%M"))
+        };
+        Self::new(429, format!("{service} is rate-limiting this account; it takes requests again {resume}."))
     }
 
     pub fn unexpected_answer(host: &str, error: impl fmt::Display) -> Self {
@@ -361,6 +377,64 @@ pub fn retry(status: u16, body: &[u8]) -> Option<Retry> {
 
 /// Attempts at a request the provider keeps throttling before giving up.
 const RATE_LIMIT_ATTEMPTS: u32 = 6;
+
+/// How long a request waits out rate limiting, all its attempts together, before it fails with
+/// [`ApiError::rate_limited`]: someone waiting on a list learns why within seconds instead of
+/// meeting a timeout (MS-537); background work, which nobody watches, waits longer.
+fn patience(priority: Priority) -> Duration {
+    match priority {
+        Priority::Interactive => Duration::from_secs(10),
+        Priority::Background => Duration::from_secs(30),
+    }
+}
+
+/// The longest rate limiting a provider is taken at its word for.
+const MAX_THROTTLE: Duration = Duration::from_secs(3600);
+
+/// How long to wait before the attempt after `attempt`: the provider's Retry-After (seconds),
+/// else the time Google's message names ("User-rate limit exceeded. Retry after
+/// 2026-12-18T08:12:34.567Z"), else exponential from half a second, capped at 8 s.
+fn retry_delay(attempt: u32, retry_after: Option<f64>, body: &[u8]) -> Duration {
+    retry_after
+        .map(|seconds| Duration::from_secs_f64(seconds.min(MAX_THROTTLE.as_secs_f64())))
+        .or_else(|| retry_after_in_body(body))
+        .unwrap_or_else(|| Duration::from_millis((500u64 << (attempt - 1).min(5)).min(8000)))
+        .min(MAX_THROTTLE)
+}
+
+/// A Retry-After header's wait in seconds: a number, or an HTTP date.
+fn retry_after_seconds(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<f64>() {
+        return seconds.is_finite().then_some(seconds.max(0.0));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some((at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_milliseconds().max(0) as f64 / 1000.0)
+}
+
+/// The wait until the time a Google error message names ("Retry after <RFC 3339 time>").
+fn retry_after_in_body(body: &[u8]) -> Option<Duration> {
+    static RETRY_AFTER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)retry after (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))").unwrap());
+    let message = ErrorBody::parse(body)?.message()?;
+    let at = chrono::DateTime::parse_from_rfc3339(&RETRY_AFTER.captures(&message)?[1]).ok()?;
+    (at.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().ok()
+}
+
+/// Who refused `url`, for rate-limit messages: the Google or Microsoft API it names, else
+/// `fallback`.
+fn service_for(url: &str, fallback: &'static str) -> &'static str {
+    let host = reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_ascii_lowercase));
+    match host.as_deref() {
+        Some("gmail.googleapis.com") => "Gmail",
+        Some("chat.googleapis.com") => "Google Chat",
+        Some("people.googleapis.com") => "Google Contacts",
+        Some("www.googleapis.com") if url.contains("/calendar/") => "Google Calendar",
+        Some("graph.microsoft.com") => "Outlook",
+        _ => fallback,
+    }
+}
+
 /// Hard Tokio timeout wrapping each HTTP attempt (above `HTTP`'s 30 s client timeout) so a
 /// stalled hyper/h2 future can never hold a concurrency permit indefinitely (MS-521).
 const REQUEST_HARD_TIMEOUT: Duration = Duration::from_secs(35);
@@ -501,14 +575,20 @@ impl QuotaBudget {
         state.updated = state.paused_until;
     }
 
-    pub async fn spend(&self, cost: u32, priority: Priority) {
+    /// Spends `cost`, waiting while the bucket is low. A pause is waited out only when it ends
+    /// within `patience`; otherwise this answers at once with the pause's end.
+    pub async fn spend(&self, cost: u32, priority: Priority, patience: Duration) -> Result<(), Instant> {
         let cost = f64::from(cost).min(self.capacity);
         let floor = if priority == Priority::Background { self.reserve } else { 0.0 };
+        let deadline = Instant::now().checked_add(patience);
         loop {
             let wait = {
                 let mut state = self.state.lock().await;
                 let now = Instant::now();
                 if now < state.paused_until {
+                    if deadline.is_some_and(|deadline| state.paused_until > deadline) {
+                        return Err(state.paused_until);
+                    }
                     state.paused_until - now
                 } else {
                     let elapsed = now.saturating_duration_since(state.updated).as_secs_f64();
@@ -518,7 +598,7 @@ impl QuotaBudget {
                         || (floor > 0.0 && cost > self.capacity - floor && state.available >= self.capacity)
                     {
                         state.available -= cost;
-                        return;
+                        return Ok(());
                     }
                     let target = if floor > 0.0 && cost > self.capacity - floor { self.capacity } else { cost + floor };
                     let missing = target - state.available;
@@ -534,29 +614,40 @@ impl QuotaBudget {
 pub struct Api {
     pub account: String,
     tokens: Arc<Tokens>,
+    /// Gmail's per-user quota; only requests with a cost spend it or pause it.
     budget: Option<QuotaBudget>,
     interactive: Semaphore,
     background: Semaphore,
+    /// Who refused, in rate-limit messages, when the URL doesn't name a known API.
+    service: &'static str,
 }
 
 impl Api {
     /// Outlook refuses more than four requests at once per mailbox, so Graph accounts take 3 + 1;
     /// Gmail takes 6 + 3 with its quota budget.
     pub fn gmail(account: &str, tokens: Arc<Tokens>) -> Self {
-        Self::new(account, tokens, Some(QuotaBudget::gmail()), 6, 3)
+        Self::new(account, tokens, Some(QuotaBudget::gmail()), 6, 3, "Gmail")
     }
 
     pub fn graph(account: &str, tokens: Arc<Tokens>) -> Self {
-        Self::new(account, tokens, None, 3, 1)
+        Self::new(account, tokens, None, 3, 1, "Outlook")
     }
 
-    fn new(account: &str, tokens: Arc<Tokens>, budget: Option<QuotaBudget>, interactive: usize, background: usize) -> Self {
+    fn new(
+        account: &str,
+        tokens: Arc<Tokens>,
+        budget: Option<QuotaBudget>,
+        interactive: usize,
+        background: usize,
+        service: &'static str,
+    ) -> Self {
         Self {
             account: account.into(),
             tokens,
             budget,
             interactive: Semaphore::new(interactive),
             background: Semaphore::new(background),
+            service,
         }
     }
 
@@ -625,14 +716,18 @@ impl Api {
     ) -> Result<Response, ApiError> {
         let repeatable = idempotent.unwrap_or(request.method != reqwest::Method::POST);
         let semaphore = if priority == Priority::Interactive { &self.interactive } else { &self.background };
+        let patience = patience(priority);
         let mut refreshed = false;
         let mut attempt = 0u32;
+        // Time spent waiting out rate limiting so far.
+        let mut throttled = Duration::ZERO;
         loop {
             attempt += 1;
             if let Some(budget) = &self.budget
                 && cost > 0
+                && let Err(until) = budget.spend(cost, priority, patience.saturating_sub(throttled)).await
             {
-                budget.spend(cost, priority).await;
+                return Err(ApiError::rate_limited(self.service, until.saturating_duration_since(Instant::now())));
             }
             let token = self.tokens.token(&self.account).await.map_err(ApiError::from)?;
             // Hold the concurrency permit only across the actual HTTP round-trip, never across
@@ -652,7 +747,7 @@ impl Api {
                     let status = response.status().as_u16();
                     let header = |name: &str| response.headers().get(name).and_then(|value| value.to_str().ok()).map(String::from);
                     let content_type = header("content-type");
-                    let retry_after = header("retry-after").and_then(|value| value.trim().parse::<f64>().ok());
+                    let retry_after = header("retry-after").and_then(|value| retry_after_seconds(&value));
                     let body = response.bytes().await?.to_vec();
                     Ok::<_, reqwest::Error>((status, content_type, retry_after, body))
                 })
@@ -676,33 +771,48 @@ impl Api {
                     refreshed = true;
                     self.tokens.reject(&token, &self.account);
                 }
-                _ => {
-                    // A server error repeats only a request that may run twice.
-                    let kind = retry(status, &body);
-                    let again = (kind == Some(Retry::Throttled) && attempt < RATE_LIMIT_ATTEMPTS)
-                        || (kind == Some(Retry::ServerError) && repeatable && attempt < 4);
-                    if !again {
-                        return Err(ApiError::from_response(status, content_type.as_deref(), &body));
+                _ => match retry(status, &body) {
+                    Some(Retry::Throttled) => {
+                        let delay = retry_delay(attempt, retry_after, &body);
+                        // Only Gmail's own refusals pause its quota: Chat or Calendar limiting
+                        // the account leave mail alone (MS-537).
+                        if cost > 0
+                            && let Some(budget) = &self.budget
+                        {
+                            budget.pause(delay).await;
+                        }
+                        if attempt >= RATE_LIMIT_ATTEMPTS || throttled + delay > patience {
+                            return Err(ApiError::rate_limited(service_for(&request.url, self.service), delay));
+                        }
+                        throttled += delay;
+                        tokio::time::sleep(delay).await;
                     }
-                    // A server error is no sign of load: the budget keeps spending.
-                    self.pause(attempt, retry_after, kind == Some(Retry::Throttled)).await;
-                }
+                    // A server error repeats only a request that may run twice, and is no sign
+                    // of load: the budget keeps spending.
+                    Some(Retry::ServerError) if repeatable && attempt < 4 => {
+                        tokio::time::sleep(retry_delay(attempt, retry_after, &[]).min(Duration::from_secs(30))).await;
+                    }
+                    _ => return Err(ApiError::from_response(status, content_type.as_deref(), &body)),
+                },
             }
         }
     }
 
     /// Sends `items` `size` at a time, one chunk after another: `send` sends one chunk, its items
     /// numbered from 1, as one batch request and answers what each sub-request got. Sub-requests
-    /// refused for load, or left unanswered, are sent again after the longest Retry-After among
-    /// them (else a backoff) that pauses the account's budget, until none are left; server errors
-    /// too when the sub-requests are `repeatable`. `answered` takes every other answer, the
-    /// successful ones included; its error fails the whole batch.
+    /// refused for load, or left unanswered, are sent again after the longest wait among them
+    /// (`retry_delay`) that pauses the account's budget, until none are left; server errors
+    /// too when the sub-requests are `repeatable`. A chunk whose waits would outlast the
+    /// `priority`'s patience fails with [`ApiError::rate_limited`]. `answered` takes every other
+    /// answer, the successful ones included; its error fails the whole batch.
+    #[allow(clippy::too_many_arguments, reason = "each is one aspect of the batch")]
     pub async fn batch<Item, Send, Fut>(
         &self,
         items: Vec<Item>,
         size: usize,
         service: &str,
         repeatable: bool,
+        priority: Priority,
         send: Send,
         mut answered: impl FnMut(Item, Part) -> Result<(), ApiError>,
     ) -> Result<(), ApiError>
@@ -711,12 +821,14 @@ impl Api {
         Send: Fn(Vec<(usize, Item)>) -> Fut,
         Fut: Future<Output = Result<Vec<Part>, ApiError>>,
     {
+        let patience = patience(priority);
         for chunk in items.chunks(size) {
             let mut pending: Vec<(usize, Item)> = chunk.iter().cloned().enumerate().map(|(index, item)| (index + 1, item)).collect();
             let mut attempt = 0;
+            let mut throttled = Duration::ZERO;
             while !pending.is_empty() {
                 attempt += 1;
-                let mut retry_after: Option<f64> = None;
+                let mut delay: Option<Duration> = None;
                 for part in send(pending.clone()).await? {
                     let Some(index) = pending.iter().position(|(number, _)| *number == part.number) else { continue };
                     let again = match retry(part.status, &part.body) {
@@ -725,9 +837,8 @@ impl Api {
                         None => false,
                     };
                     if again {
-                        if let Some(seconds) = part.retry_after {
-                            retry_after = Some(retry_after.unwrap_or(0.0).max(seconds));
-                        }
+                        let wait = retry_delay(attempt, part.retry_after, &part.body);
+                        delay = Some(delay.map_or(wait, |longest| longest.max(wait)));
                         continue;
                     }
                     let (_, item) = pending.remove(index);
@@ -736,27 +847,18 @@ impl Api {
                 if pending.is_empty() {
                     break;
                 }
-                if attempt >= RATE_LIMIT_ATTEMPTS {
-                    return Err(ApiError::new(429, format!("{service} is limiting requests; try again shortly")));
+                let delay = delay.unwrap_or_else(|| retry_delay(attempt, None, &[]));
+                if let Some(budget) = &self.budget {
+                    budget.pause(delay).await;
                 }
-                self.pause(attempt, retry_after, true).await;
+                if attempt >= RATE_LIMIT_ATTEMPTS || throttled + delay > patience {
+                    return Err(ApiError::rate_limited(service, delay));
+                }
+                throttled += delay;
+                tokio::time::sleep(delay).await;
             }
         }
         Ok(())
-    }
-
-    /// Waits before repeating attempt `attempt`: Retry-After when given (seconds, at most 30),
-    /// else exponential from half a second, capped at 8 s. `pausing_budget`: the provider
-    /// refused for load, so no request of this account spends quota meanwhile.
-    async fn pause(&self, attempt: u32, retry_after: Option<f64>, pausing_budget: bool) {
-        let delay = match retry_after {
-            Some(seconds) => Duration::from_millis((seconds.clamp(0.0, 30.0) * 1000.0) as u64),
-            None => Duration::from_millis((500u64 << (attempt - 1).min(5)).min(8000)),
-        };
-        if pausing_budget && let Some(budget) = &self.budget {
-            budget.pause(delay).await;
-        }
-        tokio::time::sleep(delay).await;
     }
 }
 
@@ -911,7 +1013,7 @@ pub fn json_parts(answer: &serde_json::Value) -> Vec<Part> {
             let number = item["id"].as_str()?.parse().ok()?;
             let retry_after = item["headers"].as_object().and_then(|headers| {
                 let (_, value) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("Retry-After"))?;
-                value.as_str()?.trim().parse::<f64>().ok()
+                retry_after_seconds(value.as_str()?)
             });
             let body = match &item["body"] {
                 serde_json::Value::Null => Vec::new(),
@@ -1102,7 +1204,7 @@ mod tests {
         let mut answered = Vec::new();
         let start = Instant::now();
         let error = api
-            .batch(vec!["a", "b", "c", "d"], 3, "Microsoft Graph", false, send, |item, part| {
+            .batch(vec!["a", "b", "c", "d"], 3, "Microsoft Graph", false, Priority::Background, send, |item, part| {
                 answered.push((item, part.status));
                 if part.status == 200 { Ok(()) } else { Err(ApiError::new(part.status, "failed")) }
             })
@@ -1116,17 +1218,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn budgets_spend_and_pause() {
+        let patience = Duration::from_secs(10);
         let budget = QuotaBudget::new(60, 10, 2);
         let start = Instant::now();
-        budget.spend(10, Priority::Interactive).await;
+        budget.spend(10, Priority::Interactive, patience).await.unwrap();
         assert!(start.elapsed() < Duration::from_millis(10));
         // Background spending leaves the reserve: 2 units back at 1 a second, plus the cost.
-        budget.spend(1, Priority::Background).await;
+        budget.spend(1, Priority::Background, patience).await.unwrap();
         assert!(start.elapsed() >= Duration::from_secs(3));
         budget.pause(Duration::from_secs(5)).await;
         let paused = Instant::now();
-        budget.spend(1, Priority::Interactive).await;
+        budget.spend(1, Priority::Interactive, patience).await.unwrap();
         assert!(paused.elapsed() >= Duration::from_secs(5));
+        // A pause longer than the caller's patience answers at once with its end.
+        budget.pause(Duration::from_secs(60)).await;
+        let paused = Instant::now();
+        let until = budget.spend(1, Priority::Interactive, patience).await.unwrap_err();
+        assert_eq!(paused.elapsed(), Duration::ZERO);
+        assert_eq!(until, paused + Duration::from_secs(60));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1136,7 +1245,7 @@ mod tests {
         let start = Instant::now();
         let mut interactive_spent = 0u32;
         while start.elapsed() < Duration::from_secs(60) {
-            budget.spend(20, Priority::Interactive).await;
+            budget.spend(20, Priority::Interactive, Duration::ZERO).await.unwrap();
             if start.elapsed() < Duration::from_secs(60) {
                 interactive_spent += 20;
             }
@@ -1149,7 +1258,7 @@ mod tests {
         let start = Instant::now();
         let mut batch_spent = 0u32;
         while start.elapsed() < Duration::from_secs(60) {
-            budget.spend(QuotaBudget::GMAIL_BATCH_UNITS, Priority::Background).await;
+            budget.spend(QuotaBudget::GMAIL_BATCH_UNITS, Priority::Background, Duration::ZERO).await.unwrap();
             if start.elapsed() < Duration::from_secs(60) {
                 batch_spent += QuotaBudget::GMAIL_BATCH_UNITS;
             }
@@ -1249,6 +1358,90 @@ mod tests {
             "second background request waited {elapsed:?} for the first request's Retry-After pause"
         );
         assert_eq!(slow_task.await.unwrap().unwrap().status, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MS-537: a Gmail account whose Chat requests were throttled kept its mail requests waiting
+    /// on the quota pause, and one Gmail refused for twenty minutes waited until listing timed out
+    /// after 90 s. Chat's refusal now leaves mail alone, and Gmail's fails at once with when it
+    /// ends; mail requests meanwhile fail without asking Gmail again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rate_limits_fail_fast_and_stay_with_the_service_that_set_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::oauth::{OAuth, OAuthClient, OAuthConfig, Provider};
+        use crate::testkit::{FakeServer, Reply};
+        use crate::tokens::SignedIn;
+
+        let name = format!("mailstream-api-limits-{}-{}", std::process::id(), crate::testkit::unique());
+        let dir = std::env::temp_dir().join(&name);
+        let keychain = crate::keychain::Keychain::new(format!("dev.mailstream.test.{name}"), &dir);
+        let oauth = Arc::new(OAuth::new(OAuthConfig::default()));
+        let tokens = Arc::new(Tokens::new(keychain, oauth, crate::BuiltInClients::new(), std::collections::HashMap::new()));
+        tokens
+            .install(
+                "me@gmail.com",
+                SignedIn { provider: Provider::Google, scopes: vec![] },
+                &OAuthClient { id: "c".into(), secret: None },
+                "rt",
+                "at",
+                3600,
+            )
+            .unwrap();
+        let api = Arc::new(Api::gmail("me@gmail.com", tokens));
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let mail_calls = Arc::new(AtomicUsize::new(0));
+        let (chat, mail) = (chat_calls.clone(), mail_calls.clone());
+        let resume = (chrono::Utc::now() + chrono::TimeDelta::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let server = FakeServer::start(move |req| match req.path.as_str() {
+            "/chat" if chat.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Reply::status(429, serde_json::json!({ "error": { "message": "throttled" } })).header("Retry-After", "2")
+            }
+            "/quota" => Reply::status(
+                429,
+                serde_json::json!({ "error": {
+                    "code": 429,
+                    "message": format!("User-rate limit exceeded.  Retry after {resume}"),
+                    "errors": [{ "reason": "rateLimitExceeded" }],
+                } }),
+            ),
+            "/mail" => {
+                mail.fetch_add(1, Ordering::SeqCst);
+                Reply::json(serde_json::json!({ "ok": true }))
+            }
+            _ => Reply::json(serde_json::json!({ "ok": true })),
+        });
+        let url = |path: &str| format!("{}{path}", server.base);
+
+        // Chat (no quota cost) is throttled for 2 s and waits it out by itself.
+        let chat_api = api.clone();
+        let chat_url = url("/chat");
+        let chat_task = tokio::spawn(async move { chat_api.send(Request::get(chat_url), Priority::Interactive, None, 0).await });
+        while chat_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let start = std::time::Instant::now();
+        api.send(Request::get(url("/mail")), Priority::Interactive, None, 5).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(500), "mail waited {:?} on Chat's rate limit", start.elapsed());
+
+        // Gmail refuses for twenty minutes: the request fails at once and says until when.
+        let start = std::time::Instant::now();
+        let error = api.send(Request::get(url("/quota")), Priority::Interactive, None, 5).await.err().expect("rate limited");
+        assert!(start.elapsed() < Duration::from_secs(2), "waited {:?}", start.elapsed());
+        assert_eq!(error.status, 429);
+        assert!(error.message.starts_with("Gmail is rate-limiting this account; it takes requests again after "), "{}", error.message);
+        assert!(error.is_transient() && error.cuts_off());
+
+        // Meanwhile mail requests, background ones too, fail without asking Gmail again...
+        for priority in [Priority::Interactive, Priority::Background] {
+            let error = api.send(Request::get(url("/mail")), priority, None, 5).await.err().expect("rate limited");
+            assert_eq!(error.status, 429);
+        }
+        assert_eq!(mail_calls.load(Ordering::SeqCst), 1);
+        // ...while requests outside Gmail's quota still go through.
+        api.send(Request::get(url("/calendar")), Priority::Interactive, None, 0).await.unwrap();
+        assert_eq!(chat_task.await.unwrap().unwrap().status, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

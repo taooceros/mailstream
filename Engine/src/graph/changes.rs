@@ -103,7 +103,7 @@ impl Graph {
         };
         let mut found = HashMap::new();
         self.api
-            .batch(items, 20, "Microsoft Graph", repeatable, send, |(id, ..), part| {
+            .batch(items, 20, "Microsoft Graph", repeatable, Priority::Interactive, send, |(id, ..), part| {
                 if !(200..300).contains(&part.status) {
                     return Err(if part.body.is_empty() {
                         ApiError::new(part.status, format!("Microsoft Graph answered {}", part.status))

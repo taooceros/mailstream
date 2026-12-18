@@ -442,7 +442,7 @@ impl Graph {
         };
         let mut answered = HashSet::new();
         self.api
-            .batch(threads.to_vec(), 20, "Microsoft Graph", true, send, |thread, part| {
+            .batch(threads.to_vec(), 20, "Microsoft Graph", true, Priority::Background, send, |thread, part| {
                 if !(200..300).contains(&part.status) {
                     return Err(ApiError::from_body(part.status, &part.body));
                 }
