@@ -81,6 +81,18 @@ impl LoroGroup {
         Ok(())
     }
 
+    /// Records many entries in one commit: the first copy of a group's iroh-docs entries
+    /// (`peer_sync.rs`, MS-530), each under the author that wrote it there.
+    pub fn put_many(&self, entries: &[Entry]) -> Result<()> {
+        let map = self.doc.get_map(ENTRIES);
+        for entry in entries {
+            let key = format!("{}{SEPARATOR}{}", entry.key, entry.author);
+            map.insert(&key, LoroValue::Binary(entry.value.clone().into())).map_err(loro_error)?;
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
     /// `author`'s value for `key`, if it wrote one.
     pub fn get(&self, key: &str, author: &str) -> Option<Vec<u8>> {
         match self.doc.get_map(ENTRIES).get(&format!("{key}{SEPARATOR}{author}"))? {

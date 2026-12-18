@@ -16,6 +16,7 @@
 //! slow or stuck peer can stall its own session and nothing else (iroh-docs could, MS-528).
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -46,6 +47,8 @@ pub(crate) struct Replica {
     group: LoroGroup,
     namespace: String,
     changes: watch::Sender<u64>,
+    /// Counts imports that brought something new: other devices' changes only.
+    imports: watch::Sender<u64>,
     save: Notify,
     save_problem: StdMutex<Option<String>>,
 }
@@ -53,7 +56,14 @@ pub(crate) struct Replica {
 impl Replica {
     pub fn new(group: LoroGroup, namespace: String) -> Arc<Self> {
         debug_assert_eq!(namespace.len(), NAMESPACE_LEN);
-        Arc::new(Self { group, namespace, changes: watch::channel(0).0, save: Notify::new(), save_problem: StdMutex::new(None) })
+        Arc::new(Self {
+            group,
+            namespace,
+            changes: watch::channel(0).0,
+            imports: watch::channel(0).0,
+            save: Notify::new(),
+            save_problem: StdMutex::new(None),
+        })
     }
 
     pub fn namespace(&self) -> &str {
@@ -67,17 +77,26 @@ impl Replica {
         Ok(())
     }
 
+    /// Records many entries at once ([`LoroGroup::put_many`]).
+    pub fn put_many(&self, entries: &[Entry]) -> Result<()> {
+        self.group.put_many(entries)?;
+        self.changed();
+        Ok(())
+    }
+
     /// Takes in another replica's updates; true when they brought anything new.
     pub fn import(&self, updates: &[u8]) -> Result<bool> {
         let new = self.group.import(updates)?;
         if new {
             self.changed();
+            self.imports.send_modify(|count| *count += 1);
         }
         Ok(new)
     }
 
-    pub fn get(&self, key: &str, author: &str) -> Option<Vec<u8>> {
-        self.group.get(key, author)
+    /// Counts imports that brought other devices' changes.
+    pub fn imports(&self) -> watch::Receiver<u64> {
+        self.imports.subscribe()
     }
 
     pub fn entries(&self, prefix: &str) -> Vec<Entry> {
@@ -139,6 +158,8 @@ pub(crate) struct LoroSync {
     live: StdMutex<HashMap<EndpointId, usize>>,
     /// Sessions this device dialed.
     dialed: StdMutex<Vec<JoinHandle<()>>>,
+    /// Connections of the sessions other devices dialed.
+    accepted: StdMutex<Vec<Connection>>,
     this: Weak<LoroSync>,
 }
 
@@ -174,6 +195,7 @@ impl LoroSync {
             endpoint,
             live: StdMutex::new(HashMap::new()),
             dialed: StdMutex::new(Vec::new()),
+            accepted: StdMutex::new(Vec::new()),
             this: this.clone(),
         })
     }
@@ -212,15 +234,45 @@ impl LoroSync {
     /// Runs the session of a device that dialed this one.
     pub async fn accept(&self, connection: Connection) {
         let Some(this) = self.this.upgrade() else { return };
+        {
+            let mut accepted = self.accepted.lock().expect("accepted lock");
+            accepted.retain(|connection| connection.close_reason().is_none());
+            accepted.push(connection.clone());
+        }
         let _live = Live::new(this, connection.remote_id());
         let _ = session(&self.replica, &connection, false).await;
     }
 
-    /// Ends the sessions this device dialed; the ones it accepted end with their connections.
+    /// Ends every session, dialed and accepted.
     pub fn shutdown(&self) {
         for task in self.dialed.lock().expect("dialed lock").drain(..) {
             task.abort();
         }
+        for connection in self.accepted.lock().expect("accepted lock").drain(..) {
+            connection.close(VarInt::from_u32(0), b"sync closed");
+        }
+    }
+}
+
+impl LoroProtocol {
+    /// The replica of group `namespace`, while it is the one served.
+    pub fn replica_for(&self, namespace: &str) -> Option<Arc<Replica>> {
+        let current = self.current.read().expect("loro protocol lock");
+        current.as_ref().filter(|sync| sync.replica.namespace() == namespace).map(|sync| sync.replica.clone())
+    }
+
+    /// The sync served now, if any.
+    pub fn current(&self) -> Option<Arc<LoroSync>> {
+        self.current.read().expect("loro protocol lock").clone()
+    }
+
+    /// Whether other devices are served (false while sync is paused); the replica stays readable.
+    pub fn set_serving(&self, serving: bool) {
+        self.serving.store(serving, Ordering::Release);
+    }
+
+    pub fn serving(&self) -> bool {
+        self.serving.load(Ordering::Acquire)
     }
 }
 
@@ -228,10 +280,12 @@ impl LoroSync {
 #[derive(Clone, Default)]
 pub(crate) struct LoroProtocol {
     current: Arc<RwLock<Option<Arc<LoroSync>>>>,
+    serving: Arc<AtomicBool>,
 }
 
 impl LoroProtocol {
-    /// Serves `sync` from now on (None: no group).
+    /// Makes `sync` the group's from now on (None: no group); [`LoroProtocol::set_serving`]
+    /// decides whether other devices reach it.
     pub fn set(&self, sync: Option<Arc<LoroSync>>) {
         *self.current.write().expect("loro protocol lock") = sync;
     }
@@ -245,10 +299,10 @@ impl fmt::Debug for LoroProtocol {
 
 impl ProtocolHandler for LoroProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let sync = self.current.read().expect("loro protocol lock").clone();
+        let sync = self.current().filter(|_| self.serving());
         match sync {
             Some(sync) => sync.accept(connection).await,
-            None => connection.close(VarInt::from_u32(404), b"no sync group"),
+            None => connection.close(VarInt::from_u32(404), b"not syncing"),
         }
         Ok(())
     }
@@ -408,6 +462,7 @@ mod tests {
         let sync = LoroSync::new(replica, endpoint.clone());
         let protocol = LoroProtocol::default();
         protocol.set(Some(sync.clone()));
+        protocol.set_serving(true);
         let router = Router::builder(endpoint).accept(ALPN, protocol).spawn();
         let device = Device { author: router.endpoint().id().to_string(), sync, router, _folder: folder };
         lookup.add_endpoint_info(device.addr());

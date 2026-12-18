@@ -1612,7 +1612,7 @@ impl DeviceSync {
             namespace: status.namespace,
             devices,
             last_sync,
-            problem: removed_here.or_else(|| meta.problem.clone()),
+            problem: removed_here.or_else(|| meta.problem.clone()).or_else(|| sync.store_problem()),
             cloud,
             mail: Default::default(),
         }
