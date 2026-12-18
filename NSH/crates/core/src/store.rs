@@ -3035,11 +3035,10 @@ pub fn connect_calendar_account(
 /// Whether any setting that alters how mail list rows or Smart Bundles render changed between
 /// `prev` and `next` (e.g. toggling `aiTagging.enabled` remotely via Sync Group).
 pub(crate) fn list_affecting_settings_changed(prev: &Settings, next: &Settings) -> bool {
-    const KEYS: [&str; 4] = [
+    const KEYS: [&str; 3] = [
         "aiTagging.enabled",
         "aiTagging.devicesMode",
         "aiTagging.devices",
-        "aiTagging.localOnlyAccounts",
     ];
     fn lookup<'a>(settings: &'a Settings, key: &str) -> Option<&'a SettingValue> {
         settings

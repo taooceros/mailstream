@@ -460,14 +460,14 @@ fn tags_and_retag_epoch_sync_through_the_drop() {
     };
     let (cfg_a, cfg_b) = (make_cfg(), make_cfg());
 
-    // Pair A and B, enable CloudDrop, and keep Gmail tagsync off (`localOnlyAccounts`) so tags
-    // can ONLY travel via CloudDrop.
+    // Pair A and B and enable CloudDrop; no device runs AI tagging (a device that doesn't exist
+    // is the only one selected).
     let engine_a = Engine::start(cfg_a.clone());
     call(&engine_a, "sync.enable", json!({})).unwrap();
     call(&engine_a, "sync.cloud_enable", json!({ "url": drop_server.base })).unwrap();
-    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
+    call(&engine_a, "config.add", json!({ "key": "aiTagging.devices", "values": ["no-such-device"] })).unwrap();
     let code = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
 
     let engine_b = Engine::start(cfg_b.clone());
@@ -477,8 +477,8 @@ fn tags_and_retag_epoch_sync_through_the_drop() {
         call(&engine_b, "mailboxes", json!({})).unwrap()["me@gmail.com"]
             .as_array()
             .is_some_and(|boxes| !boxes.is_empty())
-            && call(&engine_b, "config.get", json!({ "key": "aiTagging.localOnlyAccounts" })).unwrap()["value"]
-                == json!(["me@gmail.com"])
+            && call(&engine_b, "config.get", json!({ "key": "aiTagging.devices" })).unwrap()["value"]
+                == json!(["no-such-device"])
     });
     drop(engine_b);
 
@@ -508,7 +508,6 @@ fn tags_and_retag_epoch_sync_through_the_drop() {
         to_respond: true,
         labels: vec!["Deadline".into()],
         waiting_until: Some(deadline),
-        synced: false,
         manual: false,
     };
     let db_a = cfg_a.support_directory.join("mail.db");
@@ -645,7 +644,6 @@ fn user_state_domains_sync_through_the_drop() {
     // A comes online alone, mutates all 3 user-state domains, syncs to CloudDrop, and shuts down.
     let engine_a = Engine::start(cfg_a.clone());
     call(&engine_a, "config.set", json!({ "key": "aiTagging.ompPath", "value": "/nonexistent/omp" })).unwrap();
-    call(&engine_a, "config.set", json!({ "key": "aiTagging.localOnlyAccounts", "value": "[\"me@gmail.com\"]" })).unwrap();
     until("A loads Kickoff and Standup", || {
         let list_ok = call(&engine_a, "mail.list", json!({ "limit": 20 }))
             .ok()

@@ -22,10 +22,11 @@ const UNIFIED_ROLES: [MailboxRole; 7] = [
     MailboxRole::Junk,
     MailboxRole::Trash,
 ];
-/// Returns `true` for Mailstream's own internal / AI-synced labels (`People`, `Notifications`,
-/// `Newsletters`, `Invitations`, `Waiting on you`, `Mailstream`, and `Mailstream/<topic>`),
-/// matching `Engine/src/tagsync.rs`. These are Mailstream tags rather than user mail folders
-/// and must never be listed as folders in the sidebar.
+/// Returns `true` for the labels earlier versions put on the server for AI tags (`People`,
+/// `Notifications`, `Newsletters`, `Invitations`, `Waiting on you`, `Mailstream`, and
+/// `Mailstream/<topic>`; MS-172, no longer written since MS-538, and left on the server). These
+/// are Mailstream tags rather than user mail folders and must never be listed as folders in the
+/// sidebar.
 pub fn is_mailstream_tag_label(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.eq_ignore_ascii_case("Mailstream") {

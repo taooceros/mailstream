@@ -7,7 +7,7 @@
 //!   with confirmed removal, one-time pairing code with live countdown and clipboard copy, join
 //!   by pairing code, Cloudflare Worker fallback, and confirmed group reset)
 //! - Full grouped `settings.json` editor without truncation (Sync, Notifications + OS permission
-//!   status, AI tagging + tagging device picker + server-sync toggles + Re-tag All, Auto-read +
+//!   status, AI tagging + tagging device picker + Re-tag All, Auto-read +
 //!   Recently Marked Read undo log, Remote content + Trusted Senders pill manager, Layout,
 //!   Performance, and any uncategorized keys) with boolean switches, choice pills, validated
 //!   number/text inputs, per-setting Reset, and searchable full-list sub-pages
@@ -44,7 +44,6 @@ const NSH_ONLY: &str = "nsh.";
 const AI_TAGGING: &str = "aiTagging.enabled";
 const TAGGING_DEVICES_MODE: &str = "aiTagging.devicesMode";
 const TAGGING_DEVICES: &str = "aiTagging.devices";
-const LOCAL_ONLY_ACCOUNTS: &str = "aiTagging.localOnlyAccounts";
 const AUTO_READ: &str = "autoRead.enabled";
 const AUTO_READ_DAYS: &str = "autoRead.days";
 const AUTO_READ_LOG_ERR: &str = "autoRead.log";
@@ -63,7 +62,7 @@ const SECTIONS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "AI tagging",
-        "Automatic inbox categorization, tagging device scope, and server label sync.",
+        "Automatic inbox categorization and which devices run it.",
         &["aiTagging."],
     ),
     (
@@ -100,7 +99,6 @@ pub fn setting_title(key: &str) -> &str {
         "aiTagging.batchSize" => "Batch size",
         "aiTagging.passLimit" => "Conversations per pass",
         "aiTagging.backoffSeconds" => "Wait after a failed run",
-        "aiTagging.localOnlyAccounts" => "Sync tags with the server",
         "autoRead.enabled" => "Mark stale notifications and newsletters read",
         "autoRead.days" => "Days before marking read",
         "remoteContent.trustedSenders" => "Trusted senders",
@@ -3122,9 +3120,6 @@ fn setting_row(entry: SettingEntry) -> View {
     if entry.key == TAGGING_DEVICES_MODE {
         return tagging_devices_row(entry);
     }
-    if entry.key == LOCAL_ONLY_ACCOUNTS {
-        return sync_accounts_row(entry);
-    }
 
     let key = entry.key.clone();
     let range = entry
@@ -3584,94 +3579,6 @@ fn addresses_editor(key: String, addresses: Vec<String>) -> View {
 
 // MARK: - AI Tagging Specialized Rows
 
-fn sync_accounts_row(entry: SettingEntry) -> View {
-    let local_only: Vec<String> = match &entry.value {
-        SettingValue::Addresses { addresses } => addresses.clone(),
-        _ => Vec::new(),
-    };
-    let s = store::store();
-
-    let mut rows: Vec<(String, String)> = s.accounts.with_untracked(|accounts| {
-        accounts
-            .iter()
-            .filter(|a| a.services.iter().any(|svc| svc == "mail"))
-            .map(|a| {
-                let what = if a.provider == Provider::Google {
-                    "Gmail labels"
-                } else {
-                    "Outlook categories"
-                };
-                let title = if a.label.is_empty() {
-                    a.id.clone()
-                } else {
-                    a.label.clone()
-                };
-                (a.id.to_lowercase(), format!("{title} · {what}"))
-            })
-            .collect()
-    });
-    for addr in &local_only {
-        if !rows.iter().any(|(a, _)| a == addr) {
-            rows.push((addr.clone(), format!("{addr} · not signed in")));
-        }
-    }
-
-    let mut container = view()
-        .py(px(10.0))
-        .border_t_1()
-        .border_color(Colors::line())
-        .gap(px(6.0))
-        .child(setting_label(&entry, None));
-
-    if rows.is_empty() {
-        container = container.child(
-            text("Sign in to a Gmail or Outlook account to sync its tags.")
-                .text_size(px(11.5))
-                .text_color(Colors::muted()),
-        );
-    } else {
-        for (addr, label) in rows {
-            let is_synced = !local_only.contains(&addr);
-            let next: Vec<String> = if is_synced {
-                local_only
-                    .iter()
-                    .cloned()
-                    .chain([addr.clone()])
-                    .collect()
-            } else {
-                local_only
-                    .iter()
-                    .filter(|a| **a != addr)
-                    .cloned()
-                    .collect()
-            };
-            container = container.child(
-                view()
-                    .pt(px(4.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        text(label)
-                            .text_size(px(12.0))
-                            .text_color(Colors::text()),
-                    )
-                    .child(toggle_pill(move || is_synced, move || {
-                        write_setting(
-                            LOCAL_ONLY_ACCOUNTS.to_owned(),
-                            Some(SettingValue::Addresses {
-                                addresses: next.clone(),
-                            }),
-                        );
-                    })),
-            );
-        }
-    }
-
-    container.child(field_error_line(LOCAL_ONLY_ACCOUNTS.to_owned()))
-}
-
 fn tagging_devices_row(entry: SettingEntry) -> View {
     let mode = match &entry.value {
         SettingValue::Text { text } => text.clone(),
@@ -3859,7 +3766,7 @@ fn tagging_devices_row(entry: SettingEntry) -> View {
             }
             if selected.is_empty() {
                 list = list.child(
-                    text("No devices selected. Automatic AI tagging is paused on all devices; existing and server tags still display and sync.")
+                    text("No devices selected. Automatic AI tagging is paused on all devices; existing tags still display and sync across devices.")
                         .text_size(px(11.5))
                         .text_color(Colors::muted()),
                 );

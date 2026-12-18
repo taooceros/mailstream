@@ -1,6 +1,6 @@
 //! Causal local-mutation overlay and per-account FIFO turn queue for [`super::Mail`] (MS-429).
 //!
-//! Every optimistic user mutation (read/unread, star/unstar, archive/trash/restore/undo, tag push)
+//! Every optimistic user mutation (read/unread, star/unstar, archive/trash/restore/undo)
 //! is stamped on a monotonic `seq` clock when it starts (`settled_at: None`) and again when the
 //! provider confirms it (`settled_at: Some(done)`), and takes a FIFO [`Turn`] for its account in
 //! the same lock acquisition so provider requests always run in exact user-issued order.
@@ -68,12 +68,6 @@ enum Move {
     Inserted(Arc<Envelope>),
 }
 
-#[derive(Clone, Debug)]
-struct TagDelta {
-    add: Vec<String>,
-    remove: Vec<String>,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct UnreadGuard {
     in_flight: usize,
@@ -85,7 +79,6 @@ pub(super) struct LocalOverlay {
     seq: u64,
     flags: HashMap<(MessageRef, Flag), Entry<bool>>,
     moves: HashMap<MessageRef, Entry<Move>>,
-    tags: HashMap<MessageRef, Vec<Entry<TagDelta>>>,
     unread: HashMap<String, UnreadGuard>,
     turns: HashMap<String, oneshot::Receiver<()>>,
 }
@@ -193,46 +186,6 @@ impl LocalOverlay {
         messages.iter().filter(|m| rolled.contains(&m.message_ref())).cloned().collect()
     }
 
-    pub(super) fn begin_tags(
-        &mut self,
-        account: &str,
-        refs: &HashSet<MessageRef>,
-        add: &[String],
-        remove: &[String],
-    ) -> Ticket {
-        let seq = self.next_seq();
-        let delta = TagDelta { add: add.to_vec(), remove: remove.to_vec() };
-        for reference in refs {
-            self.tags.entry(reference.clone()).or_default().push(Entry::new(delta.clone(), seq));
-        }
-        Ticket { seq, turn: self.take_turn(account) }
-    }
-
-    /// Completes a tag mutation started at `seq`. On failure, removes its delta and returns only
-    /// references with no newer tag edit on top of `seq` so an older failure never reverts newer tags.
-    pub(super) fn finish_tags(&mut self, refs: &HashSet<MessageRef>, seq: u64, ok: bool) -> HashSet<MessageRef> {
-        let done = self.next_seq();
-        let mut rollback = HashSet::new();
-        for reference in refs {
-            let Some(entries) = self.tags.get_mut(reference) else { continue };
-            if ok {
-                if let Some(entry) = entries.iter_mut().find(|entry| entry.seq == seq) {
-                    entry.settled_at = Some(done);
-                }
-            } else {
-                let is_latest = entries.last().is_some_and(|entry| entry.seq == seq);
-                entries.retain(|entry| entry.seq != seq);
-                if entries.is_empty() {
-                    self.tags.remove(reference);
-                }
-                if is_latest {
-                    rollback.insert(reference.clone());
-                }
-            }
-        }
-        rollback
-    }
-
     /// Applies every local mutation on `key` that is still in flight or settled after
     /// `fetch_started_at` onto `envelopes`. When `prune` is true (a fresh first-page fetch),
     /// settled entries predating `fetch_started_at` are retired.
@@ -246,14 +199,6 @@ impl LocalOverlay {
         if prune {
             self.moves.retain(|reference, entry| reference.key() != *key || entry.active_for(fetch_started_at));
             self.flags.retain(|(reference, _), entry| reference.key() != *key || entry.active_for(fetch_started_at));
-            self.tags.retain(|reference, entries| {
-                if reference.key() == *key {
-                    entries.retain(|entry| entry.active_for(fetch_started_at));
-                    !entries.is_empty()
-                } else {
-                    true
-                }
-            });
         }
 
         // 1. Moves: strip locally removed messages and re-insert locally restored/undone ones.
@@ -285,42 +230,21 @@ impl LocalOverlay {
             envelopes.insert(at, envelope);
         }
 
-        // 2. Flags and tags on the resulting envelopes.
+        // 2. Flags on the resulting envelopes.
         let mut flag_edits: HashMap<&str, Vec<(Flag, bool)>> = HashMap::new();
         for ((reference, flag), entry) in &self.flags {
             if reference.key() == *key && entry.active_for(fetch_started_at) {
                 flag_edits.entry(reference.id.as_str()).or_default().push((*flag, entry.value));
             }
         }
-        let mut tag_edits: HashMap<&str, Vec<&TagDelta>> = HashMap::new();
-        for (reference, entries) in &self.tags {
-            if reference.key() == *key {
-                let active: Vec<&TagDelta> =
-                    entries.iter().filter(|entry| entry.active_for(fetch_started_at)).map(|entry| &entry.value).collect();
-                if !active.is_empty() {
-                    tag_edits.insert(reference.id.as_str(), active);
-                }
-            }
-        }
-        if flag_edits.is_empty() && tag_edits.is_empty() {
+        if flag_edits.is_empty() {
             return;
         }
         for envelope in envelopes.iter_mut() {
-            let flags = flag_edits.get(envelope.id.as_str());
-            let tags = tag_edits.get(envelope.id.as_str());
-            if flags.is_none() && tags.is_none() {
-                continue;
-            }
+            let Some(flags) = flag_edits.get(envelope.id.as_str()) else { continue };
             let mut changed = (**envelope).clone();
-            if let Some(flags) = flags {
-                for &(flag, on) in flags {
-                    changed.set_flag(flag, on);
-                }
-            }
-            if let Some(deltas) = tags {
-                for delta in deltas {
-                    changed.retag(&delta.add, &delta.remove);
-                }
+            for &(flag, on) in flags {
+                changed.set_flag(flag, on);
             }
             *envelope = Arc::new(changed);
         }
@@ -329,7 +253,6 @@ impl LocalOverlay {
     pub(super) fn forget_accounts(&mut self, removed: &HashSet<String>) {
         self.flags.retain(|(reference, _), _| !removed.contains(&reference.account));
         self.moves.retain(|reference, _| !removed.contains(&reference.account));
-        self.tags.retain(|reference, _| !removed.contains(&reference.account));
         self.unread.retain(|account, _| !removed.contains(account));
         self.turns.retain(|account, _| !removed.contains(account));
     }
@@ -433,30 +356,5 @@ mod tests {
         let rollback = overlay.finish_flag("me@x.com", &m1, Flag::Flagged, t1.seq, false);
         assert!(rollback.is_empty());
         assert_eq!(overlay.flags[&(m1[0].message_ref(), Flag::Flagged)].seq, t2.seq);
-    }
-
-    #[test]
-    fn sequential_tag_deltas_compose_and_prune_cleanly() {
-        let key = MailboxKey::new("me@x.com", "INBOX");
-        let mut overlay = LocalOverlay::default();
-        let r1 = MessageRef { account: "me@x.com".into(), mailbox: "INBOX".into(), id: "m1".into() };
-        let set1 = HashSet::from([r1.clone()]);
-
-        let fetch1 = overlay.clock();
-        let t1 = overlay.begin_tags("me@x.com", &set1, &["Newsletters".into()], &["People".into()]);
-        let t2 = overlay.begin_tags("me@x.com", &set1, &["Mailstream/Finance".into()], &[]);
-        assert!(overlay.finish_tags(&set1, t1.seq, true).is_empty());
-        assert!(overlay.finish_tags(&set1, t2.seq, true).is_empty());
-
-        let mut env = (*envelope("m1", false, 100.0)).clone();
-        env.tags = BTreeSet::from(["People".into(), "Receipts".into()]);
-        let mut page = vec![Arc::new(env)];
-        overlay.apply(&key, &mut page, fetch1, true);
-        assert_eq!(page[0].tags, BTreeSet::from(["Mailstream/Finance".into(), "Newsletters".into(), "Receipts".into()]));
-
-        // Post-settle fetch prunes both deltas.
-        let fetch2 = overlay.clock();
-        overlay.apply(&key, &mut page, fetch2, true);
-        assert!(overlay.tags.is_empty());
     }
 }

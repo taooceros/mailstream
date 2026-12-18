@@ -69,7 +69,6 @@ mod state_sync;
 mod sync_invite;
 pub mod sync_node;
 pub mod tagging;
-pub mod tagsync;
 pub mod text;
 mod threader;
 mod tokens;
@@ -96,8 +95,6 @@ mod cloud_drop_tests;
 // Runs a shell-script omp (`omp::tests::fake_omp`).
 #[cfg(all(test, unix))]
 mod tagging_tests;
-#[cfg(all(test, unix))]
-mod tagsync_tests;
 
 use std::collections::HashMap;
 use std::fmt;

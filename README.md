@@ -52,7 +52,7 @@ Powered by a shared multithreaded Rust engine, local Turso SQLite storage, and a
 - **"Waiting on you" Detection & One-Tap Resolve**: Automatically highlights messages requiring your reply, action, approval, or RSVP under a dedicated triage header, with one-tap **Resolve Waiting on you** across list rows, reader, tag sheet, and menus.
 - **100% On-Device AI with Per-Device Control**: Powered by Apple Intelligence on macOS (`aiTagging.backend apple`) or local LLMs via `omp`. Choose which paired devices run AI tagging (`aiTagging.devicesMode`) so only designated machines spend compute. Your message bodies never leave your machine for categorization.
 - **Auto-Read for Stale Alerts**: Optionally auto-marks outdated marketing newsletters and resolved notification badges as read.
-- **Tags Synced Across Devices**: Every Gmail and Outlook account's tags sync both ways with the server unless switched off per account (`aiTagging.localOnlyAccounts`)—as Gmail labels or Outlook categories named `People`, `Notifications`, `Newsletters`, `Invitations`, `Waiting on you`, and topic labels `Mailstream/<topic>`—and also sync across paired devices over **iroh Sync Group** and **CloudDrop**. Labels are never deleted.
+- **Tags Synced Across Devices**: Tags sync across paired devices over **iroh Sync Group** and **CloudDrop**, never through the mail server: they cost no Gmail or Outlook quota and leave your labels and categories as they are.
 
 ### 🔑 Instant OTP Notifications
 - **Local OTP Extraction**: Extracts one-time verification codes locally from incoming mail, paired with Gmail IMAP IDLE wakeup and Android FCM silent push wake for near-instant delivery.

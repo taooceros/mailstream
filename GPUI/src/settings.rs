@@ -207,7 +207,6 @@ const NSH_ONLY: &str = "nsh.";
 const AI_TAGGING: &str = "aiTagging.enabled";
 const TAGGING_DEVICES_MODE: &str = "aiTagging.devicesMode";
 const TAGGING_DEVICES: &str = "aiTagging.devices";
-const LOCAL_ONLY_ACCOUNTS: &str = "aiTagging.localOnlyAccounts";
 const AUTO_READ: &str = "autoRead.enabled";
 const AUTO_READ_DAYS: &str = "autoRead.days";
 /// Where the auto-read log's error goes in `Settings::errors`.
@@ -227,7 +226,6 @@ pub(crate) fn title(key: &str) -> &str {
         "aiTagging.batchSize" => "Batch size",
         "aiTagging.passLimit" => "Conversations per pass",
         "aiTagging.backoffSeconds" => "Wait after a failed run",
-        "aiTagging.localOnlyAccounts" => "Sync tags with the server",
         "autoRead.enabled" => "Mark stale notifications and newsletters read",
         "autoRead.days" => "Days before marking read",
         "remoteContent.trustedSenders" => "Trusted senders",
@@ -680,7 +678,7 @@ impl Settings {
             .filter_map(|entry| match &entry.value {
                 SettingValue::Number { value } => Some((entry.key.clone(), value.to_string().into())),
                 SettingValue::Text { text } if entry.choices.is_empty() => Some((entry.key.clone(), text.clone().into())),
-                SettingValue::Addresses { .. } if entry.key != LOCAL_ONLY_ACCOUNTS => {
+                SettingValue::Addresses { .. } => {
                     Some((format!("{}{ADD}", entry.key), SharedString::default()))
                 }
                 _ => None,
@@ -1877,9 +1875,6 @@ impl Settings {
         if entry.key == TAGGING_DEVICES_MODE {
             return self.render_tagging_devices(entry, mobile, p, window, cx);
         }
-        if entry.key == LOCAL_ONLY_ACCOUNTS {
-            return self.render_sync_accounts(entry, p, cx);
-        }
         let key = entry.key.clone();
         let compact = f32::from(window.viewport_size().width) < layout::COMPACT_WIDTH;
         let range = entry.minimum.zip(entry.maximum).map(|(low, high)| format!("{low}–{high}"));
@@ -2096,68 +2091,6 @@ impl Settings {
             )
     }
 
-    /// `aiTagging.localOnlyAccounts` as a switch per mail account, on unless the account is
-    /// listed: on, its AI tags and topic labels sync both ways with its Gmail labels or Outlook
-    /// categories. Accounts listed but no longer signed in show too, switched off, so switching
-    /// them on takes them off the list.
-    fn render_sync_accounts(&self, entry: &SettingEntry, p: &'static Palette, cx: &mut Context<Self>) -> AnyElement {
-        let local_only: Vec<String> = match &entry.value {
-            SettingValue::Addresses { addresses } => addresses.clone(),
-            _ => Vec::new(),
-        };
-        let mut rows: Vec<(String, String)> = self
-            .rows()
-            .iter()
-            .filter(|account| account.services.iter().any(|s| s == "mail"))
-            .map(|account| {
-                let what = if account.provider == Provider::Google { "Gmail labels" } else { "Outlook categories" };
-                (account.id.to_lowercase(), format!("{}  ·  {what}", account.title()))
-            })
-            .collect();
-        for address in &local_only {
-            if !rows.iter().any(|(a, _)| a == address) {
-                rows.push((address.clone(), format!("{address}  ·  not signed in")));
-            }
-        }
-        div()
-            .px(px(14.))
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .child(div().flex().child(setting_label(entry, None, self.on_close.is_some(), p)))
-            .when(rows.is_empty(), |d| {
-                d.child(
-                    div()
-                        .pt(px(6.))
-                        .text_size(px(text::FOOTNOTE))
-                        .text_color(p.muted)
-                        .child("Sign in to a Gmail or Outlook account to sync its tags."),
-                )
-            })
-            .children(rows.into_iter().map(|(address, label)| {
-                let on = !local_only.contains(&address);
-                let next: Vec<String> = if on {
-                    local_only.iter().cloned().chain([address.clone()]).collect()
-                } else {
-                    local_only.iter().filter(|a| **a != address).cloned().collect()
-                };
-                div()
-                    .pt(px(8.))
-                    .pr(px(64.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .child(switch(ElementId::Name(format!("sync-{address}").into()), on).on_click(cx.listener(
-                        move |this, _: &bool, _, cx| {
-                            this.write(LOCAL_ONLY_ACCOUNTS.into(), Some(SettingValue::Addresses { addresses: next.clone() }), cx)
-                        },
-                    )))
-            }))
-            .children(self.render_error(LOCAL_ONLY_ACCOUNTS, p))
-            .into_any_element()
-    }
-
     /// Whether this device currently runs AI tagging automatically (`aiTagging.enabled` and
     /// included by `aiTagging.devicesMode` / `aiTagging.devices`).
     fn tagging_active_here(&self) -> bool {
@@ -2183,7 +2116,7 @@ impl Settings {
 
     /// `aiTagging.devicesMode` and `aiTagging.devices` together: choose whether all paired
     /// devices run AI tagging or only selected devices (multi-select; unselected devices still
-    /// display and sync tags from the server).
+    /// show the tags, synced across paired devices).
     fn render_tagging_devices(
         &self,
         entry: &SettingEntry,
@@ -2301,7 +2234,7 @@ impl Settings {
                 Some(_) => None,
             };
             let empty_hint = selected.is_empty().then_some(
-                "No devices selected. Automatic AI tagging is paused on all devices; existing and server tags still display and sync.",
+                "No devices selected. Automatic AI tagging is paused on all devices; existing tags still display and sync across devices.",
             );
 
             div()

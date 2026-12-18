@@ -111,7 +111,6 @@ fn paired_engines_sync_whitelisted_settings_and_remote_content() {
     call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "false" })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
     call(&engine_a, "config.add", json!({ "key": "aiTagging.devices", "values": ["dev-alpha", "dev-beta"] })).unwrap();
-    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
 
     until("B to receive all whitelisted settings from A", || {
         setting_value(&engine_b, "remoteContent.trustedSenders") == json!(["alerts@x.com"])
@@ -120,7 +119,6 @@ fn paired_engines_sync_whitelisted_settings_and_remote_content() {
             && setting_value(&engine_b, "aiTagging.enabled") == json!(false)
             && setting_value(&engine_b, "aiTagging.devicesMode") == json!("selected")
             && setting_value(&engine_b, "aiTagging.devices") == json!(["dev-alpha", "dev-beta"])
-            && setting_value(&engine_b, "aiTagging.localOnlyAccounts") == json!(["me@gmail.com"])
     });
     let mut saw_settings_event = false;
     while let Ok(event) = b_events.try_recv() {
@@ -855,7 +853,7 @@ fn background_suspends_iroh_endpoint_and_foreground_reopens_and_syncs() {
 
 /// MS-503: paired engines sync AI verdicts (`waitingUntil`, `toRespond`, topic `labels`), manual
 /// `mail.tag` edits (including non-Inbox archived conversations and `manual: true`), `mail.undo`
-/// reversals, `localOnlyAccounts` tags, and emit `"tags"` when `aiTagging.enabled` turns off.
+/// reversals, and emit `"tags"` when `aiTagging.enabled` turns off.
 #[test]
 fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event() {
     use crate::tagging::{Category, ConversationTag};
@@ -886,8 +884,7 @@ fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event(
         let _ = b_tx.send(event);
     });
 
-    // Pair A and B; put me@gmail.com in localOnlyAccounts so Gmail tagsync never touches the server,
-    // and restrict AI tagging to A alone.
+    // Pair A and B, and restrict AI tagging to A alone.
     let enabled_a = call(&engine_a, "sync.enable", json!({})).unwrap();
     let id_a = enabled_a["endpointId"].as_str().unwrap().to_string();
     let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
@@ -898,7 +895,6 @@ fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event(
     });
 
     call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "false" })).unwrap();
-    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.devices", "value": id_a })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.ompPath", "value": omp.display().to_string() })).unwrap();
@@ -910,11 +906,11 @@ fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event(
             .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 10)
             && call(&engine_b, "mail.list", json!({ "limit": 15 }))
                 .is_ok_and(|l| l["conversations"].as_array().unwrap().len() >= 10)
-            && setting_value(&engine_b, "aiTagging.localOnlyAccounts") == json!(["me@gmail.com"])
+            && setting_value(&engine_b, "aiTagging.devices") == json!([id_a])
     });
     while b_events.try_recv().is_ok() {}
 
-    // 1. AI tagging on A syncs over iroh to B (even for localOnlyAccounts!), emitting `"tags"` on B.
+    // 1. AI tagging on A syncs over iroh to B, emitting `"tags"` on B.
     call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
     until("B receives AI tags from A over iroh", || {
         let list = call(&engine_b, "mail.list", json!({ "limit": 15, "cached": true })).unwrap();
@@ -955,7 +951,6 @@ fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event(
             to_respond: true,
             labels: vec!["Lapsed".into()],
             waiting_until: Some(past_deadline),
-            synced: false,
             manual: false,
         };
         let active = ConversationTag {
@@ -963,7 +958,6 @@ fn paired_engines_sync_ai_manual_non_inbox_waiting_until_undo_and_disable_event(
             to_respond: true,
             labels: vec!["Urgent".into()],
             waiting_until: Some(future_deadline),
-            synced: false,
             manual: false,
         };
         c.apply_tag_changes(
@@ -1099,7 +1093,6 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
     call(&engine_a, "sync.enable", json!({})).unwrap();
     let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
     call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
-    call(&engine_a, "config.add", json!({ "key": "aiTagging.localOnlyAccounts", "values": ["me@gmail.com"] })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
     call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
     until("both engines load inbox and settings", || {
@@ -1140,7 +1133,6 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
         to_respond: false,
         labels: vec!["StaleA".into()],
         waiting_until: None,
-        synced: false,
         manual: true,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1177,7 +1169,6 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
         to_respond: true,
         labels: vec!["NewerA".into()],
         waiting_until: None,
-        synced: false,
         manual: true,
     };
     rt.block_on(async {
@@ -1212,7 +1203,6 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
         to_respond: false,
         labels: vec!["PostEpochB".into()],
         waiting_until: None,
-        synced: false,
         manual: true,
     };
     rt.block_on(async {
@@ -1247,101 +1237,6 @@ fn tag_offline_lww_and_retag_epoch_prevent_resurrection() {
     });
     assert!(!saved_a.contains_key(&key1), "old pre-retag tag on conv 1 must not resurrect on A");
     assert!(!saved_b.contains_key(&key1), "old pre-retag tag on conv 1 must be cleared on B");
-
-    drop(engine_b);
-    drop(engine_a);
-}
-
-/// MS-516: a freshly joined device that receives a remote tag over iroh before its server listing
-/// has observed the pre-edit tag must capture the stale server tag as its baseline rather than
-/// adopting it after `PUSH_GRACE`, while still adopting a later genuine external server edit.
-#[test]
-fn freshly_joined_device_preserves_delayed_remote_tag_past_grace() {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use crate::tagsync_tests::{Gmail, server_with_fail};
-
-    let fail_modify = Arc::new(AtomicBool::new(false));
-    let gmail = Arc::new(Mutex::new(Gmail {
-        labels: BTreeMap::from([
-            ("L1".into(), "People".into()),
-            ("L2".into(), "Mailstream/Old".into()),
-            ("L3".into(), "Newsletters".into()),
-        ]),
-        messages: BTreeMap::from([("i0".into(), BTreeSet::from(["INBOX".into(), "L1".into(), "L2".into()]))]),
-        history: Vec::new(),
-        made: 0,
-    }));
-    let srv = server_with_fail(gmail.clone(), fail_modify.clone());
-    let lookup = MemoryLookup::new();
-    let make_cfg = || {
-        let mut cfg = crate::testkit::server_config(&srv);
-        cfg.device_sync = Some(Network::Loopback(lookup.clone()));
-        sign_in_all(&cfg, &[mail_account("me@gmail.com", "google")]);
-        cfg
-    };
-    let (cfg_a, cfg_b) = (make_cfg(), make_cfg());
-
-    // Device A starts alone, adopts server tag People/Old, then loses write access to Gmail and
-    // manually edits i0 -> Invitation/Fresh.
-    let engine_a = Engine::start(cfg_a.clone());
-    call(&engine_a, "sync.enable", json!({})).unwrap();
-    call(&engine_a, "config.set", json!({ "key": "aiTagging.devicesMode", "value": "selected" })).unwrap();
-    call(&engine_a, "config.set", json!({ "key": "aiTagging.devices", "value": "" })).unwrap();
-    call(&engine_a, "config.set", json!({ "key": "aiTagging.enabled", "value": "true" })).unwrap();
-    until("A loads i0 and adopts People/Old", || {
-        call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).is_ok_and(|l| {
-            l["conversations"].as_array().is_some_and(|c| {
-                c.len() == 1 && c[0]["category"] == json!("people") && c[0]["labels"] == json!(["Old"])
-            })
-        })
-    });
-
-    fail_modify.store(true, Ordering::SeqCst);
-    call(
-        &engine_a,
-        "mail.tag",
-        json!({ "ids": ["me@gmail.com|i0@x"], "category": "invitation", "labels": ["Fresh"] }),
-    )
-    .unwrap();
-    let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
-
-    // Brand-new Device B joins while Gmail STILL holds stale People/Old.
-    let engine_b = Engine::start(cfg_b.clone());
-    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
-    until("B joins, loads i0, and holds A's remote Invitation/Fresh", || {
-        call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).is_ok_and(|l| {
-            l["conversations"].as_array().is_some_and(|c| {
-                c.len() == 1 && c[0]["category"] == json!("invitation") && c[0]["labels"] == json!(["Fresh"])
-            })
-        })
-    });
-
-    // Wait past PUSH_GRACE (1s in tests) and refresh B repeatedly against stale Gmail People/Old.
-    std::thread::sleep(Duration::from_millis(1200));
-    call(&engine_b, "refresh", json!({})).unwrap();
-    std::thread::sleep(Duration::from_millis(1300));
-    call(&engine_b, "refresh", json!({})).unwrap();
-    std::thread::sleep(Duration::from_millis(1300));
-
-    let a_tag = &call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0];
-    let b_tag = &call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap()["conversations"][0];
-    assert_eq!(b_tag["category"], json!("invitation"));
-    assert_eq!(b_tag["labels"], json!(["Fresh"]));
-    assert_eq!(a_tag["category"], json!("invitation"));
-    assert_eq!(a_tag["labels"], json!(["Fresh"]));
-
-    // Genuine external server edit (People/Old -> Newsletters on Gmail web UI) IS adopted by B.
-    gmail.lock().unwrap().relabel("i0", &["L3"], &["L1", "L2"]);
-    call(&engine_b, "refresh", json!({})).unwrap();
-    until("genuine external Gmail edit adopted by B and synced to A", || {
-        let a = call(&engine_a, "mail.list", json!({ "limit": 5, "cached": true })).unwrap();
-        let b = call(&engine_b, "mail.list", json!({ "limit": 5, "cached": true })).unwrap();
-        b["conversations"][0]["category"] == json!("newsletter")
-            && a["conversations"][0]["category"] == json!("newsletter")
-    });
 
     drop(engine_b);
     drop(engine_a);
@@ -1577,10 +1472,9 @@ fn user_state_domains_sync_live_started_calendar_and_autoread() {
     let engine_a = Engine::start(cfg_a.clone());
     let engine_b = Engine::start(cfg_b.clone());
 
-    // Disable real omp and server label writes so only device sync carries tags/states.
+    // Disable real omp so only device sync carries tags/states.
     for engine in [&engine_a, &engine_b] {
         call(engine, "config.set", json!({ "key": "aiTagging.ompPath", "value": "/nonexistent/omp" })).unwrap();
-        call(engine, "config.set", json!({ "key": "aiTagging.localOnlyAccounts", "value": "[\"me@gmail.com\"]" })).unwrap();
     }
 
     // Pair A and B.

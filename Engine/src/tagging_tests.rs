@@ -188,8 +188,8 @@ fn tags_the_inbox_with_omp_and_shares_corrections() {
     assert_eq!(saved.len(), 56);
     let lapsed = Some(crate::model::now() - 60.0);
     let written = HashMap::from([
-        (key(46), ConversationTag { category: Category::People, to_respond: true, labels: vec![], waiting_until: None, synced: false, manual: false }),
-        (key(47), ConversationTag { category: Category::People, to_respond: true, labels: vec![], waiting_until: lapsed, synced: false, manual: false }),
+        (key(46), ConversationTag { category: Category::People, to_respond: true, labels: vec![], waiting_until: None, manual: false }),
+        (key(47), ConversationTag { category: Category::People, to_respond: true, labels: vec![], waiting_until: lapsed, manual: false }),
     ]);
     block_on(engine.runtime.spawn(async move {
         let other = MailCache::new(database, files);
@@ -356,15 +356,15 @@ fn reports_status() {
 }
 
 #[test]
-fn server_tag_is_recognized_immediately_without_waiting_for_pass() {
+fn untagged_conversations_report_categorizing() {
     let counters =
         Arc::new(GmailCounters { tokens: AtomicUsize::new(0), labels: AtomicUsize::new(0), listings: AtomicUsize::new(0) });
     let server = gmail_server(counters);
     let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
     wait_until("mailboxes", || call(&engine, "status", json!({})).unwrap()["accounts"][0]["mailboxesLoaded"] == json!(true));
 
-    // Default fake Gmail mail has no Mailstream label: while AI tagging is enabled and hasn't
-    // run, it reports `categorizing: true` instead of claiming a final People tag.
+    // While AI tagging is enabled and hasn't run, the fake Gmail mail reports `categorizing:
+    // true` instead of claiming a final People tag.
     let list = call(&engine, "mail.list", json!({})).unwrap();
     let convs = list["conversations"].as_array().unwrap();
     assert!(!convs.is_empty());

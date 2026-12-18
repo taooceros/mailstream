@@ -356,7 +356,6 @@ pub struct Envelope {
     #[serde(rename = "hasAttachment", default, skip_serializing_if = "Option::is_none")]
     pub has_attachment: Option<bool>,
     /// The provider's own tags on the message: Gmail's user label names, Outlook's categories.
-    /// AI tags sync through them (`tagsync`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
     /// The provider's own sorting of the message; None when it doesn't sort (a Gmail account

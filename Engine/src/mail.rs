@@ -41,7 +41,6 @@ mod pending;
 mod sending;
 pub use sending::pick_reply_from;
 mod started;
-mod tagsync;
 mod undo;
 #[cfg(test)]
 mod action_tests;
@@ -501,20 +500,7 @@ impl Mail {
             }
         });
         let weak = Arc::downgrade(&self);
-        let pushing = Arc::downgrade(&self);
-        self.tagging.start(
-            move || weak.upgrade().map(|mail| mail.tag_candidates()).unwrap_or_default(),
-            move |pushes| {
-                let mail = pushing.upgrade();
-                async move {
-                    match mail {
-                        Some(mail) => mail.push_tags(pushes).await,
-                        None => HashSet::new(),
-                    }
-                }
-                .boxed()
-            },
-        );
+        self.tagging.start(move || weak.upgrade().map(|mail| mail.tag_candidates()).unwrap_or_default());
         self.start_auto_read();
         // As each rebuild of the Swift engine's list does (`MailStore.prefetchCount`): the default
         // list's newest conversations get their preview lines loaded, so a list read a moment
@@ -749,7 +735,6 @@ impl Mail {
         if !removed.is_empty() {
             self.cache_reads.lock().expect("cache reads").retain(|key, _| !removed.contains(&key.account));
             self.contents.forget(&removed);
-            self.tagging.forget_pending_pushes(&removed);
             self.events.emit_soon("mailboxes");
             self.conversations_changed();
         }

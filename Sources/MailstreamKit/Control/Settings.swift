@@ -14,7 +14,6 @@ nonisolated enum Setting: String, CaseIterable, Sendable {
     case aiTaggingBatchSize = "aiTagging.batchSize"
     case aiTaggingPassLimit = "aiTagging.passLimit"
     case aiTaggingBackoffSeconds = "aiTagging.backoffSeconds"
-    case aiTaggingLocalOnlyAccounts = "aiTagging.localOnlyAccounts"
     case trustedSenders = "remoteContent.trustedSenders"
     case pollSeconds = "sync.pollSeconds"
     case pushPollSeconds = "sync.pushPollSeconds"
@@ -50,7 +49,7 @@ nonisolated enum Setting: String, CaseIterable, Sendable {
              "Sort the inbox into People, Notifications, Newsletters and Invitations with AI, and flag mail waiting on your reply or action.")
         case .aiTaggingDevicesMode:
             (.choice(["all", "selected"]), "selected",
-             "Which paired devices run AI tagging: all lets every device tag; selected runs AI tagging only on the devices in aiTagging.devices (other devices still show and sync tags from the server). The default is selected with no device, so no device runs AI tagging until you pick one or choose all. Synced across paired devices when Device sync is on.")
+             "Which paired devices run AI tagging: all lets every device tag; selected runs AI tagging only on the devices in aiTagging.devices (other devices still show the tags they make, synced across paired devices). The default is selected with no device, so no device runs AI tagging until you pick one or choose all. Synced across paired devices when Device sync is on.")
         case .aiTaggingDevices:
             (.strings, [],
              "Paired device IDs allowed to run AI tagging when aiTagging.devicesMode is selected. Empty means no device runs AI tagging automatically while tags still display and sync. Synced across paired devices when Device sync is on.")
@@ -62,9 +61,6 @@ nonisolated enum Setting: String, CaseIterable, Sendable {
         case .aiTaggingBatchSize: (.int(1...100), 20, "Conversations sent to the model per run.")
         case .aiTaggingPassLimit: (.int(1...2000), 150, "Most conversations one tagging pass looks at, newest first.")
         case .aiTaggingBackoffSeconds: (.int(0...86_400), 300, "Wait after a failed tagging run before tagging automatically again.")
-        case .aiTaggingLocalOnlyAccounts:
-            (.addresses, [],
-             "Accounts whose AI tags stay on this device. Every other Gmail and Outlook account's tags sync with the server both ways, so your other devices show them and don't tag that mail again: as labels or categories named People, Notifications, Newsletters, Invitations and Waiting on you (an existing one of that name is used, in any case), and topic labels as Mailstream/<topic>. Labels are never deleted.")
         case .trustedSenders:
             (.addresses, [],
              "Senders whose remote images and fonts always load, besides your own addresses and people you wrote to.")
@@ -222,9 +218,10 @@ nonisolated enum SettingsFile {
         .appending(path: "Mailstream", directoryHint: .isDirectory)
     static let url = directory.appending(path: "settings.json")
     /// Keys earlier versions wrote that mean nothing now: read without an issue and dropped when
-    /// the file is next written. `aiTagging.syncAccounts` listed the accounts that synced tags,
-    /// until every account did (`aiTagging.localOnlyAccounts`, MS-341).
-    static let retired: Set<String> = ["aiTagging.syncAccounts"]
+    /// the file is next written. `aiTagging.syncAccounts` listed the accounts that synced tags with
+    /// the server, until every account did (MS-341); `aiTagging.localOnlyAccounts` then listed those
+    /// that didn't, until no account did (MS-538).
+    static let retired: Set<String> = ["aiTagging.syncAccounts", "aiTagging.localOnlyAccounts"]
 
     /// The file's object as written; empty when there is no file.
     static func readRaw() throws -> [String: JSON] {

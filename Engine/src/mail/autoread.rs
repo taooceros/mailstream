@@ -538,7 +538,7 @@ mod tests {
     }
 
     fn tag(category: Category, to_respond: bool) -> ConversationTag {
-        ConversationTag { category, to_respond, labels: Vec::new(), waiting_until: None, synced: false, manual: false }
+        ConversationTag { category, to_respond, labels: Vec::new(), waiting_until: None, manual: false }
     }
 
     #[test]

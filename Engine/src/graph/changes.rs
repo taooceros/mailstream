@@ -1,7 +1,5 @@
 //! Changing and sending Outlook mail, as the Swift engine's `GraphBackend` does: flags, moves and
 //! deletions go through `$batch` twenty at a time, and sending is Graph's MIME `sendMail`.
-//! Categories (AI tags synced, `tagsync`) are read afresh and written back per message, since a
-//! PATCH replaces the whole list.
 use std::collections::HashMap;
 
 use base64::Engine as _;
@@ -31,27 +29,6 @@ impl Graph {
     /// Deletes for good; only called for messages already in the trash.
     pub async fn delete(&self, ids: &[String]) -> Result<(), ApiError> {
         self.batch("DELETE", ids, "", None).await
-    }
-
-    /// Adds the categories `add` and takes off `remove` (any case) on every message, keeping the
-    /// rest of each message's categories as Outlook has them now. A category the message already
-    /// carries in another case stays as it is.
-    pub async fn set_tags(&self, ids: &[String], add: &[String], remove: &[String]) -> Result<(), ApiError> {
-        let fetches = ids.iter().map(|id| (id.clone(), "GET", "?$select=categories".to_string(), None)).collect();
-        let current = self.send_batch(fetches, true).await?;
-        let updates: Vec<Change> = ids
-            .iter()
-            .filter_map(|id| {
-                let before: Vec<String> = current
-                    .get(id)
-                    .and_then(|answer| serde_json::from_value(answer["categories"].clone()).ok())
-                    .unwrap_or_default();
-                let after = crate::tagsync::retagged(&before, add, remove);
-                (after != before).then(|| (id.clone(), "PATCH", String::new(), Some(json!({ "categories": after }))))
-            })
-            .collect();
-        self.send_batch(updates, false).await?;
-        Ok(())
     }
 
     /// Sends and files the copy in Sent Items. Never repeated. Graph answers nothing of the copy.

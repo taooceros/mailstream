@@ -26,7 +26,6 @@ use crate::model::{Account, Envelope, Mailbox, MailboxKey, MessageContent, Messa
 use crate::peer_sync::Stamped;
 use crate::signal::ProcessSignal;
 use crate::tagging::{ConversationTag, SyncedTag};
-use crate::tagsync::{PendingPush, RemoteBaseline};
 
 pub const CONTENT_VERSION: u32 = 3;
 pub const SCHEME: &str = "mscid";
@@ -41,8 +40,6 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS tags (key TEXT PRIMARY KEY, value BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS tag_meta (key TEXT PRIMARY KEY, updated_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS tag_bridged (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value BLOB);
-    CREATE TABLE IF NOT EXISTS tag_pending_pushes (key TEXT PRIMARY KEY, value BLOB NOT NULL);
-    CREATE TABLE IF NOT EXISTS tag_remote_baselines (key TEXT PRIMARY KEY, value BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS listings (key TEXT PRIMARY KEY, next TEXT);
     CREATE TABLE IF NOT EXISTS envelopes (
         listing TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, value BLOB NOT NULL,
@@ -101,21 +98,6 @@ pub struct LoadedTags {
     pub tags: HashMap<String, ConversationTag>,
     pub meta: HashMap<String, u64>,
     pub epoch: u64,
-    pub pending_pushes: HashMap<String, PendingPush>,
-    pub remote_baselines: HashMap<String, RemoteBaseline>,
-}
-
-/// Atomic tag update written in one SQLite transaction (`MailCache::apply_tag_batch`).
-#[derive(Default)]
-pub struct TagChangeBatch {
-    pub clear_all: bool,
-    pub upsert: HashMap<String, (ConversationTag, Option<u64>)>,
-    pub remove: Vec<String>,
-    pub pending_upsert: HashMap<String, PendingPush>,
-    pub pending_remove: Vec<String>,
-    pub baseline_upsert: HashMap<String, RemoteBaseline>,
-    pub baseline_remove: Vec<String>,
-    pub epoch: Option<u64>,
 }
 
 enum Write {
@@ -129,10 +111,6 @@ enum Write {
         clear_all: bool,
         upsert: Vec<(String, Vec<u8>, Option<u64>)>,
         remove: Vec<String>,
-        pending_upsert: Vec<(String, Vec<u8>)>,
-        pending_remove: Vec<String>,
-        baseline_upsert: Vec<(String, Vec<u8>)>,
-        baseline_remove: Vec<String>,
         epoch: Option<u64>,
     },
     TagBridged {
@@ -283,7 +261,7 @@ impl MailCache {
             // as the Swift engine's `MailCache.saveTags` does.
             let signals = match &write {
                 Write::Tags(_) | Write::ClearTags => true,
-                Write::TagBatch { clear_all, upsert, remove, epoch, .. } => {
+                Write::TagBatch { clear_all, upsert, remove, epoch } => {
                     *clear_all || !upsert.is_empty() || !remove.is_empty() || epoch.is_some()
                 }
                 _ => false,
@@ -315,28 +293,8 @@ impl MailCache {
                 Write::Listing { key, listing } => Self::replace_listing(db, key, listing).await,
                 Write::Tags(tags) => Self::set_tags(db, tags).await,
                 Write::ClearTags => Self::clear_tags_tx(db, None).await,
-                Write::TagBatch {
-                    clear_all,
-                    upsert,
-                    remove,
-                    pending_upsert,
-                    pending_remove,
-                    baseline_upsert,
-                    baseline_remove,
-                    epoch,
-                } => {
-                    Self::write_tag_batch(
-                        db,
-                        clear_all,
-                        upsert,
-                        remove,
-                        pending_upsert,
-                        pending_remove,
-                        baseline_upsert,
-                        baseline_remove,
-                        epoch,
-                    )
-                    .await
+                Write::TagBatch { clear_all, upsert, remove, epoch } => {
+                    Self::write_tag_batch(db, clear_all, upsert, remove, epoch).await
                 }
                 Write::TagBridged { namespace, epoch, clear_existing, upsert, remove } => {
                     Self::write_tag_bridged(db, namespace, epoch, clear_existing, upsert, remove).await
@@ -371,19 +329,14 @@ impl MailCache {
     }
 
     async fn clear_tags_tx(db: &turso::Connection, epoch: Option<u64>) -> turso::Result<()> {
-        Self::write_tag_batch(db, true, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), epoch).await
+        Self::write_tag_batch(db, true, Vec::new(), Vec::new(), epoch).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn write_tag_batch(
         db: &turso::Connection,
         clear_all: bool,
         upsert: Vec<(String, Vec<u8>, Option<u64>)>,
         remove: Vec<String>,
-        pending_upsert: Vec<(String, Vec<u8>)>,
-        pending_remove: Vec<String>,
-        baseline_upsert: Vec<(String, Vec<u8>)>,
-        baseline_remove: Vec<String>,
         epoch: Option<u64>,
     ) -> turso::Result<()> {
         db.execute("BEGIN", ()).await?;
@@ -391,31 +344,13 @@ impl MailCache {
             if clear_all {
                 db.execute("DELETE FROM tags", ()).await?;
                 db.execute("DELETE FROM tag_meta", ()).await?;
-                db.execute("DELETE FROM tag_pending_pushes", ()).await?;
-                db.execute("DELETE FROM tag_remote_baselines", ()).await?;
             }
             if !remove.is_empty() {
                 let mut del_tag = db.prepare("DELETE FROM tags WHERE key = ?").await?;
                 let mut del_meta = db.prepare("DELETE FROM tag_meta WHERE key = ?").await?;
-                let mut del_pending = db.prepare("DELETE FROM tag_pending_pushes WHERE key = ?").await?;
-                let mut del_baseline = db.prepare("DELETE FROM tag_remote_baselines WHERE key = ?").await?;
                 for key in remove {
                     del_tag.execute(vec![SqlValue::Text(key.clone())]).await?;
-                    del_meta.execute(vec![SqlValue::Text(key.clone())]).await?;
-                    del_pending.execute(vec![SqlValue::Text(key.clone())]).await?;
-                    del_baseline.execute(vec![SqlValue::Text(key)]).await?;
-                }
-            }
-            if !pending_remove.is_empty() {
-                let mut del_pending = db.prepare("DELETE FROM tag_pending_pushes WHERE key = ?").await?;
-                for key in pending_remove {
-                    del_pending.execute(vec![SqlValue::Text(key)]).await?;
-                }
-            }
-            if !baseline_remove.is_empty() {
-                let mut del_baseline = db.prepare("DELETE FROM tag_remote_baselines WHERE key = ?").await?;
-                for key in baseline_remove {
-                    del_baseline.execute(vec![SqlValue::Text(key)]).await?;
+                    del_meta.execute(vec![SqlValue::Text(key)]).await?;
                 }
             }
             if !upsert.is_empty() {
@@ -426,18 +361,6 @@ impl MailCache {
                     if let Some(at) = updated_at {
                         ins_meta.execute(vec![SqlValue::Text(key), SqlValue::Integer(at as i64)]).await?;
                     }
-                }
-            }
-            if !pending_upsert.is_empty() {
-                let mut ins_pending = db.prepare("INSERT OR REPLACE INTO tag_pending_pushes (key, value) VALUES (?, ?)").await?;
-                for (key, value) in pending_upsert {
-                    ins_pending.execute(vec![SqlValue::Text(key), SqlValue::Blob(value)]).await?;
-                }
-            }
-            if !baseline_upsert.is_empty() {
-                let mut ins_baseline = db.prepare("INSERT OR REPLACE INTO tag_remote_baselines (key, value) VALUES (?, ?)").await?;
-                for (key, value) in baseline_upsert {
-                    ins_baseline.execute(vec![SqlValue::Text(key), SqlValue::Blob(value)]).await?;
                 }
             }
             if let Some(epoch) = epoch {
@@ -647,8 +570,7 @@ impl MailCache {
         let _ = self.writes.send(Write::ClearTags);
     }
 
-    /// Loads all tags alongside their local edit timestamps (`tag_meta`), latest retag epoch,
-    /// and any persisted pending non-Inbox server pushes (`tag_pending_pushes`, MS-515).
+    /// Loads all tags alongside their local edit timestamps (`tag_meta`) and the latest retag epoch.
     pub async fn load_tags_full(&self) -> LoadedTags {
         self.database
             .read(async |db| {
@@ -682,36 +604,14 @@ impl MailCache {
                 {
                     epoch = parsed;
                 }
-                drop(rows);
-
-                let mut pending_pushes = HashMap::new();
-                let mut rows = db.query("SELECT key, value FROM tag_pending_pushes", ()).await?;
-                while let Some(row) = rows.next().await? {
-                    if let (Some(key), Some(value)) = (text(row.get_value(0)?), blob(row.get_value(1)?))
-                        && let Ok(target) = serde_json::from_slice(&value)
-                    {
-                        pending_pushes.insert(key, target);
-                    }
-                }
-                drop(rows);
-
-                let mut remote_baselines = HashMap::new();
-                let mut rows = db.query("SELECT key, value FROM tag_remote_baselines", ()).await?;
-                while let Some(row) = rows.next().await? {
-                    if let (Some(key), Some(value)) = (text(row.get_value(0)?), blob(row.get_value(1)?))
-                        && let Ok(baseline) = serde_json::from_slice(&value)
-                    {
-                        remote_baselines.insert(key, baseline);
-                    }
-                }
-                Ok(LoadedTags { tags, meta, epoch, pending_pushes, remote_baselines })
+                Ok(LoadedTags { tags, meta, epoch })
             })
             .await
             .unwrap_or_default()
     }
 
     /// Atomically writes tag updates (with optional per-key edit timestamps), removals, and/or
-    /// a new retag epoch, then signals other Mailstream processes.
+    /// a new retag epoch in one SQLite transaction, then signals other Mailstream processes.
     pub fn apply_tag_changes(
         &self,
         clear_all: bool,
@@ -719,25 +619,8 @@ impl MailCache {
         remove: Vec<String>,
         epoch: Option<u64>,
     ) {
-        self.apply_tag_batch(TagChangeBatch { clear_all, upsert, remove, epoch, ..Default::default() });
-    }
-
-    /// Atomically writes tag, pending-push (`tag_pending_pushes`, MS-515), and remote-baseline
-    /// (`tag_remote_baselines`, MS-516) updates in one SQLite transaction.
-    pub fn apply_tag_batch(&self, batch: TagChangeBatch) {
-        let rows = batch.upsert.into_iter().map(|(key, (tag, at))| (key, encode(&tag), at)).collect();
-        let pending_rows = batch.pending_upsert.into_iter().map(|(key, target)| (key, encode(&target))).collect();
-        let baseline_rows = batch.baseline_upsert.into_iter().map(|(key, baseline)| (key, encode(&baseline))).collect();
-        let _ = self.writes.send(Write::TagBatch {
-            clear_all: batch.clear_all,
-            upsert: rows,
-            remove: batch.remove,
-            pending_upsert: pending_rows,
-            pending_remove: batch.pending_remove,
-            baseline_upsert: baseline_rows,
-            baseline_remove: batch.baseline_remove,
-            epoch: batch.epoch,
-        });
+        let upsert = upsert.into_iter().map(|(key, (tag, at))| (key, encode(&tag), at)).collect();
+        let _ = self.writes.send(Write::TagBatch { clear_all, upsert, remove, epoch });
     }
 
     /// Forgets every tag and records the retag epoch `epoch`, then signals every Mailstream process.
@@ -1083,12 +966,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn persists_and_clears_pending_pushes() {
-        use std::collections::BTreeSet;
+    async fn persists_and_clears_tags() {
         use crate::tagging::Category;
-        use crate::tagsync::{PendingPush, PendingPushMessage};
 
-        let directory = std::env::temp_dir().join(format!("mailstream-cache-pending-{}-{}", std::process::id(), crate::testkit::unique()));
+        let directory = std::env::temp_dir().join(format!("mailstream-cache-tags-{}-{}", std::process::id(), crate::testkit::unique()));
         let db_path = directory.join("mail.db");
         let cache = MailCache::new(db_path.clone(), directory.join("files"));
         let tag = ConversationTag {
@@ -1096,69 +977,21 @@ pub(crate) mod tests {
             to_respond: true,
             labels: vec!["Finance".into()],
             waiting_until: None,
-            synced: false,
             manual: true,
         };
-        let target = PendingPush {
-            account: "me@gmail.com".into(),
-            messages: vec![PendingPushMessage {
-                account: "me@gmail.com".into(),
-                mailbox: "ALL".into(),
-                id: "a1".into(),
-                tags: BTreeSet::from(["People".to_string(), "Receipts".to_string()]),
-                extra_remove: BTreeSet::from(["Waiting on you".to_string()]),
-            }],
-        };
-        let baseline = RemoteBaseline {
-            observed_server: true,
-            stale: vec![crate::tagsync::server_tag(&BTreeSet::from(["People".to_string()]))],
-        };
-        cache.apply_tag_batch(TagChangeBatch {
-            upsert: HashMap::from([("<a1@x>".into(), (tag.clone(), Some(1234)))]),
-            pending_upsert: HashMap::from([("<a1@x>".into(), target.clone())]),
-            baseline_upsert: HashMap::from([("<a1@x>".into(), baseline.clone())]),
-            ..Default::default()
-        });
+        cache.apply_tag_changes(false, HashMap::from([("<a1@x>".into(), (tag.clone(), Some(1234)))]), Vec::new(), None);
         cache.flush().await;
 
         let reopened = MailCache::new(db_path.clone(), directory.join("files"));
         let loaded = reopened.load_tags_full().await;
         assert_eq!(loaded.tags.get("<a1@x>"), Some(&tag));
         assert_eq!(loaded.meta.get("<a1@x>"), Some(&1234));
-        assert_eq!(loaded.pending_pushes.get("<a1@x>"), Some(&target));
-        assert_eq!(loaded.remote_baselines.get("<a1@x>"), Some(&baseline));
 
-        // Marking synced and dropping pending push + baseline removes only those side rows.
-        let mut synced_tag = tag.clone();
-        synced_tag.synced = true;
-        reopened.apply_tag_batch(TagChangeBatch {
-            upsert: HashMap::from([("<a1@x>".into(), (synced_tag.clone(), None))]),
-            pending_remove: vec!["<a1@x>".into()],
-            baseline_remove: vec!["<a1@x>".into()],
-            ..Default::default()
-        });
-        reopened.flush().await;
-        let loaded = reopened.load_tags_full().await;
-        assert_eq!(loaded.tags.get("<a1@x>"), Some(&synced_tag));
-        assert_eq!(loaded.meta.get("<a1@x>"), Some(&1234));
-        assert!(loaded.pending_pushes.is_empty());
-        assert!(loaded.remote_baselines.is_empty());
-
-        // `clear_tags_at` clears `tag_pending_pushes` and `tag_remote_baselines` atomically as well.
-        reopened.apply_tag_batch(TagChangeBatch {
-            upsert: HashMap::from([("<a1@x>".into(), (tag, Some(2000)))]),
-            pending_upsert: HashMap::from([("<a1@x>".into(), target)]),
-            baseline_upsert: HashMap::from([("<a1@x>".into(), baseline)]),
-            ..Default::default()
-        });
         reopened.clear_tags_at(3000);
         reopened.flush().await;
         let loaded = reopened.load_tags_full().await;
-        assert!(loaded.tags.is_empty());
-        assert!(loaded.pending_pushes.is_empty());
-        assert!(loaded.remote_baselines.is_empty());
+        assert!(loaded.tags.is_empty() && loaded.meta.is_empty());
         assert_eq!(loaded.epoch, 3000);
-
 
         std::fs::remove_dir_all(directory).unwrap();
     }

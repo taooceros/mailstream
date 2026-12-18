@@ -15,9 +15,10 @@ use crate::EngineError;
 use crate::files;
 
 /// Keys earlier versions wrote that mean nothing now: read without an issue and dropped when the
-/// file is next written. `aiTagging.syncAccounts` listed the accounts that synced tags, until
-/// every account did (`aiTagging.localOnlyAccounts`, MS-341).
-const RETIRED: [&str; 1] = ["aiTagging.syncAccounts"];
+/// file is next written. `aiTagging.syncAccounts` listed the accounts that synced tags with the
+/// server, until every account did (MS-341); `aiTagging.localOnlyAccounts` then listed those that
+/// didn't, until no account did (MS-538).
+const RETIRED: [&str; 2] = ["aiTagging.syncAccounts", "aiTagging.localOnlyAccounts"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Setting {
@@ -30,7 +31,6 @@ pub enum Setting {
     AiTaggingBatchSize,
     AiTaggingPassLimit,
     AiTaggingBackoffSeconds,
-    AiTaggingLocalOnlyAccounts,
     TrustedSenders,
     PollSeconds,
     PushPollSeconds,
@@ -67,7 +67,7 @@ enum Kind {
 pub type Values = BTreeMap<Setting, Value>;
 
 impl Setting {
-    pub const ALL: [Setting; 27] = [
+    pub const ALL: [Setting; 26] = [
         Self::AiTaggingEnabled,
         Self::AiTaggingDevicesMode,
         Self::AiTaggingDevices,
@@ -77,7 +77,6 @@ impl Setting {
         Self::AiTaggingBatchSize,
         Self::AiTaggingPassLimit,
         Self::AiTaggingBackoffSeconds,
-        Self::AiTaggingLocalOnlyAccounts,
         Self::TrustedSenders,
         Self::PollSeconds,
         Self::PushPollSeconds,
@@ -108,7 +107,6 @@ impl Setting {
             Self::AiTaggingBatchSize => "aiTagging.batchSize",
             Self::AiTaggingPassLimit => "aiTagging.passLimit",
             Self::AiTaggingBackoffSeconds => "aiTagging.backoffSeconds",
-            Self::AiTaggingLocalOnlyAccounts => "aiTagging.localOnlyAccounts",
             Self::TrustedSenders => "remoteContent.trustedSenders",
             Self::PollSeconds => "sync.pollSeconds",
             Self::PushPollSeconds => "sync.pushPollSeconds",
@@ -143,7 +141,7 @@ impl Setting {
                 Kind::Choice(&["all", "selected"]),
                 json!("selected"),
                 SyncScope::UserScalar,
-                "Which paired devices run AI tagging: all lets every device tag; selected runs AI tagging only on the devices in aiTagging.devices (other devices still show and sync tags from the server). The default is selected with no device, so no device runs AI tagging until you pick one or choose all. Synced across paired devices when Device sync is on.",
+                "Which paired devices run AI tagging: all lets every device tag; selected runs AI tagging only on the devices in aiTagging.devices (other devices still show the tags they make, synced across paired devices). The default is selected with no device, so no device runs AI tagging until you pick one or choose all. Synced across paired devices when Device sync is on.",
             ),
             Self::AiTaggingDevices => (
                 Kind::Strings,
@@ -186,12 +184,6 @@ impl Setting {
                 json!(300),
                 SyncScope::Device,
                 "Wait after a failed tagging run before tagging automatically again.",
-            ),
-            Self::AiTaggingLocalOnlyAccounts => (
-                Kind::Addresses,
-                json!([]),
-                SyncScope::UserScalar,
-                "Accounts whose AI tags stay on this device. Every other Gmail and Outlook account's tags sync with the server both ways, so your other devices show them and don't tag that mail again: as labels or categories named People, Notifications, Newsletters, Invitations and Waiting on you (an existing one of that name is used, in any case), and topic labels as Mailstream/<topic>. Labels are never deleted. Synced across paired devices when Device sync is on.",
             ),
             Self::TrustedSenders => (
                 Kind::Addresses,
@@ -978,7 +970,6 @@ mod tests {
                 Setting::AiTaggingEnabled,
                 Setting::AiTaggingDevicesMode,
                 Setting::AiTaggingDevices,
-                Setting::AiTaggingLocalOnlyAccounts,
                 Setting::AutoReadEnabled,
                 Setting::AutoReadDays,
             ]
