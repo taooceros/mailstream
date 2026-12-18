@@ -82,7 +82,8 @@ and saturn's `MRV` (Marvell OCTEON DPU, `~/dev/marvell` there) and `HET` (hetero
 research). `MS` is split into projects by effort; issue IDs look like `MS-12`. Use omp's Linear
 tools. The issue, not the session, is the record other sessions read.
 
-Four machines poll, each as its own Linear OAuth app: the Mac (`mac-omp`), Windows
+Five machines poll, each as its own Linear OAuth app: the Mac (`mac-omp`), the second Mac
+(`Hongtaos-MacBook-Pro`, `mac-omp2`, user id `0def2453-0e5c-4e42-ba96-fbce431b20ca`), Windows
 (`windows-omp`), Linux (NixOS, `linux-omp`) and saturn (`saturn-omp`). The poller knows the apps
 by their Linear user ids and reads their names from Linear, so renaming an app breaks no routing.
 The Mac's app was `omp` until MS-387; Linear couldn't rename it, so `mac-omp` is a new app (user
@@ -90,8 +91,10 @@ id `3a60f58a-3306-4ec5-8e88-1819e1f9ce43`, Keychain service `linear-mac-omp`). T
 counts the old `omp` (`da14602e-8f26-4082-8ca7-1be2cc5d3c5c`) as the Mac: issues delegated to it,
 its comments and `@omp` reach the Mac. The app an issue is delegated to works it
 ([Polling session](#polling-session)). The `omp` label keeps its name and meaning (rerun the
-issue on the machine it is delegated to). On Windows, Linux and saturn there are no omp Linear tools
-or keychain. Linear is reached as the machine's OAuth app: its client id (line 1) and secret
+issue on the machine it is delegated to). On the second Mac, Windows, Linux and saturn there are
+no omp Linear tools or keychain item (the second Mac runs `linear-poll.py` with
+`LINEAR_TOKEN_FILE` and `LINEAR_CREDENTIALS` set to the two files below). Linear is reached as the
+machine's OAuth app: its client id (line 1) and secret
 (line 2) are in `~/.config/linear/credentials`, and the access token in
 `~/.config/linear/token.json`. Call `https://api.linear.app/graphql` with `Authorization: Bearer
 <access_token>`. On an `AUTHENTICATION_ERROR` (tokens last ~30 days) fetch a new one with
