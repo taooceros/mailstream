@@ -106,17 +106,16 @@ impl LoroGroup {
     }
 
     /// This replica's version, for another device to send what it lacks.
-    pub fn version(&self) -> Vec<u8> {
-        self.doc.oplog_vv().encode()
+    pub fn version(&self) -> VersionVector {
+        self.doc.oplog_vv()
     }
 
-    /// Everything this replica holds that a replica at `version` lacks; empty when it lacks nothing.
-    pub fn updates_since(&self, version: &[u8]) -> Result<Vec<u8>> {
-        let theirs = VersionVector::decode(version).map_err(loro_error)?;
-        if self.doc.oplog_vv().partial_cmp(&theirs).is_some_and(|order| order.is_le()) {
+    /// Everything this replica holds that a replica at `theirs` lacks; empty when it lacks nothing.
+    pub fn updates_since(&self, theirs: &VersionVector) -> Result<Vec<u8>> {
+        if self.doc.oplog_vv().partial_cmp(theirs).is_some_and(|order| order.is_le()) {
             return Ok(Vec::new());
         }
-        self.doc.export(ExportMode::updates(&theirs)).map_err(loro_error)
+        self.doc.export(ExportMode::updates(theirs)).map_err(loro_error)
     }
 
     /// Takes in updates from another replica; true when they brought anything new.
@@ -184,7 +183,7 @@ mod tests {
 
         // Nothing left to send once both hold the same.
         assert!(a.updates_since(&b.version()).unwrap().is_empty());
-        let everything = a.updates_since(&VersionVector::default().encode()).unwrap();
+        let everything = a.updates_since(&VersionVector::default()).unwrap();
         assert!(!everything.is_empty());
         assert!(!b.import(&everything).unwrap(), "re-importing what it holds changes nothing");
     }
