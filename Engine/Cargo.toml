@@ -52,6 +52,8 @@ iroh = "1"
 iroh-docs = { version = "0.101", default-features = false, features = ["fs-store"] }
 iroh-blobs = { version = "0.103", default-features = false, features = ["fs-store"] }
 iroh-gossip = "0.101"
+# The sync group as a Loro CRDT document (`loro_store.rs`, MS-530), replacing iroh-docs (MS-527).
+loro = "1.21"
 # Device sync's Cloudflare drop (`cloud_drop.rs`, MS-374): keys derived from the group's secret,
 # copies sealed with AES-256-GCM; both already in the tree (iroh, QUIC, Turso).
 blake3 = "1"

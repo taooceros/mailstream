@@ -14,6 +14,7 @@
 //! - `docs/`: iroh-docs' store (`docs.redb`) and this device's author key (`default-author`),
 //!   which signs what it writes.
 //! - `blobs/`: iroh-blobs' store with the entries' values.
+//! - `loro/<group id>.loro` (MS-530): the group's Loro replica (`loro_store.rs`), beside iroh-docs.
 //! - `sync.json`: `{"namespace": …, "relayUrl": …, "paused": …, "admission": …}`: the group this
 //!   device is in, a relay to use instead of number 0's public ones, whether sync is paused, and
 //!   whether the group's devices were admitted (below).
@@ -51,6 +52,19 @@
 //! Readers take the entry with the latest `at` (`lastSeen` for devices), on a tie the one of the
 //! larger author key, so every replica that holds the same entries reads the same state, and an
 //! old `trusted: true` from a device that was offline never outvotes a newer tombstone.
+//!
+//! Moving to Loro (MS-527, MS-530): a device of this build keeps the group's entries in a Loro
+//! replica too and syncs it with the group's other such devices over `mailstream/loro/1`
+//! (`loro_sync.rs`), behind the same gate. Every write goes to both stores, the replica keyed by
+//! this device's endpoint id; every read takes both stores' entries and ranks them as above, so
+//! the two copies of a value read as one. Devices from before (`docs/1` only in their record,
+//! MS-529) keep syncing over iroh-docs and are asked to update. The first time a device opens a
+//! group it copies what iroh-docs holds into the replica, under the authors that wrote it there.
+//! A Loro session waits on nothing the docs actor serves, so a stuck iroh-docs (MS-528) can't
+//! hold up the replica's sync. While every device the group lets in speaks `loro/1`, this device
+//! dials nobody over iroh-docs and keeps it open only for devices from before, which still reach
+//! it; one that needs iroh-docs turns dialing back on at the next reconciliation
+//! ([`Inner::sync_docs`]). iroh-docs goes once every device speaks `loro/1` (MS-531).
 //!
 //! A device reconciles with every device the group lists under `v1/meta/device/`, not only the
 //! ones iroh-docs remembers: iroh-docs 0.101 remembers a peer only after a reconciliation it
@@ -90,7 +104,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -119,6 +133,8 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::files;
+use crate::loro_store::{self, Entry as LoroEntry, LoroGroup};
+use crate::loro_sync::{self, LoroProtocol, LoroSync, Replica};
 use crate::signal::{ProcessSignal, next_wake};
 use crate::sync_invite::{Code, Invites};
 use crate::tagging::SyncedTag;
@@ -131,8 +147,11 @@ const TRUSTED: &str = "v1/trusted/";
 const SETTING: &str = "v1/setting/";
 const DEVICE: &str = "v1/meta/device/";
 /// The sync protocols this build speaks, which every device writes into its record (MS-529): a
-/// device lacking one of them is out of date and asked to update (MS-527 moves to Loro next).
-pub const PROTOCOLS: &[&str] = &["docs/1"];
+/// device lacking one of them is out of date and asked to update. `loro/1` is the Loro replica
+/// beside iroh-docs (MS-530); iroh-docs goes once every device speaks it (MS-531).
+pub const PROTOCOLS: &[&str] = &["docs/1", LORO];
+/// The Loro replica's protocol in device records (MS-530).
+const LORO: &str = "loro/1";
 const ADMITTED: &str = "v1/admit/";
 /// The door's ALPN ([`Door`]).
 const ADMIT_ALPN: &[u8] = b"mailstream/admit/1";
@@ -528,6 +547,9 @@ pub enum Network {
     /// device sync.
     #[cfg(test)]
     BeforeAdmission(iroh::address_lookup::MemoryLookup),
+    /// Loopback as a device from before MS-530: iroh-docs only, no Loro replica.
+    #[cfg(test)]
+    DocsOnly(iroh::address_lookup::MemoryLookup),
 }
 
 /// A protocol the engine serves to the group's admitted devices beside the group's own (MS-394),
@@ -611,6 +633,13 @@ struct Inner {
     /// A device from before MS-380 ([`Network::BeforeAdmission`]).
     #[cfg(test)]
     legacy: bool,
+    /// A device from before MS-530 ([`Network::DocsOnly`]).
+    #[cfg(test)]
+    docs_only: bool,
+    /// The group's Loro replica, as the router serves it (MS-530).
+    loro: LoroProtocol,
+    /// Whether this device dials the group's devices over iroh-docs ([`Inner::sync_docs`]).
+    docs_dialing: AtomicBool,
     /// One-time pairing codes this device issued (MS-376), redeemed at the admission door.
     invites: Arc<Invites>,
     /// The engine's protocols served beside the group's ([`Service`]).
@@ -635,6 +664,23 @@ struct Group {
     doc: Option<Doc>,
     /// Follows the doc's events.
     events: Option<JoinHandle<()>>,
+    /// The group's Loro replica beside `doc` (MS-530).
+    loro: Option<LoroState>,
+}
+
+/// The group's Loro replica and what keeps it: saving, and following other devices' changes.
+struct LoroState {
+    sync: Arc<LoroSync>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for LoroState {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        self.sync.shutdown();
+    }
 }
 
 impl Drop for Group {
@@ -704,9 +750,12 @@ impl PeerSync {
         let mut options = BlobOptions::new(&directory.join("blobs"));
         options.gc = Some(GcConfig { interval: GC_INTERVAL, add_protected: Some(protected) });
         let blobs = FsStore::load_with_opts(directory.join("blobs").join("blobs.db"), options).await.map_err(failed)?;
-        let gate = Arc::new(Gate::new((*blobs).clone()));
+        let loro = LoroProtocol::default();
+        let gate = Arc::new(Gate::new((*blobs).clone(), loro.clone()));
         #[cfg(test)]
         let legacy = matches!(network, Network::BeforeAdmission(_));
+        #[cfg(test)]
+        let docs_only = matches!(network, Network::DocsOnly(_));
         #[cfg(test)]
         {
             gate.state.write().expect("gate lock").open = legacy;
@@ -748,6 +797,7 @@ impl PeerSync {
                 .accept(iroh_blobs::ALPN, Gated { gate: gate.clone(), protocol: iroh_blobs::BlobsProtocol::new(&blobs, None) })
                 .accept(iroh_gossip::ALPN, Gated { gate: gate.clone(), protocol: gossip })
                 .accept(iroh_docs::ALPN, Gated { gate: gate.clone(), protocol: docs.clone() })
+                .accept(loro_sync::ALPN, Gated { gate: gate.clone(), protocol: loro.clone() })
                 .accept(ADMIT_ALPN, door);
             for service in &services {
                 let served = Served { service: service.clone(), link: Link { inner: this.clone() } };
@@ -760,11 +810,15 @@ impl PeerSync {
                 blobs,
                 docs,
                 author,
-                group: tokio::sync::Mutex::new(Group { file, doc: None, events: None }),
+                group: tokio::sync::Mutex::new(Group { file, doc: None, events: None, loro: None }),
                 gate,
                 changes: watch::channel(0).0,
                 #[cfg(test)]
                 legacy,
+                #[cfg(test)]
+                docs_only,
+                loro,
+                docs_dialing: AtomicBool::new(true),
                 invites,
                 services,
                 this: this.clone(),
@@ -777,7 +831,7 @@ impl PeerSync {
         });
         let sync = Self { watchers: watch_network(&inner, foreground, reconcile_interval), inner };
         #[cfg(test)]
-        if let Network::Loopback(lookup) | Network::BeforeAdmission(lookup) = network {
+        if let Network::Loopback(lookup) | Network::BeforeAdmission(lookup) | Network::DocsOnly(lookup) = network {
             lookup.add_endpoint_info(sync.loopback_addr());
         }
         let reopened = {
@@ -805,8 +859,12 @@ impl PeerSync {
         for service in &inner.services {
             service.online(None);
         }
-        if let Some(events) = inner.group.lock().await.events.take() {
-            events.abort();
+        {
+            let mut group = inner.group.lock().await;
+            if let Some(events) = group.events.take() {
+                events.abort();
+            }
+            inner.close_loro(&mut group);
         }
         inner.router.shutdown().await.ok();
         inner.blobs.shutdown().await.ok();
@@ -994,6 +1052,10 @@ impl PeerSync {
         if let Some(doc) = &group.doc {
             doc.leave().await.map_err(failed)?;
         }
+        self.inner.loro.set_serving(false);
+        if let Some(loro) = &group.loro {
+            loro.sync.shutdown();
+        }
         group.file.paused = true;
         group.file.write(&self.inner.directory)
     }
@@ -1002,6 +1064,7 @@ impl PeerSync {
         let mut group = self.inner.group.lock().await;
         group.file.paused = false;
         group.file.write(&self.inner.directory)?;
+        self.inner.loro.set_serving(group.loro.is_some());
         drop(group);
         self.inner.realign().await;
         Ok(())
@@ -1069,7 +1132,7 @@ impl PeerSync {
         let entry = format!("{DEVICE_KEY}{}", secret.public());
         let group = inner.group.lock().await;
         let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
-        let current = inner.collect(doc, Query::key_exact(&entry).build()).await?;
+        let current = inner.collect(doc, Select::Exact(&entry)).await?;
         let mut latest = 0;
         for found in &current {
             if let Some(Record::DeviceKey(announced)) = &found.record {
@@ -1094,7 +1157,7 @@ impl PeerSync {
         let inner = &self.inner;
         let group = inner.group.lock().await;
         let doc = group.doc.as_ref().ok_or(PeerSyncError::NoGroup)?;
-        let current = inner.collect(doc, Query::key_exact(&key).build()).await?;
+        let current = inner.collect(doc, Select::Exact(&key)).await?;
         if current.iter().any(|found| found.record.as_ref().is_some_and(|record| record.at() >= at)) {
             return Ok(false);
         }
@@ -1144,7 +1207,7 @@ impl PeerSync {
         let mut written = Vec::new();
         for (key, tag, at) in writes {
             let doc_key = tag_entry_key(&key);
-            let current = inner.collect(doc, Query::key_exact(&doc_key).build()).await?;
+            let current = inner.collect(doc, Select::Exact(&doc_key)).await?;
             if current.iter().any(|found| found.record.as_ref().is_some_and(|record| record.at() >= at)) {
                 continue;
             }
@@ -1179,7 +1242,7 @@ impl PeerSync {
         let mut written = Vec::new();
         for (domain, key, value, at) in writes {
             let doc_key = state_entry_key(&domain, &key);
-            let current = inner.collect(doc, Query::key_exact(&doc_key).build()).await?;
+            let current = inner.collect(doc, Select::Exact(&doc_key)).await?;
             if current.iter().any(|found| found.record.as_ref().is_some_and(|record| record.at() >= at)) {
                 continue;
             }
@@ -1214,7 +1277,8 @@ impl PeerSync {
         if !group.file.paused {
             // The other devices hear of it now, not at their next reconciliation.
             let peers = inner.peers(doc).await;
-            doc.start_sync(peers).await.map_err(failed)?;
+            inner.dial_loro(&peers);
+            inner.sync_docs(doc, peers).await?;
         }
         Ok(())
     }
@@ -1358,6 +1422,23 @@ impl PeerSync {
         self.inner.endpoint().clone()
     }
 
+    /// Why the group's Loro replica couldn't be saved, until it can (MS-530).
+    pub fn store_problem(&self) -> Option<String> {
+        self.inner.loro.current().and_then(|sync| sync.replica().save_problem())
+    }
+
+    /// Whether this device dials the group's devices over iroh-docs (MS-530).
+    #[cfg(test)]
+    pub(crate) fn docs_dialing(&self) -> bool {
+        self.inner.docs_dialing.load(Ordering::Acquire)
+    }
+
+    /// The Loro replica's entries under `prefix` (MS-530); empty without one.
+    #[cfg(test)]
+    pub(crate) fn loro_entries(&self, prefix: &str) -> Vec<LoroEntry> {
+        self.inner.loro.current().map(|sync| sync.replica().entries(prefix)).unwrap_or_default()
+    }
+
     /// Lets this device dial, and serve, any device, as a device modified to ignore its own
     /// gate would ([`GateHooks`]): the tests' strangers and removed devices, which only the
     /// group's devices' gates may stop.
@@ -1401,6 +1482,109 @@ impl Inner {
         &self.blobs
     }
 
+    /// `doc`'s Loro replica, while it is the group's.
+    fn replica(&self, doc: &Doc) -> Option<Arc<Replica>> {
+        self.loro.replica_for(&doc.id().to_string())
+    }
+
+    /// Dials `peers` over Loro too, while syncing.
+    fn dial_loro(&self, peers: &[EndpointAddr]) {
+        if self.loro.serving()
+            && let Some(sync) = self.loro.current()
+        {
+            sync.dial(peers.iter().cloned());
+        }
+    }
+
+    /// Whether some device among `peers` still needs iroh-docs: it speaks no `loro/1` (MS-529,
+    /// MS-530), or hasn't described itself yet; always while this device has no Loro replica.
+    async fn docs_needed(&self, doc: &Doc, peers: &[EndpointAddr]) -> bool {
+        if self.replica(doc).is_none() {
+            return true;
+        }
+        let Ok(found) = self.collect(doc, Select::Prefix(DEVICE)).await else { return true };
+        let mut newest: HashMap<String, (u64, [u8; 32], bool)> = HashMap::new();
+        for Found { key, author, record } in found {
+            let Some(Record::Device(device)) = record else { continue };
+            let speaks = device.protocols.iter().any(|protocol| protocol == LORO);
+            let rank = (device.last_seen, author);
+            let id = key[DEVICE.len()..].to_string();
+            if newest.get(&id).is_none_or(|(at, by, _)| rank > (*at, *by)) {
+                newest.insert(id, (rank.0, rank.1, speaks));
+            }
+        }
+        peers.iter().any(|peer| !newest.get(&peer.id.to_string()).is_some_and(|(_, _, speaks)| *speaks))
+    }
+
+    /// Syncs `doc` over iroh-docs with `peers` while one of them needs it ([`Inner::docs_needed`]).
+    /// Once every one speaks Loro, iroh-docs stays open without dialing anyone: a device from
+    /// before Loro still reaches this one and syncs, and nothing crosses twice between the others
+    /// (MS-530). A device that needs it again turns dialing back on at the next reconciliation.
+    async fn sync_docs(&self, doc: &Doc, peers: Vec<EndpointAddr>) -> Result<()> {
+        let needed = self.docs_needed(doc, &peers).await;
+        let was = self.docs_dialing.swap(needed, Ordering::AcqRel);
+        if needed {
+            doc.start_sync(peers).await.map_err(failed)
+        } else if was {
+            doc.leave().await.ok();
+            doc.start_sync(Vec::new()).await.map_err(failed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The sync protocols this device writes into its record (MS-529).
+    fn protocols(&self) -> Vec<String> {
+        #[cfg(test)]
+        if self.docs_only {
+            return vec!["docs/1".to_string()];
+        }
+        PROTOCOLS.iter().map(|protocol| protocol.to_string()).collect()
+    }
+
+    /// Opens `doc`'s Loro replica beside it (MS-530) and serves it unless sync is paused. The
+    /// first time, it takes in every value iroh-docs holds, each under the author that wrote it
+    /// there, so the group's state is whole in Loro from the start; devices that do this at once
+    /// write the same values under the same keys, which merge into one.
+    async fn open_loro(&self, group: &mut Group, doc: &Doc) -> Result<()> {
+        #[cfg(test)]
+        if self.docs_only {
+            return Ok(());
+        }
+        self.close_loro(group);
+        let namespace = doc.id().to_string();
+        let first = !LoroGroup::exists(&self.directory, &namespace);
+        let me = self.endpoint().id();
+        let store = LoroGroup::open(&self.directory, &namespace, loro_store::peer_id(me.as_bytes())).map_err(failed)?;
+        let replica = Replica::new(store, namespace);
+        if first {
+            let copied: Vec<LoroEntry> = gather(self.blob_store(), doc, Select::Prefix(PREFIX), None, &|_, _| Want::Value)
+                .await?
+                .into_iter()
+                .filter_map(|raw| Some(LoroEntry { key: raw.key, author: hex(&raw.author), value: raw.value? }))
+                .collect();
+            if !copied.is_empty() {
+                replica.put_many(&copied).map_err(failed)?;
+            }
+            replica.save_now().map_err(failed)?;
+        }
+        let sync = LoroSync::new(replica.clone(), self.endpoint().clone());
+        let tasks = vec![replica.spawn_saver(), follow_loro(replica.imports(), self.this.clone(), doc.clone())];
+        group.loro = Some(LoroState { sync: sync.clone(), tasks });
+        self.loro.set(Some(sync));
+        self.loro.set_serving(!group.file.paused);
+        Ok(())
+    }
+
+    /// Saves and closes the group's Loro replica, if open.
+    fn close_loro(&self, group: &mut Group) {
+        self.loro.set_serving(false);
+        self.loro.set(None);
+        if let Some(loro) = group.loro.take() {
+            let _ = loro.sync.replica().save_now();
+        }
+    }
+
     /// Opens the group `sync.json` names, rejoining it unless paused. A group from before MS-380
     /// gets its devices admitted: every device it lists, once.
     async fn reopen(&self, group: &mut Group, namespace: NamespaceId) -> Result<()> {
@@ -1409,11 +1593,13 @@ impl Inner {
         };
         let events = doc.subscribe().await.map_err(failed)?;
         group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone(), self.this.clone()));
+        self.open_loro(group, &doc).await?;
         self.describe(&doc).await?;
         if !group.file.admission && !self.legacy() {
             let me = self.endpoint().id();
-            let admitted = listed(&doc, ADMITTED).await;
-            for id in listed(&doc, DEVICE).await.difference(&admitted) {
+            let loro = self.replica(&doc);
+            let admitted = listed(&doc, loro.as_deref(), ADMITTED).await;
+            for id in listed(&doc, loro.as_deref(), DEVICE).await.difference(&admitted) {
                 self.admit(&doc, *id, me, false).await?;
             }
             group.file.admission = true;
@@ -1427,7 +1613,7 @@ impl Inner {
                 // wrote locally, so devices upgraded from before `sync.json` persisted `vouched`
                 // also recover without re-pairing (MS-491).
                 let me = self.endpoint().id();
-                if let Ok(found) = self.collect(&doc, Query::key_exact(format!("{ADMITTED}{me}")).build()).await {
+                if let Ok(found) = self.collect(&doc, Select::Exact(&format!("{ADMITTED}{me}"))).await {
                     vouched = found
                         .into_iter()
                         .filter_map(|f| match f.record {
@@ -1451,8 +1637,9 @@ impl Inner {
         }
         let active_doc = if !group.file.paused {
             let peers = self.peers(&doc).await;
-            doc.start_sync(peers).await.map_err(failed)?;
-            Some(doc.clone())
+            self.dial_loro(&peers);
+            self.sync_docs(&doc, peers).await?;
+            Some(doc.clone()).filter(|_| self.docs_dialing.load(Ordering::Acquire))
         } else {
             None
         };
@@ -1476,14 +1663,17 @@ impl Inner {
             events.abort();
             let _ = events.await;
         }
+        self.close_loro(group);
         if let Some(previous) = group.doc.take() {
             previous.leave().await.ok();
             let id = previous.id();
             let _ = previous.close().await;
             let _ = self.missing_download.lock().await;
             self.docs.drop_doc(id).await.map_err(failed)?;
+            LoroGroup::remove(&self.directory, &id.to_string()).map_err(failed)?;
         }
         group.events = Some(follow(events, self.changes.clone(), self.gate.clone(), doc.clone(), self.this.clone()));
+        self.open_loro(group, &doc).await?;
         self.describe(&doc).await?;
         self.gate.load(&doc).await;
         group.file.vouched = None;
@@ -1501,18 +1691,20 @@ impl Inner {
             platform: std::env::consts::OS.to_string(),
             last_seen: now_ms(),
             version: crate::bundle::short_version(),
-            protocols: PROTOCOLS.iter().map(|protocol| protocol.to_string()).collect(),
+            protocols: self.protocols(),
         };
         self.put(doc, format!("{DEVICE}{}", self.endpoint().id()), &device).await
     }
 
     async fn put(&self, doc: &Doc, key: String, value: &impl Serialize) -> Result<()> {
-        put(doc, self.author, key, value).await
+        let (loro, me) = (self.replica(doc), self.endpoint().id().to_string());
+        put(doc, self.author, loro.as_deref().map(|loro| (loro, me.as_str())), key, value).await
     }
 
     /// Records device `id` as admitted, or `removed`, by device `by`.
     async fn admit(&self, doc: &Doc, id: EndpointId, by: EndpointId, removed: bool) -> Result<()> {
-        admit(self.blob_store(), doc, self.author, id, by, removed).await
+        let (loro, me) = (self.replica(doc), self.endpoint().id().to_string());
+        admit(self.blob_store(), doc, self.author, loro.as_deref().map(|loro| (loro, me.as_str())), id, by, removed).await
     }
 
     /// Whether this is a device from before MS-380 ([`Network::BeforeAdmission`]).
@@ -1531,12 +1723,15 @@ impl Inner {
             self.services_online();
             // Failures wait for the next change or wake.
             let peers = self.peers(doc).await;
-            if doc.start_sync(peers).await.is_ok() {
+            self.dial_loro(&peers);
+            if self.sync_docs(doc, peers).await.is_ok() {
                 self.describe(doc).await.ok();
             }
             doc.clone()
         };
-        self.spawn_missing_downloads(doc, Vec::new());
+        if self.docs_dialing.load(Ordering::Acquire) {
+            self.spawn_missing_downloads(doc, Vec::new());
+        }
     }
 
     /// Lightweight foreground catch-up (MS-505): reconciles with admitted peers and fetches any
@@ -1550,10 +1745,13 @@ impl Inner {
             if peers.is_empty() {
                 return;
             }
-            let _ = doc.start_sync(peers).await;
+            self.dial_loro(&peers);
+            let _ = self.sync_docs(doc, peers).await;
             doc.clone()
         };
-        self.spawn_missing_downloads(doc, Vec::new());
+        if self.docs_dialing.load(Ordering::Acquire) {
+            self.spawn_missing_downloads(doc, Vec::new());
+        }
     }
 
     /// Tells the services sync is open, now on the current network.
@@ -1591,6 +1789,9 @@ impl Inner {
         }
         let mut extra_peers: Vec<EndpointId> = nodes.iter().map(|n| n.id).collect();
         extra_peers.push(by);
+        self.dial_loro(&nodes);
+        // Joining, it knows nothing of the group's devices yet: dial over both.
+        self.docs_dialing.store(true, Ordering::Release);
         doc.start_sync(nodes).await.map_err(failed)?;
         drop(group);
         self.tag_changes.fetch_add(1, Ordering::Release);
@@ -1663,14 +1864,14 @@ impl Inner {
     /// gate members; iroh-docs adds the ones it synced with itself.
     async fn peers(&self, doc: &Doc) -> Vec<EndpointAddr> {
         let me = self.endpoint().id();
-        let mut devices = listed(doc, DEVICE).await;
+        let mut devices = listed(doc, self.replica(doc).as_deref(), DEVICE).await;
         devices.extend(self.gate.members());
         devices.into_iter().filter(|id| *id != me && self.gate.allows(id)).map(EndpointAddr::new).collect()
     }
 
     /// The entries of `query`. Values that aren't the JSON their key calls for are left out.
-    async fn collect(&self, doc: &Doc, query: impl Into<Query>) -> Result<Vec<Found>> {
-        collect(self.blob_store(), doc, query).await
+    async fn collect(&self, doc: &Doc, select: Select<'_>) -> Result<Vec<Found>> {
+        collect(self.blob_store(), doc, select, self.replica(doc).as_deref()).await
     }
 
     async fn read(&self, doc: &Doc) -> Result<Snapshot> {
@@ -1688,33 +1889,19 @@ impl Inner {
     async fn read_core(&self, doc: &Doc) -> Result<Snapshot> {
         let mut snapshot = Snapshot::default();
         let mut newest: BTreeMap<String, ((u64, [u8; 32]), Record)> = BTreeMap::new();
-        let blobs = self.blob_store().blobs();
-        let mut entries = pin!(doc.get_many(Query::key_prefix(PREFIX).build()).await.map_err(failed)?);
-        while let Some(entry) = entries.next().await {
-            let entry = entry.map_err(failed)?;
-            let Ok(key) = std::str::from_utf8(entry.key()) else { continue };
-            if key.starts_with(TAG) || key == TAG_EPOCH || key.starts_with(STATE) {
-                continue;
-            }
-            let hash = entry.content_hash();
-            let data = match blobs.status(hash).await {
-                Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
-                _ => None,
-            };
-            let record = match data {
-                Some(data) => match Record::parse(key, &data) {
-                    Some(record) => Some(record),
-                    None => continue,
-                },
-                None => None,
-            };
-            let Some(record) = record else {
-                snapshot.pending.insert(key.to_string());
+        let loro = self.replica(doc);
+        let want = |key: &str, _: &Hash| {
+            if key.starts_with(TAG) || key == TAG_EPOCH || key.starts_with(STATE) { Want::Skip } else { Want::Value }
+        };
+        for raw in gather(self.blob_store(), doc, Select::Prefix(PREFIX), loro.as_deref(), &want).await? {
+            let Some(value) = &raw.value else {
+                snapshot.pending.insert(raw.key);
                 continue;
             };
-            let rank = (record.at(), *entry.author().as_bytes());
-            if newest.get(key).is_none_or(|(kept, _)| rank > *kept) {
-                newest.insert(key.to_string(), (rank, record));
+            let Some(record) = Record::parse(&raw.key, value) else { continue };
+            let rank = (record.at(), raw.author);
+            if newest.get(&raw.key).is_none_or(|(kept, _)| rank > *kept) {
+                newest.insert(raw.key, (rank, record));
             }
         }
         for (key, (_, record)) in newest {
@@ -1771,7 +1958,7 @@ impl Inner {
     async fn read_tags(&self, doc: &Doc) -> Result<TagsSnapshot> {
         let mut out = TagsSnapshot::default();
         let mut best_epoch: Option<(u64, [u8; 32])> = None;
-        for Found { key, author, record } in self.collect(doc, Query::key_exact(TAG_EPOCH).build()).await? {
+        for Found { key, author, record } in self.collect(doc, Select::Exact(TAG_EPOCH)).await? {
             let Some(Record::TagEpoch(epoch)) = record else {
                 out.pending.insert(key);
                 continue;
@@ -1787,17 +1974,17 @@ impl Inner {
             out.tag_epoch = Some(at);
         }
 
-        let blobs = self.blob_store().blobs();
-        let mut entries = pin!(doc.get_many(Query::key_prefix(TAG).build()).await.map_err(failed)?);
+        let loro = self.replica(doc);
+        let want = |_: &str, hash: &Hash| {
+            if self.parsed_tags.lock().expect("tag cache lock").contains_key(hash) { Want::Cached } else { Want::Value }
+        };
+        let raws = gather(self.blob_store(), doc, Select::Prefix(TAG), loro.as_deref(), &want).await?;
         let mut newest: BTreeMap<String, ((u64, [u8; 32]), TagValue)> = BTreeMap::new();
         let mut seen_hashes = HashSet::new();
-        while let Some(entry) = entries.next().await {
-            let entry = entry.map_err(failed)?;
-            let Ok(doc_key) = std::str::from_utf8(entry.key()) else { continue };
-            let Some(suffix) = doc_key.strip_prefix(TAG) else { continue };
-            let hash = entry.content_hash();
-            seen_hashes.insert(hash);
-            let cached = self.parsed_tags.lock().expect("tag cache lock").get(&hash).cloned();
+        for raw in raws {
+            let Some(suffix) = raw.key.strip_prefix(TAG) else { continue };
+            seen_hashes.insert(raw.hash);
+            let cached = self.parsed_tags.lock().expect("tag cache lock").get(&raw.hash).cloned();
             let value = match cached {
                 Some(val) => {
                     if tag_key_hash(&val.key) != suffix {
@@ -1806,25 +1993,21 @@ impl Inner {
                     val
                 }
                 None => {
-                    let data = match blobs.status(hash).await {
-                        Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
-                        _ => None,
-                    };
-                    let Some(data) = data else {
-                        out.pending.insert(doc_key.to_string());
+                    let Some(data) = &raw.value else {
+                        out.pending.insert(raw.key);
                         continue;
                     };
-                    let Ok(val) = serde_json::from_slice::<TagValue>(&data) else { continue };
+                    let Ok(val) = serde_json::from_slice::<TagValue>(data) else { continue };
                     if tag_key_hash(&val.key) != suffix {
                         continue;
                     }
-                    self.parsed_tags.lock().expect("tag cache lock").insert(hash, val.clone());
+                    self.parsed_tags.lock().expect("tag cache lock").insert(raw.hash, val.clone());
                     val
                 }
             };
-            let rank = (value.at, *entry.author().as_bytes());
-            if newest.get(doc_key).is_none_or(|(kept, _)| rank > *kept) {
-                newest.insert(doc_key.to_string(), (rank, value));
+            let rank = (value.at, raw.author);
+            if newest.get(&raw.key).is_none_or(|(kept, _)| rank > *kept) {
+                newest.insert(raw.key, (rank, value));
             }
         }
         self.parsed_tags.lock().expect("tag cache lock").retain(|hash, _| seen_hashes.contains(hash));
@@ -1839,18 +2022,18 @@ impl Inner {
 
     async fn read_states(&self, doc: &Doc) -> Result<StatesSnapshot> {
         let mut out = StatesSnapshot::default();
-        let blobs = self.blob_store().blobs();
-        let mut entries = pin!(doc.get_many(Query::key_prefix(STATE).build()).await.map_err(failed)?);
+        let loro = self.replica(doc);
+        let want = |_: &str, hash: &Hash| {
+            if self.parsed_states.lock().expect("state cache lock").contains_key(hash) { Want::Cached } else { Want::Value }
+        };
+        let raws = gather(self.blob_store(), doc, Select::Prefix(STATE), loro.as_deref(), &want).await?;
         let mut newest: BTreeMap<String, ((u64, [u8; 32]), StateValue)> = BTreeMap::new();
         let mut seen_hashes = HashSet::new();
-        while let Some(entry) = entries.next().await {
-            let entry = entry.map_err(failed)?;
-            let Ok(doc_key) = std::str::from_utf8(entry.key()) else { continue };
-            let Some(rest) = doc_key.strip_prefix(STATE) else { continue };
+        for raw in raws {
+            let Some(rest) = raw.key.strip_prefix(STATE) else { continue };
             let Some((domain, suffix)) = rest.split_once('/') else { continue };
-            let hash = entry.content_hash();
-            seen_hashes.insert(hash);
-            let cached = self.parsed_states.lock().expect("state cache lock").get(&hash).cloned();
+            seen_hashes.insert(raw.hash);
+            let cached = self.parsed_states.lock().expect("state cache lock").get(&raw.hash).cloned();
             let value = match cached {
                 Some(val) => {
                     if val.domain != domain || state_key_hash(&val.key) != suffix {
@@ -1859,25 +2042,21 @@ impl Inner {
                     val
                 }
                 None => {
-                    let data = match blobs.status(hash).await {
-                        Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
-                        _ => None,
-                    };
-                    let Some(data) = data else {
-                        out.pending.insert(doc_key.to_string());
+                    let Some(data) = &raw.value else {
+                        out.pending.insert(raw.key.clone());
                         continue;
                     };
-                    let Ok(val) = serde_json::from_slice::<StateValue>(&data) else { continue };
+                    let Ok(val) = serde_json::from_slice::<StateValue>(data) else { continue };
                     if val.domain != domain || state_key_hash(&val.key) != suffix {
                         continue;
                     }
-                    self.parsed_states.lock().expect("state cache lock").insert(hash, val.clone());
+                    self.parsed_states.lock().expect("state cache lock").insert(raw.hash, val.clone());
                     val
                 }
             };
-            let rank = (value.at, *entry.author().as_bytes());
-            if newest.get(doc_key).is_none_or(|(kept, _)| rank > *kept) {
-                newest.insert(doc_key.to_string(), (rank, value));
+            let rank = (value.at, raw.author);
+            if newest.get(&raw.key).is_none_or(|(kept, _)| rank > *kept) {
+                newest.insert(raw.key, (rank, value));
             }
         }
         self.parsed_states.lock().expect("state cache lock").retain(|hash, _| seen_hashes.contains(hash));
@@ -2054,6 +2233,25 @@ fn follow<E: Send + 'static>(
     })
 }
 
+/// Follows the Loro replica's imports (MS-530) as [`follow`] does iroh-docs' remote changes:
+/// counts them, reloads the gate (admissions and removals arrive here too) and dials the devices
+/// it now lets in. Runs beside the sync, never inside a session, so nothing waits on a session.
+fn follow_loro(mut imports: watch::Receiver<u64>, inner: Weak<Inner>, doc: Doc) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while imports.changed().await.is_ok() {
+            let Some(inner) = inner.upgrade() else { return };
+            inner.gate.load(&doc).await;
+            inner.tag_changes.fetch_add(1, Ordering::Release);
+            inner.state_changes.fetch_add(1, Ordering::Release);
+            inner.changes.send_modify(|count| *count += 1);
+            let me = inner.endpoint().id();
+            let members: Vec<EndpointAddr> =
+                inner.gate.members().into_iter().filter(|id| *id != me).map(EndpointAddr::new).collect();
+            inner.dial_loro(&members);
+        }
+    })
+}
+
 /// Aborts its task when dropped.
 struct AbortOnDrop(JoinHandle<()>);
 
@@ -2156,6 +2354,8 @@ struct Gate {
     changed: Notify,
     /// Where the admissions' values are.
     blobs: BlobStore,
+    /// The Loro replica, which holds admissions too (MS-530).
+    loro: LoroProtocol,
 }
 
 #[derive(Debug, Default)]
@@ -2174,8 +2374,8 @@ struct GateState {
 }
 
 impl Gate {
-    fn new(blobs: BlobStore) -> Self {
-        Self { state: RwLock::default(), changed: Notify::new(), blobs }
+    fn new(blobs: BlobStore, loro: LoroProtocol) -> Self {
+        Self { state: RwLock::default(), changed: Notify::new(), blobs, loro }
     }
 
     fn allows(&self, id: &EndpointId) -> bool {
@@ -2232,7 +2432,8 @@ impl Gate {
     /// Lets in the devices `doc` admits, by the latest readable `v1/admit/` entry of each, and no
     /// others. A device whose entry is still downloading stays as it was.
     async fn load(&self, doc: &Doc) {
-        let Ok(found) = collect(&self.blobs, doc, Query::key_prefix(ADMITTED).build()).await else { return };
+        let loro = self.loro.replica_for(&doc.id().to_string());
+        let Ok(found) = collect(&self.blobs, doc, Select::Prefix(ADMITTED), loro.as_deref()).await else { return };
         let mut latest: BTreeMap<EndpointId, ((u64, [u8; 32]), bool)> = BTreeMap::new();
         let mut pending = BTreeSet::new();
         for Found { key, author, record } in found {
@@ -2453,7 +2654,8 @@ impl Door {
     async fn admit(&self, namespace: NamespaceId, id: EndpointId) -> Result<String> {
         let doc = self.docs.open(namespace).await.map_err(failed)?.ok_or(PeerSyncError::NoGroup)?;
         if !self.gate.allows(&id) {
-            admit(&self.gate.blobs, &doc, self.author, id, self.me, false).await?;
+            let (loro, me) = (self.gate.loro.replica_for(&namespace.to_string()), self.me.to_string());
+            admit(&self.gate.blobs, &doc, self.author, loro.as_deref().map(|loro| (loro, me.as_str())), id, self.me, false).await?;
             self.gate.add(namespace, id);
         }
         Ok(share(&doc).await?.to_string())
@@ -2465,27 +2667,111 @@ async fn share(doc: &Doc) -> Result<DocTicket> {
     doc.share(ShareMode::Write, AddrInfoOptions::RelayAndAddresses).await.map_err(failed)
 }
 
-/// The entries of `query`. Values that aren't the JSON their key calls for are left out.
-async fn collect(blobs: &BlobStore, doc: &Doc, query: impl Into<Query>) -> Result<Vec<Found>> {
+/// Which of the group's keys to read.
+#[derive(Clone, Copy)]
+enum Select<'a> {
+    Prefix(&'a str),
+    Exact(&'a str),
+}
+
+impl Select<'_> {
+    fn query(self) -> Query {
+        match self {
+            Self::Prefix(prefix) => Query::key_prefix(prefix).build(),
+            Self::Exact(key) => Query::key_exact(key).build(),
+        }
+    }
+
+    fn matches(self, key: &str) -> bool {
+        match self {
+            Self::Prefix(prefix) => key.starts_with(prefix),
+            Self::Exact(exact) => key == exact,
+        }
+    }
+}
+
+/// What a reader wants of an entry, decided before its value is read.
+enum Want {
+    Skip,
+    Value,
+    /// The reader holds this value already (its hash names it).
+    Cached,
+}
+
+/// One device's value for a key, from iroh-docs or the Loro replica (MS-530).
+struct Raw {
+    key: String,
+    author: [u8; 32],
+    /// The value's BLAKE3 hash, as iroh-blobs names it.
+    hash: Hash,
+    /// None while iroh-docs still downloads it, or when the reader holds it ([`Want::Cached`]).
+    value: Option<Vec<u8>>,
+}
+
+/// The entries of `select` from both stores: iroh-docs' and, beside it, the group's Loro replica
+/// (MS-530). Each device writes its values to both, so a key holds a copy from each; readers rank
+/// them by `at` as before. A value iroh-docs still downloads holds up its key (the reader counts
+/// it pending) only when the replica has no value for that key.
+async fn gather(
+    blobs: &BlobStore,
+    doc: &Doc,
+    select: Select<'_>,
+    loro: Option<&Replica>,
+    want: &(dyn Fn(&str, &Hash) -> Want + Sync),
+) -> Result<Vec<Raw>> {
     let blobs = blobs.blobs();
-    let mut entries = pin!(doc.get_many(query).await.map_err(failed)?);
     let mut found = Vec::new();
+    let mut entries = pin!(doc.get_many(select.query()).await.map_err(failed)?);
     while let Some(entry) = entries.next().await {
         let entry = entry.map_err(failed)?;
         let Ok(key) = std::str::from_utf8(entry.key()) else { continue };
         let hash = entry.content_hash();
-        let data = match blobs.status(hash).await {
-            Ok(BlobStatus::Complete { .. }) => blobs.get_bytes(hash).await.ok(),
-            _ => None,
+        let (value, cached) = match want(key, &hash) {
+            Want::Skip => continue,
+            Want::Cached => (None, true),
+            Want::Value => match blobs.status(hash).await {
+                Ok(BlobStatus::Complete { .. }) => (blobs.get_bytes(hash).await.ok().map(|bytes| bytes.to_vec()), false),
+                _ => (None, false),
+            },
         };
-        let record = match data {
-            Some(data) => match Record::parse(key, &data) {
+        found.push((Raw { key: key.to_string(), author: *entry.author().as_bytes(), hash, value }, cached));
+    }
+    if let Some(replica) = loro {
+        let prefix = match select {
+            Select::Prefix(prefix) | Select::Exact(prefix) => prefix,
+        };
+        let mut held = HashSet::new();
+        for entry in replica.entries(prefix) {
+            if !select.matches(&entry.key) {
+                continue;
+            }
+            let Some(author) = unhex(&entry.author).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()) else { continue };
+            let hash = Hash::new(&entry.value);
+            let (value, cached) = match want(&entry.key, &hash) {
+                Want::Skip => continue,
+                Want::Cached => (None, true),
+                Want::Value => (Some(entry.value), false),
+            };
+            held.insert(entry.key.clone());
+            found.push((Raw { key: entry.key, author, hash, value }, cached));
+        }
+        found.retain(|(raw, cached)| raw.value.is_some() || *cached || !held.contains(&raw.key));
+    }
+    Ok(found.into_iter().map(|(raw, _)| raw).collect())
+}
+
+/// The entries of `select`. Values that aren't the JSON their key calls for are left out.
+async fn collect(blobs: &BlobStore, doc: &Doc, select: Select<'_>, loro: Option<&Replica>) -> Result<Vec<Found>> {
+    let mut found = Vec::new();
+    for raw in gather(blobs, doc, select, loro, &|_, _| Want::Value).await? {
+        let record = match &raw.value {
+            Some(value) => match Record::parse(&raw.key, value) {
                 Some(record) => Some(record),
                 None => continue,
             },
             None => None,
         };
-        found.push(Found { key: key.to_string(), author: *entry.author().as_bytes(), record });
+        found.push(Found { key: raw.key, author: raw.author, record });
     }
     Ok(found)
 }
@@ -2522,10 +2808,18 @@ fn latest_at(found: &[Found]) -> u64 {
 
 /// Records device `id` as admitted, or `removed` (MS-396), by device `by`: later than any record
 /// of it the group holds, so it holds whatever the clocks of the devices that wrote those.
-async fn admit(blobs: &BlobStore, doc: &Doc, author: AuthorId, id: EndpointId, by: EndpointId, removed: bool) -> Result<()> {
+async fn admit(
+    blobs: &BlobStore,
+    doc: &Doc,
+    author: AuthorId,
+    mirror: Mirror<'_>,
+    id: EndpointId,
+    by: EndpointId,
+    removed: bool,
+) -> Result<()> {
     let key = admit_key(id);
-    let at = now_ms().max(latest_at(&collect(blobs, doc, Query::key_exact(&key).build()).await?) + 1);
-    put(doc, author, key, &Admission { by: by.to_string(), at, removed }).await
+    let at = now_ms().max(latest_at(&collect(blobs, doc, Select::Exact(&key), mirror.map(|(loro, _)| loro)).await?) + 1);
+    put(doc, author, mirror, key, &Admission { by: by.to_string(), at, removed }).await
 }
 
 /// Asks `member` at its door to admit this device: the group's ticket, or `Err` with the reason
@@ -2552,10 +2846,16 @@ async fn write_secret(doc: &Doc) -> Result<Option<NamespaceSecret>> {
     }
 }
 
-/// The devices named by `doc`'s keys under `prefix`, whatever their values; every entry carries
-/// the group's signature.
-async fn listed(doc: &Doc, prefix: &str) -> BTreeSet<EndpointId> {
-    let mut ids = BTreeSet::new();
+/// The devices named by the group's keys under `prefix`, whatever their values; every iroh-docs
+/// entry carries the group's signature, and the Loro replica holds only what admitted devices
+/// sent.
+async fn listed(doc: &Doc, loro: Option<&Replica>, prefix: &str) -> BTreeSet<EndpointId> {
+    let mut ids: BTreeSet<EndpointId> = loro
+        .map(|replica| replica.entries(prefix))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| EndpointId::from_str(entry.key.strip_prefix(prefix)?).ok())
+        .collect();
     if let Ok(entries) = doc.get_many(Query::key_prefix(prefix).build()).await {
         let mut entries = pin!(entries);
         while let Some(Ok(entry)) = entries.next().await {
@@ -2572,8 +2872,15 @@ fn admit_key(id: EndpointId) -> String {
     format!("{ADMITTED}{id}")
 }
 
-async fn put(doc: &Doc, author: AuthorId, key: String, value: &impl Serialize) -> Result<()> {
+/// The group's Loro replica and this device's endpoint id (hex), its author there (MS-530).
+type Mirror<'a> = Option<(&'a Replica, &'a str)>;
+
+/// Writes `value` for `key` as this device: to iroh-docs as `author`, and to the Loro replica.
+async fn put(doc: &Doc, author: AuthorId, mirror: Mirror<'_>, key: String, value: &impl Serialize) -> Result<()> {
     let data = serde_json::to_vec(value).map_err(failed)?;
+    if let Some((loro, me)) = mirror {
+        loro.put(&key, me, &data).map_err(failed)?;
+    }
     doc.set_bytes(author, key, data).await.map_err(failed)?;
     Ok(())
 }
@@ -2629,7 +2936,7 @@ async fn bind(secret: SecretKey, network: Network, relay_url: Option<&str>, hook
             }
         }
         #[cfg(test)]
-        Network::Loopback(lookup) | Network::BeforeAdmission(lookup) => Endpoint::builder(presets::Minimal)
+        Network::Loopback(lookup) | Network::BeforeAdmission(lookup) | Network::DocsOnly(lookup) => Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")

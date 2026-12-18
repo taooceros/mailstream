@@ -451,6 +451,96 @@ async fn reopen_recovers_missing_blobs_and_persists_vouched_issuer() {
     b.shutdown().await;
 }
 
+async fn open_as(config: &TestConfig, lookup: &MemoryLookup, network: fn(MemoryLookup) -> Network) -> PeerSync {
+    let sync = PeerSync::open_on(&config.support_directory, network(lookup.clone())).await.unwrap();
+    lookup.add_endpoint_info(sync.loopback_addr());
+    sync
+}
+
+/// MS-530: two devices with the Loro replica sync over it. Whatever B's replica holds under A's
+/// endpoint id came over Loro: iroh-docs knows A by its docs author, and copying iroh-docs' values
+/// into the replica keeps that author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_with_loro_sync_over_it() {
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup = MemoryLookup::new();
+    let a = open(&folder_a, &lookup).await;
+    let b = open(&folder_b, &lookup).await;
+    a.create_group().await.unwrap();
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+    assert!(a.set_trusted("alice@example.com", true, 1_000).await.unwrap());
+
+    let id_a = a.status().await.endpoint_id;
+    let start = Instant::now();
+    while !b.loro_entries("v1/trusted/").iter().any(|entry| entry.author == id_a) {
+        assert!(start.elapsed() < Duration::from_secs(20), "B's replica never got A's own write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snapshot = until("B to read it", &b, |snapshot| trusted(snapshot, "alice@example.com").is_some()).await;
+    assert_eq!(trusted(&snapshot, "alice@example.com"), Some(Stamped { value: true, at: 1_000 }));
+    assert!(!snapshot.devices[&id_a].outdated());
+    let id_b = b.status().await.endpoint_id;
+    until("A to see B", &a, |snapshot| snapshot.devices.contains_key(&id_b)).await;
+
+    // Both speak Loro: neither dials the other over iroh-docs any more, and a change still crosses.
+    a.realign().await;
+    b.realign().await;
+    assert!(!a.docs_dialing() && !b.docs_dialing());
+    assert!(b.set_setting("autoRead.days", json!(7), 2_000).await.unwrap());
+    let seen = until("A to get B's change over Loro", &a, |snapshot| snapshot.settings.contains_key("autoRead.days")).await;
+    assert_eq!(seen.settings["autoRead.days"], Stamped { value: json!(7), at: 2_000 });
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// MS-530: a device from before Loro and one with it, in one group, sync both ways over iroh-docs,
+/// and the new one lists the old one as needing an update (MS-529).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_from_before_loro_keeps_syncing_and_shows_as_outdated() {
+    let (folder_new, folder_old) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup = MemoryLookup::new();
+    let new = open(&folder_new, &lookup).await;
+    let old = open_as(&folder_old, &lookup, Network::DocsOnly).await;
+    new.create_group().await.unwrap();
+    old.join(&new.invite().await.unwrap().0).await.unwrap();
+    let id_old = old.status().await.endpoint_id;
+
+    assert!(new.set_trusted("alice@example.com", true, 1_000).await.unwrap());
+    assert!(old.set_setting("autoRead.days", json!(5), 2_000).await.unwrap());
+    until("the old device to get the new one's write", &old, |snapshot| trusted(snapshot, "alice@example.com").is_some()).await;
+    let seen = until("the new device to get the old one's write", &new, |snapshot| {
+        snapshot.settings.contains_key("autoRead.days") && snapshot.devices.contains_key(&id_old)
+    })
+    .await;
+    assert_eq!(seen.settings["autoRead.days"], Stamped { value: json!(5), at: 2_000 });
+    assert!(seen.devices[&id_old].outdated(), "it speaks no loro/1");
+    assert!(old.loro_entries("v1/").is_empty(), "a device from before MS-530 has no replica");
+    new.realign().await;
+    assert!(new.docs_dialing(), "a device of the group speaks iroh-docs only");
+    new.shutdown().await;
+    old.shutdown().await;
+}
+
+/// MS-530: opening a group from before Loro copies what iroh-docs holds into the new replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opening_a_group_from_before_loro_copies_it_into_the_replica() {
+    let folder = config(OAuthConfig::default());
+    let lookup = MemoryLookup::new();
+    let old = open_as(&folder, &lookup, Network::DocsOnly).await;
+    old.create_group().await.unwrap();
+    assert!(old.set_setting("autoRead.days", json!(3), 1_000).await.unwrap());
+    assert!(old.set_trusted("bob@example.com", false, 1_500).await.unwrap());
+    old.shutdown().await;
+
+    let new = open(&folder, &lookup).await;
+    let copied: Vec<String> = new.loro_entries("v1/").into_iter().map(|entry| entry.key).collect();
+    assert!(copied.contains(&"v1/setting/autoRead.days".to_string()), "{copied:?}");
+    assert!(copied.contains(&"v1/trusted/bob@example.com".to_string()), "{copied:?}");
+    let snapshot = new.snapshot().await.unwrap();
+    assert_eq!(snapshot.settings["autoRead.days"], Stamped { value: json!(3), at: 1_000 });
+    new.shutdown().await;
+}
+
 /// MS-529: a device record from before versions were recorded reads as outdated, so its device is
 /// asked to update; one listing every protocol this build speaks does not.
 #[test]

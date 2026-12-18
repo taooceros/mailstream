@@ -58,6 +58,8 @@ pub mod otp;
 mod polling;
 mod peer_mail;
 pub mod peer_sync;
+mod loro_store;
+mod loro_sync;
 pub mod push;
 pub mod settings;
 #[cfg(feature = "shots")]
