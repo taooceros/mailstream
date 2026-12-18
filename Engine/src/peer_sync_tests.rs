@@ -479,6 +479,16 @@ async fn devices_with_loro_sync_over_it() {
     let snapshot = until("B to read it", &b, |snapshot| trusted(snapshot, "alice@example.com").is_some()).await;
     assert_eq!(trusted(&snapshot, "alice@example.com"), Some(Stamped { value: true, at: 1_000 }));
     assert!(!snapshot.devices[&id_a].outdated());
+    let id_b = b.status().await.endpoint_id;
+    until("A to see B", &a, |snapshot| snapshot.devices.contains_key(&id_b)).await;
+
+    // Both speak Loro: neither dials the other over iroh-docs any more, and a change still crosses.
+    a.realign().await;
+    b.realign().await;
+    assert!(!a.docs_dialing() && !b.docs_dialing());
+    assert!(b.set_setting("autoRead.days", json!(7), 2_000).await.unwrap());
+    let seen = until("A to get B's change over Loro", &a, |snapshot| snapshot.settings.contains_key("autoRead.days")).await;
+    assert_eq!(seen.settings["autoRead.days"], Stamped { value: json!(7), at: 2_000 });
     a.shutdown().await;
     b.shutdown().await;
 }
@@ -505,6 +515,8 @@ async fn a_device_from_before_loro_keeps_syncing_and_shows_as_outdated() {
     assert_eq!(seen.settings["autoRead.days"], Stamped { value: json!(5), at: 2_000 });
     assert!(seen.devices[&id_old].outdated(), "it speaks no loro/1");
     assert!(old.loro_entries("v1/").is_empty(), "a device from before MS-530 has no replica");
+    new.realign().await;
+    assert!(new.docs_dialing(), "a device of the group speaks iroh-docs only");
     new.shutdown().await;
     old.shutdown().await;
 }

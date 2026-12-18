@@ -61,7 +61,10 @@
 //! MS-529) keep syncing over iroh-docs and are asked to update. The first time a device opens a
 //! group it copies what iroh-docs holds into the replica, under the authors that wrote it there.
 //! A Loro session waits on nothing the docs actor serves, so a stuck iroh-docs (MS-528) can't
-//! hold up the replica's sync. iroh-docs goes once every device speaks `loro/1` (MS-531).
+//! hold up the replica's sync. While every device the group lets in speaks `loro/1`, this device
+//! dials nobody over iroh-docs and keeps it open only for devices from before, which still reach
+//! it; one that needs iroh-docs turns dialing back on at the next reconciliation
+//! ([`Inner::sync_docs`]). iroh-docs goes once every device speaks `loro/1` (MS-531).
 //!
 //! A device reconciles with every device the group lists under `v1/meta/device/`, not only the
 //! ones iroh-docs remembers: iroh-docs 0.101 remembers a peer only after a reconciliation it
@@ -101,7 +104,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -146,7 +149,9 @@ const DEVICE: &str = "v1/meta/device/";
 /// The sync protocols this build speaks, which every device writes into its record (MS-529): a
 /// device lacking one of them is out of date and asked to update. `loro/1` is the Loro replica
 /// beside iroh-docs (MS-530); iroh-docs goes once every device speaks it (MS-531).
-pub const PROTOCOLS: &[&str] = &["docs/1", "loro/1"];
+pub const PROTOCOLS: &[&str] = &["docs/1", LORO];
+/// The Loro replica's protocol in device records (MS-530).
+const LORO: &str = "loro/1";
 const ADMITTED: &str = "v1/admit/";
 /// The door's ALPN ([`Door`]).
 const ADMIT_ALPN: &[u8] = b"mailstream/admit/1";
@@ -633,6 +638,8 @@ struct Inner {
     docs_only: bool,
     /// The group's Loro replica, as the router serves it (MS-530).
     loro: LoroProtocol,
+    /// Whether this device dials the group's devices over iroh-docs ([`Inner::sync_docs`]).
+    docs_dialing: AtomicBool,
     /// One-time pairing codes this device issued (MS-376), redeemed at the admission door.
     invites: Arc<Invites>,
     /// The engine's protocols served beside the group's ([`Service`]).
@@ -811,6 +818,7 @@ impl PeerSync {
                 #[cfg(test)]
                 docs_only,
                 loro,
+                docs_dialing: AtomicBool::new(true),
                 invites,
                 services,
                 this: this.clone(),
@@ -1270,7 +1278,7 @@ impl PeerSync {
             // The other devices hear of it now, not at their next reconciliation.
             let peers = inner.peers(doc).await;
             inner.dial_loro(&peers);
-            doc.start_sync(peers).await.map_err(failed)?;
+            inner.sync_docs(doc, peers).await?;
         }
         Ok(())
     }
@@ -1419,6 +1427,12 @@ impl PeerSync {
         self.inner.loro.current().and_then(|sync| sync.replica().save_problem())
     }
 
+    /// Whether this device dials the group's devices over iroh-docs (MS-530).
+    #[cfg(test)]
+    pub(crate) fn docs_dialing(&self) -> bool {
+        self.inner.docs_dialing.load(Ordering::Acquire)
+    }
+
     /// The Loro replica's entries under `prefix` (MS-530); empty without one.
     #[cfg(test)]
     pub(crate) fn loro_entries(&self, prefix: &str) -> Vec<LoroEntry> {
@@ -1479,6 +1493,43 @@ impl Inner {
             && let Some(sync) = self.loro.current()
         {
             sync.dial(peers.iter().cloned());
+        }
+    }
+
+    /// Whether some device among `peers` still needs iroh-docs: it speaks no `loro/1` (MS-529,
+    /// MS-530), or hasn't described itself yet; always while this device has no Loro replica.
+    async fn docs_needed(&self, doc: &Doc, peers: &[EndpointAddr]) -> bool {
+        if self.replica(doc).is_none() {
+            return true;
+        }
+        let Ok(found) = self.collect(doc, Select::Prefix(DEVICE)).await else { return true };
+        let mut newest: HashMap<String, (u64, [u8; 32], bool)> = HashMap::new();
+        for Found { key, author, record } in found {
+            let Some(Record::Device(device)) = record else { continue };
+            let speaks = device.protocols.iter().any(|protocol| protocol == LORO);
+            let rank = (device.last_seen, author);
+            let id = key[DEVICE.len()..].to_string();
+            if newest.get(&id).is_none_or(|(at, by, _)| rank > (*at, *by)) {
+                newest.insert(id, (rank.0, rank.1, speaks));
+            }
+        }
+        peers.iter().any(|peer| !newest.get(&peer.id.to_string()).is_some_and(|(_, _, speaks)| *speaks))
+    }
+
+    /// Syncs `doc` over iroh-docs with `peers` while one of them needs it ([`Inner::docs_needed`]).
+    /// Once every one speaks Loro, iroh-docs stays open without dialing anyone: a device from
+    /// before Loro still reaches this one and syncs, and nothing crosses twice between the others
+    /// (MS-530). A device that needs it again turns dialing back on at the next reconciliation.
+    async fn sync_docs(&self, doc: &Doc, peers: Vec<EndpointAddr>) -> Result<()> {
+        let needed = self.docs_needed(doc, &peers).await;
+        let was = self.docs_dialing.swap(needed, Ordering::AcqRel);
+        if needed {
+            doc.start_sync(peers).await.map_err(failed)
+        } else if was {
+            doc.leave().await.ok();
+            doc.start_sync(Vec::new()).await.map_err(failed)
+        } else {
+            Ok(())
         }
     }
 
@@ -1587,8 +1638,8 @@ impl Inner {
         let active_doc = if !group.file.paused {
             let peers = self.peers(&doc).await;
             self.dial_loro(&peers);
-            doc.start_sync(peers).await.map_err(failed)?;
-            Some(doc.clone())
+            self.sync_docs(&doc, peers).await?;
+            Some(doc.clone()).filter(|_| self.docs_dialing.load(Ordering::Acquire))
         } else {
             None
         };
@@ -1673,12 +1724,14 @@ impl Inner {
             // Failures wait for the next change or wake.
             let peers = self.peers(doc).await;
             self.dial_loro(&peers);
-            if doc.start_sync(peers).await.is_ok() {
+            if self.sync_docs(doc, peers).await.is_ok() {
                 self.describe(doc).await.ok();
             }
             doc.clone()
         };
-        self.spawn_missing_downloads(doc, Vec::new());
+        if self.docs_dialing.load(Ordering::Acquire) {
+            self.spawn_missing_downloads(doc, Vec::new());
+        }
     }
 
     /// Lightweight foreground catch-up (MS-505): reconciles with admitted peers and fetches any
@@ -1693,10 +1746,12 @@ impl Inner {
                 return;
             }
             self.dial_loro(&peers);
-            let _ = doc.start_sync(peers).await;
+            let _ = self.sync_docs(doc, peers).await;
             doc.clone()
         };
-        self.spawn_missing_downloads(doc, Vec::new());
+        if self.docs_dialing.load(Ordering::Acquire) {
+            self.spawn_missing_downloads(doc, Vec::new());
+        }
     }
 
     /// Tells the services sync is open, now on the current network.
@@ -1735,6 +1790,8 @@ impl Inner {
         let mut extra_peers: Vec<EndpointId> = nodes.iter().map(|n| n.id).collect();
         extra_peers.push(by);
         self.dial_loro(&nodes);
+        // Joining, it knows nothing of the group's devices yet: dial over both.
+        self.docs_dialing.store(true, Ordering::Release);
         doc.start_sync(nodes).await.map_err(failed)?;
         drop(group);
         self.tag_changes.fetch_add(1, Ordering::Release);
