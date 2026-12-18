@@ -13,15 +13,18 @@
 //! store, its blobs and the cloud drop hold only ciphertext; the ticket and `peer-sync/` alone
 //! open nothing.
 //!
-//! Refresh tokens rotate on each device on their own (Google's don't rotate; Microsoft's older
-//! ones stay valid until they expire); a credential is sent again only when it was issued anew
-//! (a sign-in or connecting a service), which `credentials.json` records per account.
+//! A credential is sent again when it was issued anew, which `credentials.json` records per
+//! account: a sign-in, connecting a service or signing in again, and a refresh that handed back a
+//! new refresh token (MS-524; Microsoft's rotate on every refresh, Google's don't), the latter at
+//! most once a day per account ([`ROTATED_RESEND`]), so the group's devices end up on the newest
+//! token without passing one on every hour.
 //!
 //! Removing a device (MS-396) withdraws what was sealed to it, and the device that removed it
 //! makes the cloud drop a new key, which every device seals on to the others the same way
 //! (`v1/drop/<recipient>`), so the drop moves where the removed device can't read it.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -49,6 +52,10 @@ const KEY_CONTEXT: &str = "mailstream device sync credential v1";
 const FILE: &str = "credentials.json";
 /// Associated-data slot name for sealed push relay settings (`v1/push/<recipient>`, MS-444).
 const PUSH_ACCOUNT: &str = "#push";
+/// How long after an account's credential was last issued a refresh token rotated here goes to
+/// the group again (MS-524), in ms. Each device that takes one refreshes with it at once and gets
+/// another rotated token; resending each would pass tokens back and forth for ever.
+pub(crate) const ROTATED_RESEND: u64 = 24 * 60 * 60 * 1000;
 /// What a sealed credential holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,19 +223,44 @@ impl Issued {
             .unwrap_or_default()
     }
 
-    fn write(&self, support_directory: &Path) -> Result<(), EngineError> {
-        let data = serde_json::to_vec_pretty(self).map_err(|error| EngineError::failed(error.to_string()))?;
+    /// Applies `change` to the file as it is now, writing it back when `change` says it changed
+    /// it. Sign-ins, refreshes and passes write it from their own tasks: one at a time, so none
+    /// undoes another's.
+    fn update(support_directory: &Path, change: impl FnOnce(&mut Self) -> bool) -> Result<bool, EngineError> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut issued = Self::read(support_directory);
+        if !change(&mut issued) {
+            return Ok(false);
+        }
+        let data = serde_json::to_vec_pretty(&issued).map_err(|error| EngineError::failed(error.to_string()))?;
         files::replace(&support_directory.join("peer-sync"), &Self::path(support_directory), &data)
-            .map_err(|error| EngineError::failed(error.to_string()))
+            .map_err(|error| EngineError::failed(error.to_string()))?;
+        Ok(true)
     }
 }
 
 /// Records that `account` signed in here at `at` (Unix ms), so its new credential goes to the
 /// group's devices.
 pub(crate) fn signed_in(support_directory: &Path, account: &str, at: u64) -> Result<(), EngineError> {
-    let mut issued = Issued::read(support_directory);
-    issued.issued.insert(account.to_string(), at);
-    issued.write(support_directory)
+    Issued::update(support_directory, |issued| {
+        issued.issued.insert(account.to_string(), at);
+        true
+    })
+    .map(drop)
+}
+
+/// Records that a refresh here at `at` (Unix ms) replaced `account`'s refresh token, unless its
+/// credential was issued less than [`ROTATED_RESEND`] before; whether it did, so the new token
+/// goes to the group's devices.
+pub(crate) fn rotated(support_directory: &Path, account: &str, at: u64) -> Result<bool, EngineError> {
+    Issued::update(support_directory, |issued| {
+        if issued.issued.get(account).is_some_and(|last| at < last.saturating_add(ROTATED_RESEND)) {
+            return false;
+        }
+        issued.issued.insert(account.to_string(), at);
+        true
+    })
 }
 
 /// One pass over the group's accounts, after the settings: what [`reconcile`] needs.
@@ -475,7 +507,16 @@ pub(crate) async fn reconcile(
     }
 
     if issued_changed {
-        issued.write(pass.support_directory)?;
+        // A sign-in or refresh since this pass read the file stays.
+        Issued::update(pass.support_directory, |current| {
+            for (account, at) in &issued.issued {
+                let kept = current.issued.entry(account.clone()).or_default();
+                *kept = (*kept).max(*at);
+            }
+            current.push_hash = issued.push_hash.clone();
+            current.push_at = issued.push_at;
+            true
+        })?;
     }
 
     // This device's credentials, sealed to each device that may have them; withdrawn for
@@ -686,6 +727,22 @@ mod tests {
         assert_eq!(recipient.open::<Credential>("device-b", "me@x.com", &damaged), None);
         // A key of low order is refused rather than sealed to.
         assert!(seal(&[0; 32], "device-b", "me@x.com", &credential()).is_err());
+    }
+
+    #[test]
+    fn a_rotated_token_goes_out_at_most_once_a_day() {
+        let directory = std::env::temp_dir().join(format!("mailstream-issued-{}-{}", std::process::id(), crate::testkit::unique()));
+        // Held from before device sync recorded anything: the first rotation goes out.
+        assert!(rotated(&directory, "me@x.com", 1_000).unwrap());
+        assert!(!rotated(&directory, "me@x.com", 1_000 + ROTATED_RESEND - 1).unwrap());
+        assert!(rotated(&directory, "me@x.com", 1_000 + ROTATED_RESEND).unwrap());
+        // A sign-in counts as issued too; other accounts keep their own day.
+        signed_in(&directory, "me@x.com", 5 * ROTATED_RESEND).unwrap();
+        assert!(!rotated(&directory, "me@x.com", 5 * ROTATED_RESEND + 1).unwrap());
+        assert!(rotated(&directory, "you@x.com", 5 * ROTATED_RESEND + 1).unwrap());
+        let issued = Issued::read(&directory).issued;
+        assert_eq!((issued["me@x.com"], issued["you@x.com"]), (5 * ROTATED_RESEND, 5 * ROTATED_RESEND + 1));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

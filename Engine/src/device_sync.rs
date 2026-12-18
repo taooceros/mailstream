@@ -434,6 +434,18 @@ impl DeviceSync {
         let _ = self.wake_tx.send(());
     }
 
+    /// Records that a refresh here replaced `account`'s refresh token, so the new one reaches the
+    /// group's devices unless its credential went out less than a day ago (MS-524).
+    pub(crate) fn account_rotated(&self, account: &str) {
+        match account_sync::rotated(&self.support_directory, account, now_ms()) {
+            Ok(true) => {
+                let _ = self.wake_tx.send(());
+            }
+            Ok(false) => {}
+            Err(error) => self.meta.lock().expect("meta lock").problem = Some(error.message),
+        }
+    }
+
     /// How many pairing codes this device issued are still redeemable; none while sync is closed.
     pub(crate) async fn open_invites(&self) -> usize {
         self.sync.read().await.as_ref().map_or(0, PeerSync::open_invites)

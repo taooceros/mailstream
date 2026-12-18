@@ -559,6 +559,78 @@ fn joining_device_gets_accounts_with_tokens_sealed_to_it() {
     drop(engine_a);
 }
 
+/// MS-524: a refresh token one device got anew, from a refresh that rotated it or from signing
+/// in again (`accounts.reauth`), reaches the other devices of the group.
+#[test]
+fn new_refresh_tokens_reach_the_other_devices() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::testkit::{FakeServer, Reply};
+
+    let id_token = format!(
+        "e30.{}.sig",
+        base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, br#"{"email":"me@outlook.com"}"#)
+    );
+    let rotate = Arc::new(AtomicBool::new(false));
+    let rotating = rotate.clone();
+    // A's token endpoint: refreshes expire at once, so each token asked for refreshes.
+    let server = FakeServer::start(move |request| {
+        if request.form().get("grant_type").map(String::as_str) == Some("authorization_code") {
+            Reply::json(json!({
+                "access_token": "at", "expires_in": 3599, "refresh_token": "rt-again",
+                "scope": "openid Mail.ReadWrite", "id_token": id_token,
+            }))
+        } else if rotating.load(Ordering::SeqCst) {
+            Reply::json(json!({ "access_token": "at", "expires_in": 0, "refresh_token": "rt-rotated" }))
+        } else {
+            Reply::json(json!({ "access_token": "at", "expires_in": 0 }))
+        }
+    });
+    // B's never rotates: B's token changes only as A sends it.
+    let server_b = FakeServer::start(|_| Reply::json(json!({ "access_token": "at", "expires_in": 3599 })));
+    let lookup = MemoryLookup::new();
+    let port = crate::testkit::free_port();
+    let mut cfg_a = config(OAuthConfig {
+        redirect_port: port,
+        token_endpoint: Some(format!("{}/token", server.base)),
+        sign_in_timeout: Duration::from_secs(10),
+        open_url: crate::testkit::redirecting_browser(port, "code=c"),
+    });
+    cfg_a.device_sync = Some(Network::Loopback(lookup.clone()));
+    let mut cfg_b = config(OAuthConfig { token_endpoint: Some(format!("{}/token", server_b.base)), ..OAuthConfig::default() });
+    cfg_b.device_sync = Some(Network::Loopback(lookup.clone()));
+    sign_in_all(&cfg_a, &[mail_account("me@outlook.com", "microsoft")]);
+    let token = |cfg: &TestConfig| {
+        Keychain::new(cfg.keychain_service.clone(), cfg.keychain_directory.clone())
+            .load()
+            .unwrap()
+            .refresh_tokens
+            .get("me@outlook.com")
+            .cloned()
+    };
+
+    let engine_a = Engine::start(cfg_a.clone());
+    let engine_b = Engine::start(cfg_b.clone());
+    call(&engine_a, "sync.enable", json!({})).unwrap();
+    let ticket = call(&engine_a, "sync.pair_ticket", json!({})).unwrap()["ticket"].as_str().unwrap().to_string();
+    call(&engine_b, "sync.join", json!({ "ticket": ticket })).unwrap();
+    until("B to get A's token", || token(&cfg_b).as_deref() == Some("rt-me@outlook.com"));
+
+    // A refresh on A hands back a new refresh token.
+    rotate.store(true, Ordering::SeqCst);
+    engine_a.runtime.block_on(engine_a.core.tokens.token("me@outlook.com")).unwrap();
+    assert_eq!(token(&cfg_a).as_deref(), Some("rt-rotated"));
+    until("B to get the token A's refresh rotated", || token(&cfg_b).as_deref() == Some("rt-rotated"));
+
+    rotate.store(false, Ordering::SeqCst);
+    call(&engine_a, "accounts.reauth", json!({ "account": "me@outlook.com" })).unwrap();
+    assert_eq!(token(&cfg_a).as_deref(), Some("rt-again"));
+    until("B to get the token A signed in again with", || token(&cfg_b).as_deref() == Some("rt-again"));
+
+    drop(engine_b);
+    drop(engine_a);
+}
+
 /// MS-396: `sync.remove` takes a device out of the status, withdraws the sign-ins sealed to it
 /// and seals it no new ones, and the group's changes stop reaching it while the other devices
 /// keep syncing.

@@ -666,6 +666,12 @@ impl Engine {
                     sync.push_changed();
                 }
             });
+            let sync_weak = Arc::downgrade(sync);
+            core.tokens.on_rotated(move |account| {
+                if let Some(sync) = sync_weak.upgrade() {
+                    sync.account_rotated(account);
+                }
+            });
         }
         let watcher = Self::follow_settings(&core);
         runtime.spawn(mail.start());

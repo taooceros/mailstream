@@ -4,7 +4,7 @@
 //! change, because other processes hosting an engine write it too.
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt;
@@ -76,11 +76,15 @@ struct State {
     sign_ins: Option<SignIns>,
 }
 
+/// Told the account whose refresh token a refresh replaced.
+type OnRotated = Arc<OnceLock<Box<dyn Fn(&str) + Send + Sync>>>;
+
 pub struct Tokens {
     keychain: Keychain,
     oauth: Arc<OAuth>,
     built_in: BuiltInClients,
     state: Arc<Mutex<State>>,
+    on_rotated: OnRotated,
 }
 
 /// A token closer than this to expiring is refreshed first.
@@ -97,7 +101,14 @@ impl Tokens {
     ) -> Self {
         let state =
             State { accounts, access: HashMap::new(), flights: HashMap::new(), next_flight: 0, sign_ins: None };
-        Self { keychain, oauth, built_in, state: Arc::new(Mutex::new(state)) }
+        Self { keychain, oauth, built_in, state: Arc::new(Mutex::new(state)), on_rotated: OnRotated::default() }
+    }
+
+    /// Calls `rotated` with the account each time a refresh hands back a new refresh token that
+    /// replaces the saved one (Microsoft's do on every refresh), so device sync can pass it on
+    /// (MS-524). The first call sets it.
+    pub(crate) fn on_rotated(&self, rotated: impl Fn(&str) + Send + Sync + 'static) {
+        let _ = self.on_rotated.set(Box::new(rotated));
     }
 
     fn built_in(&self, provider: Provider) -> Option<OAuthClient> {
@@ -137,6 +148,7 @@ impl Tokens {
                 let oauth = self.oauth.clone();
                 let shared_state = self.state.clone();
                 let keychain = self.keychain.clone();
+                let on_rotated = self.on_rotated.clone();
                 let account_name = account.to_string();
                 // Clean up `flights`, persist rotated refresh tokens, and cache the access token
                 // inside the spawned task itself so cancelling all waiters (e.g. FIRST_PAGE_TIMEOUT)
@@ -170,17 +182,22 @@ impl Tokens {
                             }
                         }
                         Ok(response) => {
+                            let mut rotated = false;
                             // A sign-in or removal meanwhile supersedes this flight.
                             if current {
                                 state.flights.remove(&account_name);
-                                if let Some(rotated) = &response.refresh_token {
-                                    state.set_refresh_token(&keychain, rotated, &account_name)?;
+                                if let Some(token) = &response.refresh_token {
+                                    rotated = state.set_refresh_token(&keychain, token, &account_name)?;
                                 }
                                 let lifetime = Duration::from_secs(response.expires_in.unwrap_or(3600).max(0) as u64);
                                 state.access.insert(
-                                    account_name,
+                                    account_name.clone(),
                                     Access { token: response.access_token.clone(), expiry: Instant::now() + lifetime },
                                 );
+                            }
+                            drop(state);
+                            if rotated && let Some(on_rotated) = on_rotated.get() {
+                                on_rotated(&account_name);
                             }
                             Ok(response.access_token)
                         }
@@ -299,13 +316,15 @@ impl State {
         Ok(loaded)
     }
 
-    fn set_refresh_token(&mut self, keychain: &Keychain, token: &str, account: &str) -> Result<(), KeychainError> {
+    /// Whether `token` replaced the saved one.
+    fn set_refresh_token(&mut self, keychain: &Keychain, token: &str, account: &str) -> Result<bool, KeychainError> {
         let mut sign_ins = self.fresh(keychain)?;
         if sign_ins.refresh_tokens.get(account).map(String::as_str) == Some(token) {
-            return Ok(());
+            return Ok(false);
         }
         sign_ins.refresh_tokens.insert(account.into(), token.into());
-        self.save(keychain, sign_ins)
+        self.save(keychain, sign_ins)?;
+        Ok(true)
     }
 
     fn set_client(&mut self, keychain: &Keychain, client: &OAuthClient, account: &str) -> Result<(), KeychainError> {
