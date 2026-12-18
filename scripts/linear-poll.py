@@ -61,9 +61,10 @@ only, so the same script runs on macOS, Windows and Linux.
     RUNNING; without either nothing is reported stale.
     Issues out of In Progress whose owner is not running lose `claimed`.
 Machines (MS-386, MS-387): each machine's poller runs as its own Linear OAuth app (`mac-omp`,
-`windows-omp`, `linux-omp`, `saturn-omp`: the Mac, Windows, Linux, saturn) and watches every team,
-one team per project. The script knows the apps by their Linear user ids (APPS, comma-separated,
-default those four and FORMER's) and itself by the token's viewer, never by name: each full pass
+`mac-omp2`, `windows-omp`, `linux-omp`, `saturn-omp`: the Mac, the second Mac, Windows, Linux,
+saturn) and watches every team, one team per project. The script knows the apps by their Linear
+user ids (APPS, comma-separated, default those five and FORMER's) and itself by the token's
+viewer, never by name: each full pass
 reads the apps' current names, so renaming an app in Linear changes nothing here. FORMER lists a
 machine's earlier apps (the Mac's `omp`, replaced by the new app `mac-omp` in MS-387 since Linear
 couldn't rename it): they still count as that machine, so issues delegated to them, comments
@@ -197,11 +198,12 @@ import source_lock
 LABEL = os.environ.get("LABEL", "omp")
 CLAIMED = os.environ.get("CLAIMED", "claimed")
 MAC_OMP = "3a60f58a-3306-4ec5-8e88-1819e1f9ce43"
+MAC_OMP2 = "0def2453-0e5c-4e42-ba96-fbce431b20ca"  # the second Mac (Hongtaos-MacBook-Pro)
 WINDOWS_OMP = "26c89eea-6fa1-4455-a506-a9dbee9b5d6a"
 LINUX_OMP = "6b274855-c5e9-4203-84f4-56ef84f7209c"
 SATURN_OMP = "e09f599a-5bcb-4e17-b981-3ef92d3594a9"
 OMP = "da14602e-8f26-4082-8ca7-1be2cc5d3c5c"  # the Mac's app until MS-387 (FORMER)
-APPS = os.environ.get("APPS", ",".join((MAC_OMP, WINDOWS_OMP, LINUX_OMP, SATURN_OMP, OMP))).split(",")
+APPS = os.environ.get("APPS", ",".join((MAC_OMP, MAC_OMP2, WINDOWS_OMP, LINUX_OMP, SATURN_OMP, OMP))).split(",")
 FORMER = {MAC_OMP: [OMP]}  # see Machines
 CURRENT = {old: app for app, olds in FORMER.items() for old in olds}
 ROUTER = os.environ.get("ROUTER", MAC_OMP)  # see Routing

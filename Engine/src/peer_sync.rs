@@ -22,7 +22,9 @@
 //! - `v1/trusted/<lowercased address>`: `{"trusted": true|false, "at": …}`; untrusting writes
 //!   `trusted: false` (a tombstone), never deletes.
 //! - `v1/setting/<key>`: `{"value": <json>, "at": …}`.
-//! - `v1/meta/device/<endpoint id>`: `{"name": …, "platform": …, "lastSeen": …}`.
+//! - `v1/meta/device/<endpoint id>`: `{"name": …, "platform": …, "lastSeen": …, "version": …,
+//!   "protocols": […]}`: `version` the app's (left out outside an app), `protocols` the sync
+//!   protocols it speaks (PROTOCOLS, MS-529); a record without them is from before MS-529.
 //! - `v1/admit/<endpoint id>`: `{"by": <endpoint id>, "at": …}`: device `by` admitted it; with
 //!   `"removed": true`, device `by` removed it from the group (MS-396). The latest `at` holds.
 //! - `v1/account/<lowercased address>` (MS-376): `{"record": <accounts.json record>|null, "at": …}`;
@@ -128,6 +130,9 @@ const PREFIX: &str = "v1/";
 const TRUSTED: &str = "v1/trusted/";
 const SETTING: &str = "v1/setting/";
 const DEVICE: &str = "v1/meta/device/";
+/// The sync protocols this build speaks, which every device writes into its record (MS-529): a
+/// device lacking one of them is out of date and asked to update (MS-527 moves to Loro next).
+pub const PROTOCOLS: &[&str] = &["docs/1"];
 const ADMITTED: &str = "v1/admit/";
 /// The door's ALPN ([`Door`]).
 const ADMIT_ALPN: &[u8] = b"mailstream/admit/1";
@@ -204,6 +209,19 @@ pub struct Device {
     pub platform: String,
     /// Unix ms.
     pub last_seen: u64,
+    /// The app's version; None from tools, tests and devices from before MS-529.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The sync protocols it speaks; empty from devices from before MS-529.
+    #[serde(default)]
+    pub protocols: Vec<String>,
+}
+
+impl Device {
+    /// Whether it lacks a sync protocol this build speaks, and so should update (MS-529).
+    pub fn outdated(&self) -> bool {
+        PROTOCOLS.iter().any(|protocol| !self.protocols.iter().any(|spoken| spoken == protocol))
+    }
 }
 
 /// The group's state as this replica reads it.
@@ -1478,7 +1496,13 @@ impl Inner {
 
     /// Records this device's name, platform and the time in the group.
     async fn describe(&self, doc: &Doc) -> Result<()> {
-        let device = Device { name: device_name(), platform: std::env::consts::OS.to_string(), last_seen: now_ms() };
+        let device = Device {
+            name: device_name(),
+            platform: std::env::consts::OS.to_string(),
+            last_seen: now_ms(),
+            version: crate::bundle::short_version(),
+            protocols: PROTOCOLS.iter().map(|protocol| protocol.to_string()).collect(),
+        };
         self.put(doc, format!("{DEVICE}{}", self.endpoint().id()), &device).await
     }
 
@@ -1960,6 +1984,12 @@ impl Record {
 
 /// Counts the group's remote changes once readable, and lets in (or shuts out) the devices `doc`
 /// admits (or removed) as those entries become readable.
+///
+/// Never awaits the doc itself: iroh-docs' actor waits on the live actor to take each inserted
+/// entry's event, and the live actor on this loop to take it, so a doc read here wedges all
+/// three once a large sync fills their channels. The gate reloads in a task of its own instead,
+/// once per burst of admissions and downloads, and counts a change after each reload so what
+/// follows the changes sees the devices it lets in.
 fn follow<E: Send + 'static>(
     events: impl Stream<Item = std::result::Result<LiveEvent, E>> + Send + 'static,
     changes: watch::Sender<u64>,
@@ -1968,6 +1998,19 @@ fn follow<E: Send + 'static>(
     inner: Weak<Inner>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let reload = Arc::new(Notify::new());
+        let loader = tokio::spawn({
+            let (reload, doc, changes) = (reload.clone(), doc.clone(), changes.clone());
+            async move {
+                loop {
+                    reload.notified().await;
+                    gate.load(&doc).await;
+                    changes.send_modify(|count| *count += 1);
+                }
+            }
+        });
+        // Aborting `follow` drops this future, and with it the loader.
+        let _loader = AbortOnDrop(loader);
         let mut events = pin!(events);
         while let Some(event) = events.next().await {
             let admission = matches!(
@@ -1977,7 +2020,7 @@ fn follow<E: Send + 'static>(
             );
             // A value that finished downloading may be an admission's or a removal's.
             if admission || matches!(event, Ok(LiveEvent::ContentReady { .. })) {
-                gate.load(&doc).await;
+                reload.notify_one();
             }
             if let Ok(
                 LiveEvent::InsertRemote { ref entry, content_status: ContentStatus::Complete, .. },
@@ -2009,6 +2052,15 @@ fn follow<E: Send + 'static>(
             }
         }
     })
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Realigns after each network change and wake while `inner` lives, and runs a low-frequency

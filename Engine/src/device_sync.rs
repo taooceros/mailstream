@@ -1596,6 +1596,8 @@ impl DeviceSync {
                     name: device.name.clone(),
                     platform: device.platform.clone(),
                     last_seen: iso_ms(device.last_seen),
+                    version: device.version.clone(),
+                    outdated: device.outdated(),
                 });
             }
         }

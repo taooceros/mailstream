@@ -212,6 +212,9 @@ fn short_id(id: &str) -> String {
     format!("{head}…{tail}")
 }
 
+/// Under a paired device that lacks a sync protocol this one speaks (MS-529).
+const OUTDATED_DEVICE: &str = "Runs an older Mailstream: update it on that device to keep syncing.";
+
 fn platform_label(platform: &str) -> &str {
     match platform {
         "macos" => "macOS",
@@ -2445,34 +2448,37 @@ fn device_sync_card() -> View {
                     if peer.accounts {
                         meta.push_str(" · Has your accounts");
                     }
+                    if let Some(version) = &peer.version {
+                        meta.push_str(&format!(" · {version}"));
+                    }
                     let peer_id = peer.id.clone();
                     let peer_id_btn = peer_id.clone();
                     let is_confirming = confirming_remove.as_deref() == Some(peer.id.as_str());
 
+                    let mut peer_text = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(peer.name.clone())
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(Colors::text())
+                                .number_of_lines(1),
+                        )
+                        .child(text(meta).text_size(px(11.5)).text_color(Colors::muted()));
+                    if peer.outdated {
+                        peer_text = peer_text.child(
+                            text(OUTDATED_DEVICE).text_size(px(11.5)).text_color(Colors::danger()),
+                        );
+                    }
                     let mut peer_row = view().gap(px(8.0)).child(
                         view()
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(peer.name.clone())
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Colors::text())
-                                            .number_of_lines(1),
-                                    )
-                                    .child(
-                                        text(meta)
-                                            .text_size(px(11.5))
-                                            .text_color(Colors::muted()),
-                                    ),
-                            )
+                            .child(peer_text)
                             .child(
                                 action_button_disabled(
                                     "Remove…",
@@ -4725,6 +4731,8 @@ mod tests {
             platform: "macos".to_owned(),
             last_seen: "2026-12-09T10:00:00Z".to_owned(),
             accounts: true,
+            version: Some("0.1.630".to_owned()),
+            outdated: false,
         });
         status.devices.push(SyncDevice {
             id: "dev-b".to_owned(),
@@ -4732,6 +4740,8 @@ mod tests {
             platform: "android".to_owned(),
             last_seen: "2026-12-09T10:01:00Z".to_owned(),
             accounts: true,
+            version: None,
+            outdated: false,
         });
         assert_eq!(device_sync_status_line(&status), "On · Paired");
 

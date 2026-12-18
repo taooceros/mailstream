@@ -612,6 +612,8 @@ impl DeviceSyncMock {
                 platform: std::env::consts::OS.into(),
                 last_seen: model::iso8601(model::date_from_unix(now)),
                 accounts: true,
+                version: Some("0.1.630".into()),
+                outdated: false,
             });
             if self.joined_peer {
                 devices.push(SyncDevice {
@@ -620,6 +622,8 @@ impl DeviceSyncMock {
                     platform: "macos".into(),
                     last_seen: model::iso8601(model::date_from_unix(now - 120.0)),
                     accounts: true,
+                    version: None,
+                    outdated: true,
                 });
             }
         }

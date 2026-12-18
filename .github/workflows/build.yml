@@ -241,6 +241,31 @@ jobs:
           path: target/apk-release/mailstream-nsh-arm64-release.apk
           retention-days: 14
 
+  # The engine's slow tests (`#[ignore = "slow: …"]`, named `slow_…`), which a local `cargo test`
+  # skips: device sync over the loopback interface at sizes that take tens of seconds.
+  engine-slow-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+          cargo --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: engine-tests-linux-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'Engine/Cargo.toml') }}
+          restore-keys: engine-tests-linux-
+
+      - name: Slow engine tests
+        run: cargo test -p mailstream-engine --lib -- --ignored slow_
+
   # Headless CLI binary for Linux servers (always-on `mailstream sync daemon`, MS-362).
   # Linked against musl so the single binary runs across Debian, Ubuntu, NixOS and Alpine
   # without GLIBC version mismatches.

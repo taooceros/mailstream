@@ -57,6 +57,7 @@ async fn paired_devices_converge_after_editing_offline() {
     .await;
     assert_eq!(trusted(&paired, "alice@example.com"), Some(Stamped { value: true, at: 1_000 }));
     assert_eq!(paired.devices[&id_a].platform, std::env::consts::OS);
+    assert!(!paired.devices[&id_a].outdated(), "a device of this build speaks its protocols");
     until("A to see B", &a, |snapshot| snapshot.devices.contains_key(&id_b)).await;
     assert_eq!(a.status().await.namespace, b.status().await.namespace);
     assert!(*changes.borrow_and_update() > 0, "B counted A's entries as changes");
@@ -446,6 +447,58 @@ async fn reopen_recovers_missing_blobs_and_persists_vouched_issuer() {
     })
     .await;
     assert!(recovered.pending.is_empty(), "all missing blobs recovered: {recovered:#?}");
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// MS-529: a device record from before versions were recorded reads as outdated, so its device is
+/// asked to update; one listing every protocol this build speaks does not.
+#[test]
+fn a_device_record_without_this_builds_protocols_is_outdated() {
+    use crate::peer_sync::{Device, PROTOCOLS};
+
+    let old: Device = serde_json::from_str(r#"{"name":"Pixel","platform":"android","lastSeen":1}"#).unwrap();
+    assert!(old.outdated());
+    let current = Device { protocols: PROTOCOLS.iter().map(|p| p.to_string()).collect(), ..old.clone() };
+    assert!(!current.outdated());
+    let partial = Device { protocols: vec!["docs/0".into()], ..old };
+    assert!(partial.outdated());
+}
+
+/// Joining a group that already holds many entries used to wedge sync for good: the docs actor
+/// waited on the live actor, the live actor on the events `follow` had not taken, and `follow`
+/// on a read only the docs actor could answer. 300 entries already wedged it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "slow: ~7 s of loopback sync; CI's engine-slow-tests runs it"]
+async fn slow_joining_a_group_with_many_entries_takes_them_all_and_stays_responsive() {
+    use crate::tagging::{Category, SyncedTag};
+
+    const TAGS: usize = 300;
+    let (folder_a, folder_b) = (config(OAuthConfig::default()), config(OAuthConfig::default()));
+    let lookup = MemoryLookup::new();
+    let a = open(&folder_a, &lookup).await;
+    let b = open(&folder_b, &lookup).await;
+    a.create_group().await.unwrap();
+    let tag = SyncedTag { category: Category::Newsletter, to_respond: false, labels: Vec::new(), waiting_until: None, manual: false };
+    let writes = (0..TAGS).map(|n| (format!("<msg-{n}@mail.example.com>"), Some(tag.clone()), 1_000)).collect();
+    a.set_tags(writes).await.unwrap();
+
+    b.join(&a.invite().await.unwrap().0).await.unwrap();
+    let start = Instant::now();
+    loop {
+        let tags = tokio::time::timeout(Duration::from_secs(3), b.tags_snapshot())
+            .await
+            .expect("B's sync stopped answering while taking the group's entries")
+            .unwrap()
+            .tags;
+        if tags.len() == TAGS {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "B took {} of {TAGS} tags", tags.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let status = tokio::time::timeout(Duration::from_secs(3), b.status()).await.expect("B's status stopped answering");
+    assert!(status.namespace.is_some());
     a.shutdown().await;
     b.shutdown().await;
 }

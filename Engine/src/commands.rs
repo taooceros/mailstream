@@ -749,7 +749,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec::new(
         "sync.status",
         Handler::Sync,
-        "Cross-device settings sync state: enabled, endpoint id, paired devices and last sync time.",
+        "Cross-device settings sync state: enabled, endpoint id, paired devices (with their app version, and `outdated` when one needs a Mailstream update) and last sync time.",
         &[],
     ),
     Spec::new(
