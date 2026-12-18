@@ -34,8 +34,8 @@ impl AccountRecord {
         let connectable = Service::ALL
             .into_iter()
             .filter(|service| {
-                let scopes = service.scopes(self.provider);
-                !scopes.is_empty() && !scopes.iter().all(|scope| has_scope(&self.scopes, scope))
+                service.offered(self.provider, &self.id)
+                    && !service.scopes(self.provider).iter().all(|scope| has_scope(&self.scopes, scope))
             })
             .map(|service| service.as_str().to_string())
             .collect();
@@ -58,7 +58,7 @@ impl AccountRecord {
                 Provider::Google => has_scope(&self.scopes, GOOGLE_CONTACTS),
                 Provider::Microsoft => has_scope(&self.scopes, GRAPH_CONTACTS),
             },
-            Service::Chat => self.provider == Provider::Google && has_scope(&self.scopes, GOOGLE_CHAT),
+            Service::Chat => Service::Chat.offered(self.provider, &self.id) && has_scope(&self.scopes, GOOGLE_CHAT),
             Service::Calendar => self.has_calendars(),
         }
     }
@@ -204,6 +204,10 @@ mod tests {
         assert_eq!(accounts.rename("me@x.com", " ").unwrap().unwrap().label, "me@x.com");
         assert_eq!(accounts.rename("other@x.com", "x").unwrap(), None);
         accounts.rename("me@x.com", "Work").unwrap();
+        // A personal Google account has no Chat, even granted (MS-540).
+        let personal = AccountRecord { id: "me@gmail.com".into(), ..me.clone() };
+        assert_eq!(personal.answer().services, ["mail"]);
+        assert_eq!(personal.answer().connectable, ["contacts", "calendar"]);
         // Signing in again keeps the label and takes the new scopes; with no name, the name too.
         let grant = Grant {
             id: "me@x.com".into(),

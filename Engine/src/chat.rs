@@ -1247,6 +1247,11 @@ impl Chat {
 
     // MARK: - Reporting
 
+    /// The latest failure, until a poll of every chat account succeeds.
+    pub(crate) fn problem(&self) -> Option<String> {
+        self.state().problem.clone()
+    }
+
     fn report(&self, error: &ApiError, context: &str) {
         self.state().problem = Some(format!("{context}: {}", error.message));
         self.events.emit_soon("problems");

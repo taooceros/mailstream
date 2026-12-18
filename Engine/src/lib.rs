@@ -1194,6 +1194,7 @@ impl Core {
                 loading: self.mail.is_loading(),
                 last_refresh: self.mail.last_refresh().map(model::iso8601),
                 last_error: self.mail.problem(),
+                chat_error: self.chat.problem(),
                 push_connected: self.push.is_connected(),
             },
             ai_tagging: answers::TaggingStatus {
@@ -1246,9 +1247,14 @@ impl Core {
     async fn connect_account(&self, args: &Arguments) -> Result<Value, EngineError> {
         let record = self.record(args)?;
         let name = args.required("service")?;
-        let service = Service::named(&name)
-            .filter(|service| !service.scopes(record.provider).is_empty())
-            .ok_or_else(|| EngineError::usage(format!("{} accounts have no {name}.", record.provider.as_str())))?;
+        let service = Service::named(&name).filter(|service| service.offered(record.provider, &record.id)).ok_or_else(|| {
+            EngineError::usage(match Service::named(&name) {
+                Some(Service::Chat) if record.provider == Provider::Google => {
+                    format!("{} is a personal Google account; Google Chat is for Google Workspace accounts alone.", record.id)
+                }
+                _ => format!("{} accounts have no {name}.", record.provider.as_str()),
+            })
+        })?;
         let client = self
             .tokens
             .client(&record.id, record.provider)

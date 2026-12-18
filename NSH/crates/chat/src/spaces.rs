@@ -452,7 +452,7 @@ fn no_chat_accounts_notice() -> View {
     let connect_err = cs.connect_error.get();
 
     let note = if connectable.is_empty() {
-        "No Google Chat accounts. Add a Google account in Settings to use Chat."
+        "No Google Chat accounts. Google Chat needs a Google Workspace account; add one in Settings to use Chat."
     } else {
         "Google Chat is not connected yet. Connect it for a Google account to see conversations."
     };

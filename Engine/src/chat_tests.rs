@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use crate::testkit::{FakeRequest, FakeServer, Reply, call, cleanup, server_config, sign_in, wait_until, write_accounts};
 use crate::{Config, Engine};
 
-const ME: &str = "me@gmail.com";
+/// A Google Workspace address: personal Gmail accounts have no Chat (MS-540).
+const ME: &str = "me@work.example";
 
 fn user(id: &str, name: Option<&str>, email: Option<&str>) -> Value {
     json!({ "name": format!("users/{id}"), "displayName": name, "email": email, "type": "HUMAN" })
@@ -269,6 +270,42 @@ fn lists_opens_reads_sends_and_starts_chats() {
     wait_until("the cached messages", || call(&engine, "chat.messages", open.clone()).unwrap()["messages"].as_array().unwrap().len() == 6);
     let thread = call(&engine, "chat.messages", open.clone()).unwrap();
     assert_eq!((thread["loaded"].as_bool(), thread["failure"].clone()), (Some(false), Value::Null));
+    // Google Chat failing shows in `status` (MS-540).
+    wait_until("Chat's failure in status", || {
+        call(&engine, "status", json!({})).unwrap()["sync"]["chatError"].as_str().is_some_and(|error| error.contains("Offline"))
+    });
+    drop(engine);
+    cleanup(&config);
+}
+
+#[test]
+fn personal_google_accounts_have_no_chat_even_when_granted() {
+    let offline = Arc::new(AtomicBool::new(false));
+    let switch = offline.clone();
+    let server = FakeServer::start(move |request| chat_reply(request, &switch));
+    let config = config_for(&server);
+    // Granted Chat before Mailstream knew Google refuses it to personal accounts (MS-540).
+    let mut records: Vec<Value> = serde_json::from_slice(&std::fs::read(config.support_directory.join("accounts.json")).unwrap()).unwrap();
+    let mut personal = records[0].clone();
+    personal["id"] = json!("me@gmail.com");
+    records.push(personal);
+    write_accounts(&config, &records);
+    sign_in(&config, &[ME, "me@gmail.com"]);
+    std::fs::write(config.support_directory.join("settings.json"), "{\n  \"chat.pollSeconds\" : 600\n}\n").unwrap();
+    let engine = Engine::start(config.clone());
+    wait_until("the spaces", || names(&spaces(&engine)).len() == 3);
+    std::thread::sleep(Duration::from_millis(300));
+    // Only the Workspace account is a chat account, and only it asks Google Chat for its spaces.
+    let ids = spaces(&engine)["accounts"].as_array().unwrap().iter().map(|account| account["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids, [ME]);
+    assert_eq!(requests(&server, "GET", "/chat/v1/spaces").len(), 1);
+    let accounts = call(&engine, "accounts.list", json!({})).unwrap();
+    let personal = accounts.as_array().unwrap().iter().find(|account| account["id"] == "me@gmail.com").unwrap();
+    assert!(!personal["services"].as_array().unwrap().contains(&json!("chat")), "{personal}");
+    assert!(!personal["connectable"].as_array().unwrap().contains(&json!("chat")), "{personal}");
+    let error = call(&engine, "accounts.connect", json!({ "account": "me@gmail.com", "service": "chat" })).unwrap_err();
+    assert_eq!(error.code, "usage");
+    assert_eq!(call(&engine, "status", json!({})).unwrap()["sync"]["chatError"], Value::Null);
     drop(engine);
     cleanup(&config);
 }

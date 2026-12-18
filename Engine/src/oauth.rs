@@ -101,6 +101,13 @@ impl Service {
         }
     }
 
+    /// Whether `account` (its address) at `provider` can have it at all. Google Chat is for
+    /// Google Workspace accounts alone: personal Google accounts (@gmail.com, @googlemail.com)
+    /// have no Chat, so they are neither offered nor polled for it (MS-540).
+    pub fn offered(self, provider: Provider, account: &str) -> bool {
+        !self.scopes(provider).is_empty() && !(self == Self::Chat && is_personal_google(account))
+    }
+
     /// The scopes connecting it asks `provider` for; none when the provider has no such service.
     pub fn scopes(self, provider: Provider) -> &'static [&'static str] {
         match (provider, self) {
@@ -112,6 +119,13 @@ impl Service {
             (Provider::Microsoft, Self::Calendar) => &[MICROSOFT_CALENDARS],
         }
     }
+}
+
+/// Whether `account` is a personal Google account rather than a Google Workspace one.
+fn is_personal_google(account: &str) -> bool {
+    account
+        .rsplit_once('@')
+        .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com"))
 }
 
 /// Connecting a service to an account already signed in: whose sign-in it extends, and what that
@@ -189,7 +203,13 @@ impl Provider {
     fn requested_scopes(self, mode: SignIn<'_>) -> Vec<&'static str> {
         match mode {
             SignIn::Add => self.mail_scopes().to_vec(),
-            SignIn::Reauth { granted, .. } => self.refresh_scopes(granted),
+            SignIn::Reauth { account, granted } => {
+                let mut scopes = self.refresh_scopes(granted);
+                for service in Service::ALL.into_iter().filter(|service| !service.offered(self, account)) {
+                    scopes.retain(|scope| !service.scopes(self).contains(scope));
+                }
+                scopes
+            }
             SignIn::Connect(connect) => {
                 let mut scopes = match self {
                     Self::Google => vec!["openid", "email"],
@@ -919,6 +939,21 @@ mod tests {
         assert_eq!(microsoft.requested_scopes(SignIn::Connect(connect)), [MICROSOFT_MAIL, &[GRAPH_CONTACTS, MICROSOFT_CALENDARS]].concat());
         assert_eq!(microsoft.authorize_extras(SignIn::Connect(connect)), vec![("login_hint", "me@outlook.com".to_string())]);
         assert!(Service::Chat.scopes(microsoft).is_empty());
+    }
+
+    #[test]
+    fn personal_google_accounts_have_no_chat() {
+        let google = Provider::Google;
+        assert!(Service::Chat.offered(google, "me@work.example"));
+        assert!(!Service::Chat.offered(google, "me@gmail.com") && !Service::Chat.offered(google, "me@GoogleMail.com"));
+        assert!(Service::Calendar.offered(google, "me@gmail.com"));
+        assert!(!Service::Chat.offered(Provider::Microsoft, "me@outlook.com"));
+        // Signing in again doesn't ask a personal account for the Chat it had been granted.
+        let granted: Vec<String> = [GMAIL, GOOGLE_CHAT, GOOGLE_EVENTS].map(String::from).into();
+        let personal = google.requested_scopes(SignIn::Reauth { account: "me@gmail.com", granted: &granted });
+        assert!(personal.contains(&GMAIL) && personal.contains(&GOOGLE_EVENTS) && !personal.contains(&GOOGLE_CHAT));
+        let workspace = google.requested_scopes(SignIn::Reauth { account: "me@work.example", granted: &granted });
+        assert!(workspace.contains(&GOOGLE_CHAT));
     }
 
 }

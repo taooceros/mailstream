@@ -121,8 +121,12 @@ final class ChatStore {
 
     private var problems: StoreProblems { accountStore.problems }
 
+    /// Google Chat is for Google Workspace accounts alone: personal ones (@gmail.com,
+    /// @googlemail.com) have none, so they are never polled for it (MS-540).
     private static func isChat(_ record: AccountRecord) -> Bool {
-        record.provider == .google && record.scopes.contains(chatScope)
+        let domain = record.id.split(separator: "@").last.map { $0.lowercased() }
+        return record.provider == .google && record.scopes.contains(chatScope)
+            && domain != "gmail.com" && domain != "googlemail.com"
     }
 
     // MARK: - Startup and polling

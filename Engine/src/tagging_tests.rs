@@ -343,12 +343,12 @@ fn reports_status() {
     assert_eq!(status["settingsIssues"], json!(["Unknown setting \"nope\" is ignored."]));
     assert_eq!(
         status["accounts"],
-        json!([{ "id": "me@gmail.com", "label": "me@gmail.com", "provider": "google", "mailboxesLoaded": true, "problem": null }])
+        json!([{ "id": "me@gmail.com", "label": "me@gmail.com", "provider": "google", "mailboxesLoaded": true, "problem": null, "needsReauth": false }])
     );
     let sync = status["sync"].as_object().unwrap();
     let mut keys: Vec<&str> = sync.keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, ["lastError", "lastRefresh", "loading", "pushConnected"]);
+    assert_eq!(keys, ["chatError", "lastError", "lastRefresh", "loading", "pushConnected"]);
     assert_eq!(sync["pushConnected"], json!(false));
     assert_eq!(status["aiTagging"], json!({ "enabled": false, "activeHere": false, "status": null, "failed": false }));
     drop(engine);

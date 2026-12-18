@@ -119,6 +119,11 @@ pub struct SyncStatus {
     /// ISO 8601.
     pub last_refresh: Option<String>,
     pub last_error: Option<String>,
+    /// Google Chat's latest failure (`<account>: <what Google answered>`), until a poll of every
+    /// chat account succeeds (MS-540).
+    #[serde(default)]
+    #[uniffi(default)]
+    pub chat_error: Option<String>,
     pub push_connected: bool,
 }
 

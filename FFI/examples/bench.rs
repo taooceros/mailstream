@@ -74,7 +74,7 @@ const CASES: &[Case] = &[
     Case {
         name: "accounts.rename",
         command: "accounts.rename",
-        args: |i| json!({ "account": "bench0@gmail.com", "label": (["Bench A", "Bench B"][i % 2]) }),
+        args: |i| json!({ "account": bench_account(0).0, "label": (["Bench A", "Bench B"][i % 2]) }),
         write: true,
     },
     Case { name: "mailboxes", command: "mailboxes", args: |_| json!({}), write: false },
@@ -174,7 +174,8 @@ fn avatar_sender(n: usize) -> String {
 
 /// Bench account `n` (0 to 4) and its provider: three Gmail, two Outlook.
 fn bench_account(n: usize) -> (String, &'static str) {
-    if n < 3 { (format!("bench{n}@gmail.com"), "google") } else { (format!("bench{n}@outlook.com"), "microsoft") }
+    // Workspace addresses: personal Gmail accounts have no Chat (MS-540).
+    if n < 3 { (format!("bench{n}@bench.example"), "google") } else { (format!("bench{n}@outlook.com"), "microsoft") }
 }
 
 const ACCOUNTS: usize = 5;
