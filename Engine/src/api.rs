@@ -6,7 +6,10 @@
 //! `ApiError::rate_limited`, which says until when, rather than running into a caller's timeout
 //! (MS-537). A Gmail refusal (a request that spends quota) also pauses the account's
 //! `QuotaBudget`, so other Gmail requests fail fast instead of asking again meanwhile; Chat,
-//! Calendar or Contacts limiting the account leave its mail alone. 5xx and dropped
+//! Calendar or Contacts limiting the account leave its mail alone. Gmail refusing a request
+//! because too many of the user's requests ran at once (`Retry::Crowded`) is no sign of spent
+//! quota: that request alone is sent again shortly, and Gmail's sub-requests in flight are
+//! bounded per priority so batches stay under that limit (MS-546). 5xx and dropped
 //! connections repeat only requests that may run twice. Every request gives up after `HTTP`'s
 //! 30 s, and one that ran out of time is not sent again: a provider that stops answering costs
 //! each request one wait, and the next refresh asks again (MS-278). Concurrency is bounded per
@@ -346,6 +349,13 @@ impl ErrorBody {
         (!code.is_empty() && !code.eq_ignore_ascii_case("UnknownError")).then(|| code.to_string())
     }
 
+    /// Gmail's "Too many concurrent requests for user": more of the user's requests ran at once,
+    /// from every client of the account, than Gmail takes. Its reason is `rateLimitExceeded`
+    /// like a quota refusal; only the message tells them apart.
+    fn is_concurrency_limit(&self) -> bool {
+        self.message().is_some_and(|message| message.to_ascii_lowercase().contains("concurrent requests"))
+    }
+
     /// Google refuses over-quota requests with 403 and one of these reasons; nothing ran.
     fn is_rate_limit(&self) -> bool {
         let Some(error) = &self.error else { return false };
@@ -361,6 +371,9 @@ impl ErrorBody {
 pub enum Retry {
     /// 429, or Google's 403 rate-limit reasons: refused for load, nothing ran.
     Throttled,
+    /// 429 "Too many concurrent requests for user": too many of the user's requests ran at
+    /// once; nothing ran, and the quota is not the cause.
+    Crowded,
     /// 5xx: the provider failed, perhaps after running it.
     ServerError,
 }
@@ -368,6 +381,7 @@ pub enum Retry {
 /// How an answer of `status` with error answer `body` may be repeated; nil when it may not.
 pub fn retry(status: u16, body: &[u8]) -> Option<Retry> {
     match status {
+        429 | 403 if ErrorBody::parse(body).is_some_and(|body| body.is_concurrency_limit()) => Some(Retry::Crowded),
         429 => Some(Retry::Throttled),
         403 if ErrorBody::parse(body).is_some_and(|body| body.is_rate_limit()) => Some(Retry::Throttled),
         500..=599 => Some(Retry::ServerError),
@@ -610,45 +624,73 @@ impl QuotaBudget {
     }
 }
 
+/// Gmail sub-requests in flight at once per account, interactive and background: a batch counts
+/// each of its parts, as Gmail runs them at once. Gmail refuses a user's requests past an
+/// unpublished number running at once, counting every client of the account ("Too many
+/// concurrent requests for user": a 50-part batch had 12 parts refused while the app ran,
+/// MS-546), so a batch carries at most its priority's share and the two together stay well
+/// under that. Gmail's quota, not these, bounds throughput: 75 units a second is under four
+/// 20-unit `messages.get` a second.
+const GMAIL_PARTS: (u32, u32) = (20, 10);
+
+/// One priority's share of an account's connections.
+struct Lane {
+    requests: Semaphore,
+    /// Sub-requests in flight and their most, for providers that count a batch's parts
+    /// (Gmail); None: a batch counts once.
+    parts: Option<(Semaphore, u32)>,
+}
+
+impl Lane {
+    fn new(requests: usize, parts: Option<u32>) -> Self {
+        Self { requests: Semaphore::new(requests), parts: parts.map(|most| (Semaphore::new(most as usize), most)) }
+    }
+}
+
 /// Authorized requests for one account.
 pub struct Api {
     pub account: String,
     tokens: Arc<Tokens>,
     /// Gmail's per-user quota; only requests with a cost spend it or pause it.
     budget: Option<QuotaBudget>,
-    interactive: Semaphore,
-    background: Semaphore,
+    interactive: Lane,
+    background: Lane,
     /// Who refused, in rate-limit messages, when the URL doesn't name a known API.
     service: &'static str,
 }
 
 impl Api {
     /// Outlook refuses more than four requests at once per mailbox, so Graph accounts take 3 + 1;
-    /// Gmail takes 6 + 3 with its quota budget.
+    /// Gmail takes 6 + 3 requests carrying at most `GMAIL_PARTS` sub-requests, with its quota
+    /// budget.
     pub fn gmail(account: &str, tokens: Arc<Tokens>) -> Self {
-        Self::new(account, tokens, Some(QuotaBudget::gmail()), 6, 3, "Gmail")
+        let (interactive, background) = (Lane::new(6, Some(GMAIL_PARTS.0)), Lane::new(3, Some(GMAIL_PARTS.1)));
+        Self::new(account, tokens, Some(QuotaBudget::gmail()), interactive, background, "Gmail")
     }
 
     pub fn graph(account: &str, tokens: Arc<Tokens>) -> Self {
-        Self::new(account, tokens, None, 3, 1, "Outlook")
+        Self::new(account, tokens, None, Lane::new(3, None), Lane::new(1, None), "Outlook")
     }
 
     fn new(
         account: &str,
         tokens: Arc<Tokens>,
         budget: Option<QuotaBudget>,
-        interactive: usize,
-        background: usize,
+        interactive: Lane,
+        background: Lane,
         service: &'static str,
     ) -> Self {
-        Self {
-            account: account.into(),
-            tokens,
-            budget,
-            interactive: Semaphore::new(interactive),
-            background: Semaphore::new(background),
-            service,
-        }
+        Self { account: account.into(), tokens, budget, interactive, background, service }
+    }
+
+    fn lane(&self, priority: Priority) -> &Lane {
+        if priority == Priority::Interactive { &self.interactive } else { &self.background }
+    }
+
+    /// The most sub-requests one batch of `priority` should carry: its lane's share of
+    /// sub-requests in flight, capped at `most`.
+    pub fn batch_parts(&self, priority: Priority, most: usize) -> usize {
+        self.lane(priority).parts.as_ref().map_or(most, |(_, parts)| most.min(*parts as usize)).max(1)
     }
 
     /// A current access token for this account, refreshing if expired.
@@ -714,8 +756,21 @@ impl Api {
         idempotent: Option<bool>,
         cost: u32,
     ) -> Result<Response, ApiError> {
+        self.send_parts(request, priority, idempotent, cost, 1).await
+    }
+
+    /// Like [`Self::send`] for a batch request carrying `parts` sub-requests, which count
+    /// against the lane's sub-requests in flight where the provider counts them.
+    pub async fn send_parts(
+        &self,
+        request: Request,
+        priority: Priority,
+        idempotent: Option<bool>,
+        cost: u32,
+        parts: usize,
+    ) -> Result<Response, ApiError> {
         let repeatable = idempotent.unwrap_or(request.method != reqwest::Method::POST);
-        let semaphore = if priority == Priority::Interactive { &self.interactive } else { &self.background };
+        let lane = self.lane(priority);
         let patience = patience(priority);
         let mut refreshed = false;
         let mut attempt = 0u32;
@@ -734,7 +789,14 @@ impl Api {
             // quota waits, token refreshes, or retry backoffs so one retrying request cannot
             // starve sibling requests on the same account (MS-521).
             let transport = {
-                let _permit = semaphore.acquire().await.map_err(|_| ApiError::new(0, "The request was cancelled."))?;
+                let cancelled = |_| ApiError::new(0, "The request was cancelled.");
+                let _parts = match &lane.parts {
+                    Some((semaphore, most)) => {
+                        Some(semaphore.acquire_many((parts as u32).clamp(1, *most)).await.map_err(cancelled)?)
+                    }
+                    None => None,
+                };
+                let _permit = lane.requests.acquire().await.map_err(cancelled)?;
                 let mut builder = HTTP.request(request.method.clone(), &request.url).bearer_auth(&token);
                 for (name, value) in &request.headers {
                     builder = builder.header(name, value);
@@ -787,6 +849,16 @@ impl Api {
                         throttled += delay;
                         tokio::time::sleep(delay).await;
                     }
+                    // Too many of the user's requests ran at once: this one alone waits and
+                    // goes again; the quota is fine, so other requests carry on (MS-546).
+                    Some(Retry::Crowded) => {
+                        let delay = retry_delay(attempt, retry_after, &body);
+                        if attempt >= RATE_LIMIT_ATTEMPTS || throttled + delay > patience {
+                            return Err(ApiError::rate_limited(service_for(&request.url, self.service), delay));
+                        }
+                        throttled += delay;
+                        tokio::time::sleep(delay).await;
+                    }
                     // A server error repeats only a request that may run twice, and is no sign
                     // of load: the budget keeps spending.
                     Some(Retry::ServerError) if repeatable && attempt < 4 => {
@@ -801,8 +873,10 @@ impl Api {
     /// Sends `items` `size` at a time, one chunk after another: `send` sends one chunk, its items
     /// numbered from 1, as one batch request and answers what each sub-request got. Sub-requests
     /// refused for load, or left unanswered, are sent again after the longest wait among them
-    /// (`retry_delay`) that pauses the account's budget, until none are left; server errors
-    /// too when the sub-requests are `repeatable`. A chunk whose waits would outlast the
+    /// (`retry_delay`), until none are left; server errors too when the sub-requests are
+    /// `repeatable`. Only quota refusals pause the account's budget, for the longest wait they
+    /// ask: sub-requests refused because too many ran at once, unanswered or failed leave the
+    /// account's other requests alone (MS-546). A chunk whose waits would outlast the
     /// `priority`'s patience fails with [`ApiError::rate_limited`]. `answered` takes every other
     /// answer, the successful ones included; its error fails the whole batch.
     #[allow(clippy::too_many_arguments, reason = "each is one aspect of the batch")]
@@ -829,16 +903,18 @@ impl Api {
             while !pending.is_empty() {
                 attempt += 1;
                 let mut delay: Option<Duration> = None;
+                let mut quota: Option<Duration> = None;
                 for part in send(pending.clone()).await? {
                     let Some(index) = pending.iter().position(|(number, _)| *number == part.number) else { continue };
-                    let again = match retry(part.status, &part.body) {
-                        Some(Retry::Throttled) => true,
-                        Some(Retry::ServerError) => repeatable,
-                        None => false,
-                    };
-                    if again {
+                    let reason = retry(part.status, &part.body);
+                    if matches!(reason, Some(Retry::Throttled | Retry::Crowded))
+                        || (reason == Some(Retry::ServerError) && repeatable)
+                    {
                         let wait = retry_delay(attempt, part.retry_after, &part.body);
                         delay = Some(delay.map_or(wait, |longest| longest.max(wait)));
+                        if reason == Some(Retry::Throttled) {
+                            quota = Some(quota.map_or(wait, |longest| longest.max(wait)));
+                        }
                         continue;
                     }
                     let (_, item) = pending.remove(index);
@@ -848,8 +924,10 @@ impl Api {
                     break;
                 }
                 let delay = delay.unwrap_or_else(|| retry_delay(attempt, None, &[]));
-                if let Some(budget) = &self.budget {
-                    budget.pause(delay).await;
+                if let Some(budget) = &self.budget
+                    && let Some(quota) = quota
+                {
+                    budget.pause(quota).await;
                 }
                 if attempt >= RATE_LIMIT_ATTEMPTS || throttled + delay > patience {
                     return Err(ApiError::rate_limited(service, delay));
@@ -1214,6 +1292,58 @@ mod tests {
         assert_eq!(answered, [("b", 200), ("a", 200), ("c", 200), ("d", 503)]);
         assert_eq!(*sent.lock().unwrap(), [vec![(1, "a"), (2, "b"), (3, "c")], vec![(1, "a"), (3, "c")], vec![(1, "d")]]);
         assert!(start.elapsed() >= Duration::from_secs(2), "waited the Retry-After");
+    }
+
+    /// MS-546: Gmail refusing a batch's parts because too many of the user's requests ran at
+    /// once paused the account's whole quota, so background batches kept every interactive
+    /// request waiting until its list timed out. Those parts now go again by themselves; only
+    /// quota refusals pause the budget.
+    #[tokio::test(start_paused = true)]
+    async fn crowded_batch_parts_go_again_without_pausing_the_quota() {
+        let crowded: &'static [u8] = br#"{"error":{"code":429,"message":"Too many concurrent requests for user.","errors":[{"message":"Too many concurrent requests for user.","domain":"usageLimits","reason":"rateLimitExceeded"}],"status":"RESOURCE_EXHAUSTED"}}"#;
+        let quota: &'static [u8] =
+            br#"{"error":{"code":429,"message":"User-rate limit exceeded.","errors":[{"reason":"rateLimitExceeded"}],"status":"RESOURCE_EXHAUSTED"}}"#;
+        assert_eq!(retry(429, crowded), Some(Retry::Crowded));
+        assert_eq!(retry(429, quota), Some(Retry::Throttled));
+        // Parts 2 and 3 of a full chunk are refused with `body`; sent again, they go through.
+        let refusing = |body: &'static [u8]| {
+            move |pending: Vec<(usize, &'static str)>| {
+                let full = pending.len() == 3;
+                async move {
+                    Ok(pending
+                        .iter()
+                        .map(|&(number, _)| {
+                            let refused = full && number > 1;
+                            let body = if refused { body.to_vec() } else { b"{}".to_vec() };
+                            Part { number, status: if refused { 429 } else { 200 }, retry_after: None, body }
+                        })
+                        .collect())
+                }
+            }
+        };
+        let mut api = tokenless_api();
+        api.budget = Some(QuotaBudget::gmail());
+        let mut answered = Vec::new();
+        api.batch(vec!["a", "b", "c"], 3, "Gmail", true, Priority::Background, refusing(crowded), |item, _| {
+            answered.push(item);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(answered, ["a", "b", "c"]);
+        // The bucket is still full: an interactive 1,000-unit batch spends at once.
+        let budget = api.budget.as_ref().unwrap();
+        let start = Instant::now();
+        budget.spend(QuotaBudget::GMAIL_BATCH_UNITS, Priority::Interactive, Duration::ZERO).await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+
+        // A quota refusal does pause and empty it.
+        let mut api = tokenless_api();
+        api.budget = Some(QuotaBudget::gmail());
+        api.batch(vec!["a", "b", "c"], 3, "Gmail", true, Priority::Background, refusing(quota), |_, _| Ok(())).await.unwrap();
+        let start = Instant::now();
+        api.budget.as_ref().unwrap().spend(QuotaBudget::GMAIL_BATCH_UNITS, Priority::Interactive, Duration::ZERO).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(10), "refilled from empty in {:?}", start.elapsed());
     }
 
     #[tokio::test(start_paused = true)]

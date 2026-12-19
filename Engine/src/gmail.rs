@@ -409,10 +409,9 @@ impl Gmail {
 
     /// Lists message ids, bringing cached labels up to date meanwhile.
     async fn listing(&self, url: String, priority: Priority) -> Result<(Vec<String>, Option<String>), ApiError> {
-        let (synchronized, page) =
-            tokio::join!(self.cache.clone().synchronize(priority), self.api.get::<GooglePage<MessageItem>>(&url, priority, 5));
-        let page = page?;
-        synchronized?;
+        // A refused page answers at once rather than after the history pull.
+        let ((), page) =
+            tokio::try_join!(self.cache.clone().synchronize(priority), self.api.get::<GooglePage<MessageItem>>(&url, priority, 5))?;
         let next = page.token().map(String::from);
         Ok((page.items().into_iter().map(|item| item.id).collect(), next))
     }
@@ -502,13 +501,17 @@ fn scope(mailbox: &str) -> Vec<(&'static str, &str)> {
 
 // MARK: - Batch requests
 
-/// `GET <collection>/<id>?<query>` for every id through Gmail's batch endpoint, up to 50 per
-/// request (capped so `unit_cost * count <= QuotaBudget::GMAIL_BATCH_UNITS`) and one batch at a time
-/// (parallel batches were what Gmail refused). Sub-requests Gmail throttles or fails transiently
-/// are sent again. Answers are keyed by id; ids that no longer exist are left out. `unit_cost`
-/// is one sub-request's quota units.
-fn batch_size(unit_cost: u32) -> usize {
-    (crate::api::QuotaBudget::GMAIL_BATCH_UNITS / unit_cost.max(1)).clamp(1, 50) as usize
+/// `GET <collection>/<id>?<query>` for every id through Gmail's batch endpoint, one batch at a
+/// time, each as large as `batch_size` lets it. Sub-requests Gmail throttles or fails
+/// transiently are sent again. Answers are keyed by id; ids that no longer exist are left out.
+/// `unit_cost` is one sub-request's quota units.
+///
+/// Sub-requests one batch carries: at most `parts` (the priority's share of sub-requests in
+/// flight, `Api::batch_parts`), and few enough that `unit_cost * count <=
+/// QuotaBudget::GMAIL_BATCH_UNITS`. Gmail runs a batch's parts at once and refuses those past
+/// the user's concurrent request limit, so batches stay small, as Google advises (MS-546).
+fn batch_size(unit_cost: u32, parts: usize) -> usize {
+    ((crate::api::QuotaBudget::GMAIL_BATCH_UNITS / unit_cost.max(1)) as usize).clamp(1, parts.max(1))
 }
 
 async fn batch_get<T: serde::de::DeserializeOwned>(
@@ -536,14 +539,15 @@ async fn batch_get<T: serde::de::DeserializeOwned>(
             body.push_str(&format!("--{boundary}--\r\n"));
             let request =
                 Request::post(endpoints.batch.clone(), &format!("multipart/mixed; boundary={boundary}"), body.into_bytes());
-            let response = api.send(request, priority, Some(true), unit_cost * pending.len() as u32).await?;
+            let response = api.send_parts(request, priority, Some(true), unit_cost * pending.len() as u32, pending.len()).await?;
             let Some(response_boundary) = text::header_parameter("boundary", response.content_type.as_deref()) else {
                 return Err(ApiError::new(response.status, "Gmail answered a batch request without parts"));
             };
             Ok(api::multipart_parts(&response.body, &response_boundary))
         }
     };
-    api.batch(ids.to_vec(), batch_size(unit_cost), "Gmail", true, priority, send, |id, part| match part.status {
+    let size = batch_size(unit_cost, api.batch_parts(priority, 50));
+    api.batch(ids.to_vec(), size, "Gmail", true, priority, send, |id, part| match part.status {
         200 => {
             let value =
                 serde_json::from_slice::<T>(&part.body).map_err(|error| ApiError::unexpected_answer(&endpoints.batch_host(), error))?;
@@ -636,6 +640,14 @@ struct Snapshot {
 const STORED_LIMIT: usize = 10_000;
 
 type Fetch = Shared<BoxFuture<'static, Result<Arc<HashMap<String, Entry>>, ApiError>>>;
+
+/// A metadata fetch in flight: its number among the cache's fetches and its priority.
+struct Loading {
+    number: u64,
+    priority: Priority,
+    fetch: Fetch,
+}
+
 type Pull = Shared<BoxFuture<'static, Result<(), ApiError>>>;
 /// Hard upper bound for one shared history pull or envelope-metadata fetch so a stalled
 /// network/IMAP call can never wedge `state.running` or `state.loading` for all subsequent
@@ -649,8 +661,9 @@ struct CacheState {
     entries: HashMap<String, Entry>,
     /// Message ids observed as permanently deleted during this run (`messagesDeleted` or `forget`).
     deleted: HashSet<String>,
-    /// Metadata fetches in flight, by the ids they fetch.
-    loading: HashMap<String, Fetch>,
+    /// Metadata fetches in flight, by the ids they fetch, and how many were started.
+    loading: HashMap<String, Loading>,
+    fetches: u64,
     history_id: Option<u64>,
     /// Ids each change to `entries` touched (nil: all), by generation, so metadata fetched while
     /// a change landed is not cached with labels that change missed.
@@ -1094,7 +1107,9 @@ impl EnvelopeCache {
     }
 
     /// Entries of `ids` in that order, fetching metadata for the ones not cached; messages that
-    /// no longer exist are left out. Ids another caller is already fetching share that fetch.
+    /// no longer exist are left out. Ids another caller is already fetching share that fetch,
+    /// unless it runs in the background and this caller is interactive: someone waiting on a
+    /// list doesn't wait out background work's rate limiting (MS-546).
     /// A multipart/mixed message has attachments only if a part carries a file name, which
     /// metadata doesn't show: `attachments` checks those not checked yet, else they stay
     /// unknown (`has_attachment` None) until a lookup that does.
@@ -1103,9 +1118,18 @@ impl EnvelopeCache {
             let mut state = self.state.lock().await;
             self.load(&mut state);
             let unknown: Vec<&String> = ids.iter().filter(|id| !state.entries.contains_key(*id)).collect();
-            let missing: Vec<String> =
-                unknown.iter().filter(|id| !state.loading.contains_key(**id)).map(|id| (*id).clone()).collect();
+            let missing: Vec<String> = unknown
+                .iter()
+                .filter(|id| {
+                    state.loading.get(**id).is_none_or(|loading| {
+                        loading.priority == Priority::Background && priority == Priority::Interactive
+                    })
+                })
+                .map(|id| (*id).clone())
+                .collect();
             if !missing.is_empty() {
+                state.fetches += 1;
+                let number = state.fetches;
                 let cache = self.clone();
                 let ids = missing.clone();
                 let task = tokio::spawn(async move {
@@ -1121,7 +1145,10 @@ impl EnvelopeCache {
                         .unwrap_or_else(|error| Err(ApiError::new(0, format!("Gmail envelope fetch failed: {error}"))));
                     let mut state = cache.state.lock().await;
                     for id in &ids {
-                        state.loading.remove(id);
+                        // An interactive fetch may have taken over the id meanwhile.
+                        if state.loading.get(id).is_some_and(|loading| loading.number == number) {
+                            state.loading.remove(id);
+                        }
                     }
                     result.map(Arc::new)
                 });
@@ -1132,12 +1159,12 @@ impl EnvelopeCache {
                 .boxed()
                 .shared();
                 for id in missing {
-                    state.loading.insert(id, fetch.clone());
+                    state.loading.insert(id, Loading { number, priority, fetch: fetch.clone() });
                 }
             }
             let mut waits: Vec<Fetch> = Vec::new();
             for id in unknown {
-                if let Some(fetch) = state.loading.get(id)
+                if let Some(Loading { fetch, .. }) = state.loading.get(id)
                     && !waits.iter().any(|known| known.ptr_eq(fetch))
                 {
                     waits.push(fetch.clone());
@@ -1735,14 +1762,103 @@ mod tests {
     }
 
     #[test]
-    fn batch_size_keeps_each_batch_within_gmail_burst() {
-        assert_eq!(batch_size(1), 50);
-        assert_eq!(batch_size(20), 50);
-        assert_eq!(batch_size(40), 25);
-        assert_eq!(batch_size(60), 16);
-        assert!(50 * 20 <= crate::api::QuotaBudget::GMAIL_BATCH_UNITS);
+    fn batch_size_keeps_each_batch_within_gmail_burst_and_its_share_of_parts() {
+        assert_eq!(batch_size(1, 50), 50);
+        assert_eq!(batch_size(20, 50), 50);
+        assert_eq!(batch_size(40, 50), 25);
+        assert_eq!(batch_size(60, 50), 16);
+        assert_eq!(batch_size(20, 10), 10);
+        assert_eq!(batch_size(60, 20), 16);
         assert!(25 * 40 <= crate::api::QuotaBudget::GMAIL_BATCH_UNITS);
         assert!(16 * 60 <= crate::api::QuotaBudget::GMAIL_BATCH_UNITS);
+    }
+
+    /// MS-546: Gmail refuses a batch's parts past the user's concurrent request limit. Batches
+    /// stay within their priority's share of sub-requests, refused parts go again by themselves,
+    /// and an interactive lookup doesn't wait on a background fetch of the same messages that
+    /// Gmail keeps refusing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crowded_batches_stay_small_and_leave_interactive_lookups_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use serde_json::{Value, json};
+        use crate::testkit::{FakeServer, Reply, cleanup, mail_account, server_config, sign_in_all, token_reply};
+
+        const CROWDED: &str = r#"{"error":{"code":429,"message":"Too many concurrent requests for user.","errors":[{"message":"Too many concurrent requests for user.","domain":"usageLimits","reason":"rateLimitExceeded"}],"status":"RESOURCE_EXHAUSTED"}}"#;
+        let sizes: Arc<std::sync::Mutex<Vec<usize>>> = Arc::default();
+        let stuck = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (sizes, stuck, tokens) = (sizes.clone(), stuck.clone(), AtomicUsize::new(0));
+            FakeServer::start(move |request| match request.path.as_str() {
+                "/token" => token_reply(&tokens),
+                "/gmail/v1/users/me/profile" => Reply::json(json!({ "historyId": "100" })),
+                "/batch/gmail/v1" => {
+                    let text = request.text();
+                    let refuses_all = text.contains("/messages/stuck?");
+                    if refuses_all {
+                        stuck.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let mut sizes = sizes.lock().unwrap();
+                    // The account's other clients are busy: the very first batch gets five parts in.
+                    let first = sizes.is_empty();
+                    let (mut answer, mut number, mut count) = (String::new(), 0, 0);
+                    for line in text.lines() {
+                        if let Some(rest) = line.strip_prefix("Content-ID: <m") {
+                            number = rest.trim_end_matches('>').parse::<usize>().unwrap();
+                        }
+                        let Some(target) = line.strip_prefix("GET ") else { continue };
+                        let id = target.split('?').next().unwrap().rsplit('/').next().unwrap();
+                        count += 1;
+                        let (status, body) = if refuses_all || (first && count > 5) {
+                            ("429 Too Many Requests", CROWDED.to_string())
+                        } else {
+                            let message = json!({
+                                "id": id, "threadId": id, "labelIds": ["INBOX"], "internalDate": "1700000000000",
+                                "payload": { "mimeType": "text/plain", "headers": [{ "name": "Subject", "value": id }] },
+                            });
+                            ("200 OK", message.to_string())
+                        };
+                        answer.push_str(&format!(
+                            "--resp\r\nContent-Type: application/http\r\nContent-ID: <response-m{number}>\r\n\r\nHTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}\r\n"
+                        ));
+                    }
+                    sizes.push(count);
+                    answer.push_str("--resp--\r\n");
+                    Reply::bytes(200, answer.into_bytes()).header("Content-Type", "multipart/mixed; boundary=resp")
+                }
+                _ => Reply::status(404, json!({ "error": { "message": "Not Found" } })),
+            })
+        };
+        let config = server_config(&server);
+        sign_in_all(&config, &[mail_account("me@gmail.com", "google")]);
+        let gmail = gmail_for(&config, None, "crowded");
+        let ids = |prefix: &str| (0..30).map(|n| format!("{prefix}{n}")).collect::<Vec<String>>();
+
+        // Background: ten parts a batch; the five refused go again by themselves.
+        let found: HashMap<String, Value> =
+            batch_get(&gmail.api, &gmail.endpoints, "messages", &ids("b"), "format=metadata", 20, Priority::Background).await.unwrap();
+        assert_eq!(found.len(), 30);
+        assert_eq!(*sizes.lock().unwrap(), [10, 5, 10, 10]);
+        // Interactive: twenty.
+        let found: HashMap<String, Value> =
+            batch_get(&gmail.api, &gmail.endpoints, "messages", &ids("i"), "format=metadata", 20, Priority::Interactive).await.unwrap();
+        assert_eq!(found.len(), 30);
+        assert_eq!(sizes.lock().unwrap()[4..], [20, 10]);
+
+        // A background lookup Gmail keeps refusing holds "c1" and "c2"; an interactive one
+        // fetches them itself instead of waiting out the background one's retries.
+        let background = {
+            let (cache, wanted) = (gmail.cache.clone(), vec!["stuck".to_string(), "c1".into(), "c2".into()]);
+            tokio::spawn(async move { cache.lookup(&wanted, Priority::Background, false).await })
+        };
+        while stuck.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let start = std::time::Instant::now();
+        let entries = gmail.cache.lookup(&["c1".to_string(), "c2".into()], Priority::Interactive, false).await.unwrap();
+        assert_eq!(entries.iter().map(|entry| entry.envelope.id.as_str()).collect::<Vec<_>>(), ["c1", "c2"]);
+        assert!(start.elapsed() < Duration::from_secs(3), "waited {:?} on the background fetch", start.elapsed());
+        background.abort();
+        cleanup(&config);
     }
 
     /// Dropping a caller awaiting `EnvelopeCache::synchronize` must not leave `state.running`
