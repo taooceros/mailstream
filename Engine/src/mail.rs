@@ -42,6 +42,7 @@ mod sending;
 pub use sending::pick_reply_from;
 mod started;
 mod undo;
+mod waiting;
 #[cfg(test)]
 mod action_tests;
 #[cfg(test)]
@@ -54,6 +55,8 @@ mod pending_tests;
 mod started_tests;
 #[cfg(test)]
 mod undo_tests;
+#[cfg(test)]
+mod waiting_tests;
 
 pub const PAGE_SIZE: usize = 50;
 /// Page fetches one listing request may make past the mail already kept, so a rare filter
@@ -223,6 +226,8 @@ struct State {
     active_keys: Vec<MailboxKey>,
     /// The conversations the user started that the inbox lists.
     started: started::Started,
+    /// Inbox mail waiting on the user past the loaded listings (MS-548).
+    waiting: waiting::Held,
     /// Mail sent from here that Sent doesn't list yet, listed with it.
     pending: Vec<pending::Pending>,
     /// Local user mutations held over stale listing and unread-count fetches (MS-429).
@@ -2267,10 +2272,19 @@ impl Mail {
                     None => None,
                 };
                 let keys = self.mailbox_keys(args)?;
-                if cursor.is_none() {
-                    self.state().active_keys = keys.clone();
+                let inboxes = {
+                    let state = self.state();
+                    keys.iter().all(|key| Self::role(&state, key) == MailboxRole::Inbox)
+                };
+                if waiting && inboxes {
+                    // Every waiting conversation at once, loaded or not (MS-548).
+                    self.waiting_listing(&keys, cursor.as_ref(), limit, args.bool("cached"), &include).await
+                } else {
+                    if cursor.is_none() {
+                        self.state().active_keys = keys.clone();
+                    }
+                    self.agent_listing(&keys, cursor.as_ref(), limit, args.bool("cached"), &include).await
                 }
-                self.agent_listing(&keys, cursor.as_ref(), limit, args.bool("cached"), &include).await
             }
         };
         if listing.primary.is_empty() && !listing.failures.is_empty() {

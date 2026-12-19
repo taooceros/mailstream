@@ -764,6 +764,40 @@ fn write_mail(db: &MailCache, cache_dir: &Path) {
         );
     }
 
+    // An older question still waiting in the Gmail inbox, past what its listing has loaded: the
+    // engine found it by its tag (MS-548) and holds it, so "Waiting on you" lists it too.
+    let held_id = "msg-held-visa";
+    let held_message_id = format!("{held_id}@nsh.example");
+    let held: Envelope = parse(json!({
+        "id": held_id,
+        "thread": "thr-held-visa",
+        "messageID": held_message_id,
+        "inReplyTo": [],
+        "flags": ["seen"],
+        "subject": "Visa support letter — can you sign?",
+        "from": [person("Priya Shah", "priya.shah@northwind.example")],
+        "to": [person(ME, GMAIL)],
+        "date": t - 26.0 * 86_400.0,
+        "size": 2048,
+        "hasAttachment": false,
+    }));
+    let held_text = "Hi Sam,\n\nThe consulate needs your signature on the support letter before my appointment. Could you sign and send it back?\n\nThanks,\nPriya";
+    db.save_content(
+        &parse(json!({
+            "text": held_text, "html": Value::Null, "cc": [], "replyTo": [], "references": [], "attachments": [],
+            "snippet": held_text.split_whitespace().collect::<Vec<_>>().join(" "),
+        })),
+        &MessageRef { account: GMAIL.into(), mailbox: "INBOX".into(), id: held_id.into() },
+    );
+    tags.insert(
+        held_message_id.clone(),
+        parse(json!({ "category": "people", "toRespond": true, "labels": ["travel"] })),
+    );
+    db.save_waiting_mail(&json!({
+        "found": [{ "account": GMAIL, "mailbox": "INBOX", "envelopes": [held] }],
+        "checked": { held_message_id: t },
+    }));
+
     db.save_tags(tags);
 }
 

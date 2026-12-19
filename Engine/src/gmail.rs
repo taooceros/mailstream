@@ -407,6 +407,63 @@ impl Gmail {
             .collect())
     }
 
+    /// `Backend::latest_in`: one `messages.list` per [`MESSAGE_ID_CHUNK`] ids searching them by
+    /// `rfc822msgid:` within `mailbox`, envelopes from the cache, then one batch of `threads.get`
+    /// (minimal) for the threads found.
+    pub async fn latest_in(
+        &self,
+        mailbox: &str,
+        message_ids: &[String],
+        skip: &[String],
+        priority: Priority,
+    ) -> Result<Vec<Envelope>, ApiError> {
+        #[derive(Deserialize)]
+        struct Thread {
+            #[serde(default)]
+            messages: Vec<Dated>,
+        }
+        #[derive(Deserialize)]
+        struct Dated {
+            id: String,
+            #[serde(rename = "labelIds", default)]
+            label_ids: Vec<String>,
+            #[serde(rename = "internalDate")]
+            internal_date: Option<String>,
+        }
+        let searchable: Vec<&String> = message_ids.iter().filter(|id| searchable_message_id(id)).collect();
+        let searches = searchable.chunks(MESSAGE_ID_CHUNK).map(|chunk| {
+            let query = chunk.iter().map(|id| format!("rfc822msgid:{id}")).collect::<Vec<_>>().join(" OR ");
+            let mut params = scope(mailbox);
+            params.push(("q", &query));
+            params.push(("maxResults", "100"));
+            params.push(("fields", LIST_FIELDS));
+            let url = self.endpoints.url("messages", &params);
+            async move { self.listing(url, priority).await.map(|(ids, _)| ids) }
+        });
+        let found: Vec<String> = futures::future::try_join_all(searches).await?.into_iter().flatten().collect();
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let envelopes = self.cache.envelopes(&found, priority).await?;
+        let threads: Vec<String> =
+            envelopes.iter().filter_map(|envelope| envelope.thread.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        let query = "format=minimal&fields=messages(id,labelIds,internalDate)";
+        let threads: HashMap<String, Thread> =
+            batch_get(&self.api, &self.endpoints, "threads", &threads, query, 10, priority).await?;
+        Ok(envelopes
+            .into_iter()
+            .filter(|envelope| {
+                let Some(thread) = envelope.thread.as_ref().and_then(|thread| threads.get(thread)) else { return false };
+                let newest = thread
+                    .messages
+                    .iter()
+                    .filter(|message| !message.label_ids.iter().any(|label| skip.contains(label)))
+                    .max_by_key(|message| message.internal_date.as_deref().and_then(|date| date.parse::<i64>().ok()));
+                newest.is_some_and(|message| message.id == envelope.id)
+            })
+            .collect())
+    }
+
     /// Lists message ids, bringing cached labels up to date meanwhile.
     async fn listing(&self, url: String, priority: Priority) -> Result<(Vec<String>, Option<String>), ApiError> {
         // A refused page answers at once rather than after the history pull.
@@ -488,6 +545,15 @@ impl Gmail {
         });
         Ok(futures::future::try_join_all(fetches).await?.into_iter().collect())
     }
+}
+
+/// Message-IDs searched in one `messages.list` (`Gmail::latest_in`).
+const MESSAGE_ID_CHUNK: usize = 20;
+
+/// Whether `id` goes into a Gmail search as it is: no space, quote, parenthesis or brace that
+/// the search syntax would read.
+fn searchable_message_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '(' | ')' | '{' | '}'))
 }
 
 /// Query parameters naming `mailbox`; All Mail is the unfiltered listing.

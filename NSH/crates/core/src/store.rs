@@ -424,6 +424,10 @@ pub struct AppStore {
     pub reauthing_account: Signal<Option<String>>,
 
     pub conversations: Signal<Vec<Conversation>>,
+    /// Every conversation waiting on the user in each inbox (`mail.list --waiting`), however far
+    /// its list has loaded: the Smart Inbox's "Waiting on you" adds those past `conversations`
+    /// (MS-548).
+    pub waiting_held: Signal<HashMap<MailboxTarget, Vec<Conversation>>>,
     pub list_cache: Signal<HashMap<MailboxTarget, CachedMailboxList>>,
     pub next_cursor: Signal<Option<String>>,
     pub loading_list: Signal<bool>,
@@ -496,6 +500,7 @@ impl Default for AppStore {
             reauthing_account: signal(None),
 
             conversations: signal(Vec::new()),
+            waiting_held: signal(HashMap::new()),
             list_cache: signal(HashMap::new()),
             next_cursor: signal(None),
             loading_list: signal(true),
@@ -1001,6 +1006,9 @@ pub fn reload_mail_list(cached: bool) {
 
 fn read_mail_list(target: MailboxTarget) {
     let s = store();
+    if target.is_inbox() {
+        read_waiting(target.clone());
+    }
     let mut wanted = PAGE_SIZE as usize;
     let mut more_gen = 0u64;
     let mut should_start = true;
@@ -1036,6 +1044,59 @@ fn read_mail_list(target: MailboxTarget) {
         .await;
         apply_first_page_result(target, result, wanted, false, Some(more_gen));
     });
+}
+
+/// Reads every conversation of the inbox `target` waiting on the user from what the engine holds;
+/// the engine looks up the ones its listings haven't reached in the background and says
+/// `conversations` once it has them (MS-548).
+fn read_waiting(target: MailboxTarget) {
+    spawn_app(async move {
+        let mut query = target.to_query(MAX_REFRESH_LIMIT as u32, None, true);
+        query.waiting = true;
+        let Ok(mut listing) = engine::engine().list(query).await else {
+            return;
+        };
+        store().removing.with_untracked(|removing| {
+            if !removing.is_empty() {
+                listing.conversations.retain(|c| !removing.contains(&c.id));
+            }
+        });
+        store().waiting_held.update(|map| {
+            if map.get(&target) != Some(&listing.conversations) {
+                map.insert(target, listing.conversations);
+            }
+        });
+    });
+}
+
+/// The conversations the mail list shows: search results, or the selected mailbox's list, the
+/// Smart Inbox's followed by the conversations waiting on the user that it hasn't loaded
+/// (MS-548); and whether they make a Smart Inbox.
+fn shown_conversations(tracked: bool) -> (Vec<Conversation>, bool) {
+    let s = store();
+    let (search_active, target) = if tracked {
+        (s.search_active.get(), s.mailbox.get())
+    } else {
+        (s.search_active.get_untracked(), s.mailbox.get_untracked())
+    };
+    if search_active {
+        let list = if tracked { s.search_results.get() } else { s.search_results.get_untracked() };
+        return (list, false);
+    }
+    let list = if tracked { s.conversations.get() } else { s.conversations.get_untracked() };
+    if !target.is_inbox() {
+        return (list, false);
+    }
+    let held = |map: &HashMap<MailboxTarget, Vec<Conversation>>| with_held_waiting(list, map.get(&target).map_or(&[], Vec::as_slice));
+    let list = if tracked { s.waiting_held.with(held) } else { s.waiting_held.with_untracked(held) };
+    (list, true)
+}
+
+/// `list` followed by the waiting conversations of `held` it doesn't have.
+pub fn with_held_waiting(mut list: Vec<Conversation>, held: &[Conversation]) -> Vec<Conversation> {
+    let loaded: HashSet<String> = list.iter().map(|c| c.id.clone()).collect();
+    list.extend(held.iter().filter(|c| c.waiting && !loaded.contains(&c.id)).cloned());
+    list
 }
 
 fn fetch_mail_list(target: MailboxTarget) {
@@ -1126,14 +1187,8 @@ pub fn view_row_count(view: PagedView) -> usize {
     let s = store();
     match view {
         PagedView::List => {
-            let target = s.mailbox.get_untracked();
-            let search_active = s.search_active.get_untracked();
-            let list = if search_active {
-                s.search_results.get_untracked()
-            } else {
-                s.conversations.get_untracked()
-            };
-            build_mail_rows_from(&list, !search_active && target.is_inbox()).len()
+            let (list, smart_inbox) = shown_conversations(false);
+            build_mail_rows_from(&list, smart_inbox).len()
         }
         PagedView::Bundle => match s.open_bundle.get_untracked() {
             Some(bundle) => s.conversations.with_untracked(|list| {
@@ -1289,15 +1344,8 @@ pub fn close_bundle() {
 /// Computes the Smart Inbox rows (Waiting on You + Smart Bundles + date-grouped People),
 /// or flat date-grouped rows for other mailboxes / search results.
 pub fn build_mail_rows() -> Vec<MailListRow> {
-    let s = store();
-    let search_active = s.search_active.get();
-    let target = s.mailbox.get();
-    let list = if search_active {
-        s.search_results.get()
-    } else {
-        s.conversations.get()
-    };
-    build_mail_rows_from(&list, !search_active && target.is_inbox())
+    let (list, smart_inbox) = shown_conversations(true);
+    build_mail_rows_from(&list, smart_inbox)
 }
 
 /// Pure row builder for Smart Inbox or flat date-grouped mailbox lists (testable without UI state).
@@ -2012,6 +2060,15 @@ fn mutate_conversation(id: &str, f: impl Fn(&mut Conversation)) {
             }
         });
     }
+    if s.waiting_held
+        .with_untracked(|map| map.values().flatten().any(|c| c.id == id))
+    {
+        s.waiting_held.update(|map| {
+            for c in map.values_mut().flatten().filter(|c| c.id == id) {
+                f(c);
+            }
+        });
+    }
 }
 
 /// Picks the next visible conversation after removing `removed_ids` from `visible_ids`: the first
@@ -2053,14 +2110,8 @@ fn active_visible_conversation_ids() -> Vec<String> {
                 .collect()
         });
     }
-    let search_active = s.search_active.get_untracked();
-    let target = s.mailbox.get_untracked();
-    let list = if search_active {
-        s.search_results.get_untracked()
-    } else {
-        s.conversations.get_untracked()
-    };
-    build_mail_rows_from(&list, !search_active && target.is_inbox())
+    let (list, smart_inbox) = shown_conversations(false);
+    build_mail_rows_from(&list, smart_inbox)
         .into_iter()
         .filter_map(|row| match row {
             MailListRow::Conversation(c) => Some(c.id),
@@ -2118,6 +2169,11 @@ fn remove_conversations_preserving_reader(ids: &[String]) {
         });
         s.search_results
             .update(|list| list.retain(|c| !gone.contains(c.id.as_str())));
+        s.waiting_held.update(|map| {
+            for list in map.values_mut() {
+                list.retain(|c| !gone.contains(c.id.as_str()));
+            }
+        });
         if selected_removed || focused_removed {
             s.focused_id.set(next_id.clone());
         }
@@ -2148,6 +2204,10 @@ pub fn find_conversation(id: &str) -> Option<Conversation> {
         .or_else(|| {
             s.search_results
                 .with_untracked(|list| list.iter().find(|c| c.id == id).cloned())
+        })
+        .or_else(|| {
+            s.waiting_held
+                .with_untracked(|map| map.values().flatten().find(|c| c.id == id).cloned())
         })
         .or_else(|| {
             s.active_thread.with_untracked(|t| {
@@ -3430,6 +3490,33 @@ mod tests {
             Some("cur"),
             "manual click still loads older mail"
         );
+    }
+
+    #[test]
+    fn waiting_on_you_adds_held_waiting_conversations_once() {
+        let loaded = vec![
+            fake_conv("w1", "2026-12-09T12:00:00Z", "Today", Some(Category::People), true),
+            fake_conv("p1", "2026-12-09T10:00:00Z", "Today", Some(Category::People), false),
+        ];
+        // The engine's waiting list repeats a loaded one, and holds one resolved a moment ago.
+        let held = vec![
+            fake_conv("w1", "2026-12-09T12:00:00Z", "Today", Some(Category::People), true),
+            fake_conv("w9", "2026-10-20T09:00:00Z", "October", Some(Category::People), true),
+            fake_conv("r9", "2026-10-19T09:00:00Z", "October", Some(Category::People), false),
+        ];
+        let rows = build_mail_rows_from(&with_held_waiting(loaded, &held), true);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                MailListRow::Conversation(c) => Some(c.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["w1", "w9", "p1"]);
+        assert!(matches!(
+            &rows[0],
+            MailListRow::SectionHeader { waiting: true, count: 2, .. }
+        ));
     }
 
     #[test]

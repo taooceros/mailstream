@@ -664,6 +664,17 @@ impl Tagging {
         self.lookup(conversation, true)
     }
 
+    /// The keys (`key`) whose own tag waits on the user now, while tagging is on: every
+    /// conversation "Waiting on you" lists, loaded or not (MS-548).
+    pub fn waiting_keys(&self) -> HashSet<String> {
+        let state = self.state();
+        if !state.enabled {
+            return HashSet::new();
+        }
+        let now = now();
+        state.tags.iter().filter(|(_, tag)| tag.is_waiting(now)).map(|(key, _)| key.clone()).collect()
+    }
+
     fn lookup(&self, conversation: &Conversation, stand_in: bool) -> Option<ConversationTag> {
         let state = self.state();
         if !state.enabled {

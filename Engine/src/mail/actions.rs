@@ -535,7 +535,9 @@ impl Mail {
             ids.entry(reference.key()).or_default().insert(reference.id.as_str());
         }
         let mut state = self.state();
+        let mut held = false;
         for (key, ids) in ids {
+            held |= state.waiting.update(&key, &ids, &change);
             let Some(listing) = state.listings.get_mut(&key) else { continue };
             for envelope in listing.envelopes.iter_mut().filter(|envelope| ids.contains(envelope.id.as_str())) {
                 let mut changed = (**envelope).clone();
@@ -543,6 +545,9 @@ impl Mail {
                 *envelope = Arc::new(changed);
             }
             self.cache.save_listing(CachedListing { envelopes: listing.envelopes.clone(), next: listing.next.clone() }, &key);
+        }
+        if held {
+            self.save_waiting(&state);
         }
         for known in state.known.values_mut() {
             if known.conversation.messages.iter().any(|message| refs.contains(&message.message_ref())) {
@@ -558,28 +563,43 @@ impl Mail {
         let unseen: Vec<MailMessage> = targets.iter().filter(|message| !message.envelope.is_seen()).cloned().collect();
         self.adjust_unread(&unseen, -1);
         let mut state = self.state();
+        let mut held = false;
         for (key, ids) in by_mailbox(targets) {
+            held |= state.waiting.remove(&key, &ids);
             let Some(listing) = state.listings.get_mut(&key) else { continue };
             listing.envelopes.retain(|envelope| !ids.contains(&envelope.id));
             self.cache.save_listing(CachedListing { envelopes: listing.envelopes.clone(), next: listing.next.clone() }, &key);
+        }
+        if held {
+            self.save_waiting(&state);
         }
         drop(state);
         self.events.emit_soon("conversations");
     }
 
     /// Puts messages `remove_envelopes` dropped back in their listings, where their dates place
-    /// them, and their unread ones back in their mailboxes' counts (undo).
+    /// them, and their unread ones back in their mailboxes' counts (undo). Mail older than all a
+    /// listing has loaded while it has more goes back to the held waiting mail instead
+    /// (`waiting`), so the listing pages on from where it was.
     pub(super) fn insert_envelopes(&self, messages: &[MailMessage]) {
         let unseen: Vec<MailMessage> = messages.iter().filter(|message| !message.envelope.is_seen()).cloned().collect();
         self.adjust_unread(&unseen, 1);
         let mut state = self.state();
+        let mut held = false;
         for (key, _) in by_mailbox(messages) {
-            let Some(listing) = state.listings.get_mut(&key) else { continue };
+            let s = &mut *state;
+            let Some(listing) = s.listings.get_mut(&key) else { continue };
+            let oldest = listing.envelopes.iter().filter_map(|envelope| envelope.date).reduce(f64::min);
             for message in messages.iter().filter(|message| *message.key == key && !pending::is_local(message.id())) {
                 if listing.envelopes.iter().any(|envelope| envelope.id == message.id()) {
                     continue;
                 }
                 let date = message.envelope.date.unwrap_or(DISTANT_PAST);
+                if listing.next.is_some() && oldest.is_some_and(|oldest| date < oldest) {
+                    s.waiting.insert(&key, message.envelope.clone());
+                    held = true;
+                    continue;
+                }
                 let at = listing
                     .envelopes
                     .iter()
@@ -588,6 +608,9 @@ impl Mail {
                 listing.envelopes.insert(at, message.envelope.clone());
             }
             self.cache.save_listing(CachedListing { envelopes: listing.envelopes.clone(), next: listing.next.clone() }, &key);
+        }
+        if held {
+            self.save_waiting(&state);
         }
         drop(state);
         self.events.emit_soon("conversations");

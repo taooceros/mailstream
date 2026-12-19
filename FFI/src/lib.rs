@@ -94,6 +94,9 @@ pub struct ListQuery {
     pub starred: bool,
     #[uniffi(default = None)]
     pub category: Option<String>,
+    /// Only conversations waiting on the user. Over inboxes: every one still in them, however
+    /// far their listings have loaded; the engine looks up the rest at the provider and keeps
+    /// them (MS-548), and says `conversations` once they change.
     #[uniffi(default = false)]
     pub waiting: bool,
     /// 1 to 100.

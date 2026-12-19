@@ -111,6 +111,7 @@ fn tag_targets(ids: &[String]) -> Vec<Conversation> {
     // Subscribe to conversation & thread updates so the editor reflects optimistic edits live.
     let list = s.conversations.get();
     let search = s.search_results.get();
+    let held = s.waiting_held.get();
     let thread = s.active_thread.get();
 
     ids.iter()
@@ -118,6 +119,7 @@ fn tag_targets(ids: &[String]) -> Vec<Conversation> {
             list.iter()
                 .find(|c| c.id == *id)
                 .or_else(|| search.iter().find(|c| c.id == *id))
+                .or_else(|| held.values().flatten().find(|c| c.id == *id))
                 .cloned()
                 .or_else(|| {
                     thread

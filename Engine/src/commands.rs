@@ -369,7 +369,11 @@ pub const COMMANDS: &[Spec] = &[
             Argument::new("unread", Kind::Bool, "Only unread conversations."),
             Argument::new("starred", Kind::Bool, "Only starred conversations."),
             Argument::new("category", CATEGORIES, "Only this AI category."),
-            Argument::new("waiting", Kind::Bool, "Only conversations waiting on your reply or action."),
+            Argument::new(
+                "waiting",
+                Kind::Bool,
+                "Only conversations waiting on your reply or action. Over inboxes: every one still in them, however far their listings have loaded, looking up the rest at the provider (cached in mail.db).",
+            ),
             LIMIT,
             Argument::new(
                 "cursor",

@@ -539,6 +539,18 @@ impl MailCache {
         self.write(value, Table::State, "startedThreads".into());
     }
 
+    // MARK: Waiting mail past the listings
+
+    /// Inbox mail waiting on the user that the listings haven't reached, and when each waiting
+    /// tag was last looked up (`mail::waiting`, MS-548).
+    pub async fn load_waiting_mail<T: DeserializeOwned>(&self) -> Option<T> {
+        self.read(Table::State, "waitingMail").await
+    }
+
+    pub fn save_waiting_mail<T: Serialize>(&self, value: &T) {
+        self.write(value, Table::State, "waitingMail".into());
+    }
+
     // MARK: Tags
 
     pub async fn load_tags(&self) -> HashMap<String, ConversationTag> {

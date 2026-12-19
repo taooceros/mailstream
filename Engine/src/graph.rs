@@ -26,6 +26,8 @@ const IMMUTABLE_IDS: &str = "IdType=\"ImmutableId\"";
 const HTML_BODY: &str = "outlook.body-content-type=\"html\"";
 const ENVELOPE_FIELDS: &str = "id,conversationId,internetMessageId,subject,from,toRecipients,receivedDateTime,isRead,flag,isDraft,\
      hasAttachments,categories,inferenceClassification";
+/// Message-IDs looked up in one `internetMessageId` filter (`Graph::latest_in`).
+const MESSAGE_ID_CHUNK: usize = 10;
 const FOLDER_FIELDS: &str = "id,displayName,parentFolderId,childFolderCount,unreadItemCount,totalItemCount";
 const ROLE_FOLDERS: [(&str, MailboxRole); 6] = [
     ("inbox", MailboxRole::Inbox),
@@ -417,6 +419,98 @@ impl Graph {
             b.envelope.date.unwrap_or(DISTANT_PAST).total_cmp(&a.envelope.date.unwrap_or(DISTANT_PAST))
         });
         Ok(hits)
+    }
+
+    /// `Backend::latest_in`: one `internetMessageId` filter of `mailbox` per
+    /// [`MESSAGE_ID_CHUNK`] ids, then one `$batch` sub-request per conversation found.
+    pub async fn latest_in(
+        &self,
+        mailbox: &str,
+        message_ids: &[String],
+        skip: &[String],
+        priority: Priority,
+    ) -> Result<Vec<Envelope>, ApiError> {
+        #[derive(Deserialize)]
+        struct Dated {
+            id: String,
+            #[serde(rename = "receivedDateTime")]
+            received_date_time: Option<String>,
+            #[serde(rename = "isDraft")]
+            is_draft: Option<bool>,
+            #[serde(rename = "parentFolderId")]
+            parent_folder_id: Option<String>,
+        }
+        let path = format!("me/mailFolders/{}/messages", api::percent_encoded(mailbox));
+        let lookups = message_ids.chunks(MESSAGE_ID_CHUNK).map(|chunk| {
+            let filter = chunk
+                .iter()
+                .map(|id| format!("internetMessageId eq '<{}>'", id.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let url = self.url(&path, &[("$filter", &filter), ("$top", "50"), ("$select", ENVELOPE_FIELDS)]);
+            async move { self.decode::<GraphPage<Message>>(url, None, priority).await }
+        });
+        let found: Vec<Envelope> = futures::future::try_join_all(lookups)
+            .await?
+            .into_iter()
+            .flat_map(|page| page.value)
+            .map(envelope)
+            .collect();
+        let mut conversations: Vec<String> = found.iter().filter_map(|envelope| envelope.thread.clone()).collect();
+        conversations.sort();
+        conversations.dedup();
+        if conversations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let send = |pending: Vec<(usize, String)>| async move {
+            let requests: Vec<Value> = pending
+                .iter()
+                .map(|(number, conversation)| {
+                    let filter = format!("conversationId eq '{}'", conversation.replace('\'', "''"));
+                    let query = api::form_encoded([
+                        ("$filter", filter.as_str()),
+                        ("$select", "id,receivedDateTime,isDraft,parentFolderId"),
+                        ("$top", "50"),
+                    ]);
+                    json!({
+                        "id": number.to_string(), "method": "GET", "url": format!("/me/messages?{query}"),
+                        "headers": { "Prefer": IMMUTABLE_IDS },
+                    })
+                })
+                .collect();
+            let payload = serde_json::to_vec(&json!({ "requests": requests })).expect("batch encodes");
+            let request = Request::post(self.url("$batch", &[]), "application/json", payload).header("Prefer", IMMUTABLE_IDS);
+            let answer: Value = self.api.decode_idempotent(request, priority, 0).await?;
+            Ok(api::json_parts(&answer))
+        };
+        // Each conversation's newest message outside `skip`; receivedDateTime is one ISO 8601
+        // format, so its text orders as its time.
+        let mut newest: HashMap<String, String> = HashMap::new();
+        self.api
+            .batch(conversations, 20, "Microsoft Graph", true, priority, send, |conversation, part| {
+                if !(200..300).contains(&part.status) {
+                    return Err(ApiError::from_body(part.status, &part.body));
+                }
+                let page: GraphPage<Dated> =
+                    serde_json::from_slice(&part.body).map_err(|error| ApiError::new(0, format!("Microsoft Graph: {error}")))?;
+                let latest = page
+                    .value
+                    .into_iter()
+                    .filter(|message| {
+                        message.is_draft != Some(true)
+                            && message.parent_folder_id.as_ref().is_none_or(|folder| !skip.contains(folder))
+                    })
+                    .max_by(|a, b| a.received_date_time.cmp(&b.received_date_time));
+                if let Some(latest) = latest {
+                    newest.insert(conversation, latest.id);
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(found
+            .into_iter()
+            .filter(|envelope| envelope.thread.as_ref().and_then(|thread| newest.get(thread)) == Some(&envelope.id))
+            .collect())
     }
 
     /// The conversations among `threads` holding a message in none of the folders `own` (the

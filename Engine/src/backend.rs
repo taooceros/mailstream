@@ -139,6 +139,24 @@ impl Backend {
         }
     }
 
+    /// The messages in `mailbox` whose Message-ID (`Envelope::message_id`) is among
+    /// `message_ids` and that are still the newest of their thread, leaving out mail in the
+    /// mailboxes `skip` (drafts, trash, junk): mail still waiting where it was (MS-548). A few
+    /// requests for all of them: searches by Message-ID in chunks, then one batch for the
+    /// threads of what they found.
+    pub async fn latest_in(
+        &self,
+        mailbox: &str,
+        message_ids: &[String],
+        skip: &[String],
+        priority: Priority,
+    ) -> Result<Vec<Envelope>, ApiError> {
+        match self {
+            Self::Gmail(gmail) => gmail.latest_in(mailbox, message_ids, skip, priority).await,
+            Self::Graph(graph) => graph.latest_in(mailbox, message_ids, skip, priority).await,
+        }
+    }
+
     /// The threads among `threads` (Gmail's threads, Outlook's conversations) holding a message
     /// outside the mailboxes `own` (the user's Sent and Drafts): someone answered them.
     pub async fn answered(&self, threads: &[String], own: &[String]) -> Result<HashSet<String>, ApiError> {
