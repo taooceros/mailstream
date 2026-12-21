@@ -9,20 +9,24 @@
 //! Calendar or Contacts limiting the account leave its mail alone. Gmail refusing a request
 //! because too many of the user's requests ran at once (`Retry::Crowded`) is no sign of spent
 //! quota: that request alone is sent again shortly, and Gmail's sub-requests in flight are
-//! bounded per priority so batches stay under that limit (MS-546). 5xx and dropped
+//! bounded per priority so batches stay under that limit (MS-546). The background share gives
+//! way when the account is crowded (MS-552): it halves on every such refusal and grows back a
+//! part per successful batch, shrinks to `YIELDING_PARTS` while interactive requests wait or
+//! run, and its crowded requests wait longer before going again. 5xx and dropped
 //! connections repeat only requests that may run twice. Every request gives up after `HTTP`'s
 //! 30 s, and one that ran out of time is not sent again: a provider that stops answering costs
 //! each request one wait, and the next refresh asks again (MS-278). Concurrency is bounded per
 //! priority so background prefetch never starves interactive reads, and a request with a `cost`
 //! spends it from the account's budget on every attempt once it holds a permit.
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use regex::Regex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::time::Instant;
 
 use crate::tokens::{TokenError, Tokens};
@@ -416,6 +420,20 @@ fn retry_delay(attempt: u32, retry_after: Option<f64>, body: &[u8]) -> Duration 
         .min(MAX_THROTTLE)
 }
 
+/// How long a request of `priority` refused because too many of the user's requests ran at
+/// once waits before `attempt + 1`: what the provider asks, else interactive requests go again
+/// after 0.5, 1, 2… s as `retry_delay` and background ones step further aside, 2, 4, 8, 16 s
+/// with up to a quarter more at random, so devices sharing the account don't come back together
+/// (MS-552).
+fn crowded_delay(priority: Priority, attempt: u32, retry_after: Option<f64>, body: &[u8]) -> Duration {
+    if priority == Priority::Interactive || retry_after.is_some() || retry_after_in_body(body).is_some() {
+        return retry_delay(attempt, retry_after, body);
+    }
+    let base = 2000u64 << (attempt - 1).min(3);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.subsec_nanos());
+    Duration::from_millis(base + u64::from(nanos) % (base / 4 + 1))
+}
+
 /// A Retry-After header's wait in seconds: a number, or an HTTP date.
 fn retry_after_seconds(value: &str) -> Option<f64> {
     let value = value.trim();
@@ -633,17 +651,133 @@ impl QuotaBudget {
 /// 20-unit `messages.get` a second.
 const GMAIL_PARTS: (u32, u32) = (20, 10);
 
+/// The most background sub-requests in flight while interactive requests of the same account
+/// wait or run (MS-552).
+const YIELDING_PARTS: u32 = 2;
+
+/// How long a crowded background share stays shrunk before it grows again.
+const CROWDED_CALM: Duration = Duration::from_secs(30);
+
+/// Crowded refusals within this of the last halving belong to the same crowd and halve no
+/// further: one batch's refused parts arrive together.
+const CROWDED_SAME: Duration = Duration::from_secs(1);
+
+/// Sub-requests one lane has in flight, against a limit that may move (MS-552): an adaptive
+/// lane (Gmail's background) halves its limit when the account is crowded, keeps it for
+/// `CROWDED_CALM`, then grows it by one per successful batch back to `most`.
+struct Parts {
+    most: u32,
+    adaptive: bool,
+    state: std::sync::Mutex<PartsState>,
+    /// Woken whenever parts are freed or the limit may have grown.
+    changed: Notify,
+}
+
+struct PartsState {
+    in_flight: u32,
+    limit: u32,
+    /// When the limit last halved; it grows again only `CROWDED_CALM` after.
+    halved: Option<Instant>,
+}
+
+/// Parts held by one request, given back when it ends.
+struct PartsPermit<'a> {
+    parts: &'a Parts,
+    taken: u32,
+}
+
+impl Drop for PartsPermit<'_> {
+    fn drop(&mut self) {
+        self.parts.state.lock().unwrap().in_flight -= self.taken;
+        self.parts.changed.notify_waiters();
+    }
+}
+
+impl Parts {
+    fn new(most: u32, adaptive: bool) -> Self {
+        let state = PartsState { in_flight: 0, limit: most, halved: None };
+        Self { most, adaptive, state: std::sync::Mutex::new(state), changed: Notify::new() }
+    }
+
+    /// The most parts in flight now; at most `YIELDING_PARTS` when `yielding`.
+    fn limit(&self, yielding: bool) -> u32 {
+        let limit = self.state.lock().unwrap().limit;
+        if yielding { limit.min(YIELDING_PARTS) } else { limit }
+    }
+
+    /// Takes `parts` (at most the current limit) once they fit under the limit; `yielding`
+    /// says, each time it looks, whether interactive requests wait or run.
+    async fn acquire(&self, parts: u32, yielding: impl Fn() -> bool) -> PartsPermit<'_> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap();
+                let limit = if yielding() { state.limit.min(YIELDING_PARTS) } else { state.limit };
+                let taken = parts.clamp(1, limit);
+                if state.in_flight + taken <= limit {
+                    state.in_flight += taken;
+                    return PartsPermit { parts: self, taken };
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// The account's user had too many requests running: halve the limit, at least 1.
+    fn crowded(&self) {
+        if !self.adaptive {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if state.halved.is_some_and(|halved| now.saturating_duration_since(halved) < CROWDED_SAME) {
+            return;
+        }
+        state.limit = (state.limit / 2).max(1);
+        state.halved = Some(now);
+    }
+
+    /// A batch went through uncrowded: grow the limit by one once the calm period is over.
+    fn succeeded(&self) {
+        if !self.adaptive {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.limit >= self.most || state.halved.is_some_and(|halved| halved.elapsed() < CROWDED_CALM) {
+            return;
+        }
+        state.limit += 1;
+        drop(state);
+        self.changed.notify_waiters();
+    }
+}
+
 /// One priority's share of an account's connections.
 struct Lane {
     requests: Semaphore,
-    /// Sub-requests in flight and their most, for providers that count a batch's parts
-    /// (Gmail); None: a batch counts once.
-    parts: Option<(Semaphore, u32)>,
+    /// Sub-requests in flight, for providers that count a batch's parts (Gmail); None: a batch
+    /// counts once.
+    parts: Option<Parts>,
 }
 
 impl Lane {
-    fn new(requests: usize, parts: Option<u32>) -> Self {
-        Self { requests: Semaphore::new(requests), parts: parts.map(|most| (Semaphore::new(most as usize), most)) }
+    fn new(requests: usize, parts: Option<Parts>) -> Self {
+        Self { requests: Semaphore::new(requests), parts }
+    }
+}
+
+/// Counts an interactive request as waiting or running until dropped.
+struct Busy<'a>(&'a Api);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        if self.0.interactive_busy.fetch_sub(1, Ordering::SeqCst) == 1
+            && let Some(parts) = &self.0.background.parts
+        {
+            parts.changed.notify_waiters();
+        }
     }
 }
 
@@ -655,6 +789,8 @@ pub struct Api {
     budget: Option<QuotaBudget>,
     interactive: Lane,
     background: Lane,
+    /// Interactive requests waiting for a slot or in flight: background parts yield to them.
+    interactive_busy: AtomicUsize,
     /// Who refused, in rate-limit messages, when the URL doesn't name a known API.
     service: &'static str,
 }
@@ -664,7 +800,8 @@ impl Api {
     /// Gmail takes 6 + 3 requests carrying at most `GMAIL_PARTS` sub-requests, with its quota
     /// budget.
     pub fn gmail(account: &str, tokens: Arc<Tokens>) -> Self {
-        let (interactive, background) = (Lane::new(6, Some(GMAIL_PARTS.0)), Lane::new(3, Some(GMAIL_PARTS.1)));
+        let interactive = Lane::new(6, Some(Parts::new(GMAIL_PARTS.0, false)));
+        let background = Lane::new(3, Some(Parts::new(GMAIL_PARTS.1, true)));
         Self::new(account, tokens, Some(QuotaBudget::gmail()), interactive, background, "Gmail")
     }
 
@@ -680,17 +817,38 @@ impl Api {
         background: Lane,
         service: &'static str,
     ) -> Self {
-        Self { account: account.into(), tokens, budget, interactive, background, service }
+        Self { account: account.into(), tokens, budget, interactive, background, service, interactive_busy: AtomicUsize::new(0) }
     }
 
     fn lane(&self, priority: Priority) -> &Lane {
         if priority == Priority::Interactive { &self.interactive } else { &self.background }
     }
 
-    /// The most sub-requests one batch of `priority` should carry: its lane's share of
-    /// sub-requests in flight, capped at `most`.
+    fn yielding(&self, priority: Priority) -> bool {
+        priority == Priority::Background && self.interactive_busy.load(Ordering::SeqCst) > 0
+    }
+
+    /// The most sub-requests one batch of `priority` should carry now: its lane's current
+    /// share of sub-requests in flight, capped at `most`.
     pub fn batch_parts(&self, priority: Priority, most: usize) -> usize {
-        self.lane(priority).parts.as_ref().map_or(most, |(_, parts)| most.min(*parts as usize)).max(1)
+        let lane = self.lane(priority);
+        lane.parts.as_ref().map_or(most, |parts| most.min(parts.limit(self.yielding(priority)) as usize)).max(1)
+    }
+
+    /// Too many of the user's requests ran at once: background work makes room (MS-552).
+    fn crowded(&self) {
+        if let Some(parts) = &self.background.parts {
+            parts.crowded();
+        }
+    }
+
+    /// A request or batch of `priority` went through without being crowded.
+    fn uncrowded(&self, priority: Priority) {
+        if priority == Priority::Background
+            && let Some(parts) = &self.background.parts
+        {
+            parts.succeeded();
+        }
     }
 
     /// A current access token for this account, refreshing if expired.
@@ -771,6 +929,10 @@ impl Api {
     ) -> Result<Response, ApiError> {
         let repeatable = idempotent.unwrap_or(request.method != reqwest::Method::POST);
         let lane = self.lane(priority);
+        let _busy = (priority == Priority::Interactive).then(|| {
+            self.interactive_busy.fetch_add(1, Ordering::SeqCst);
+            Busy(self)
+        });
         let patience = patience(priority);
         let mut refreshed = false;
         let mut attempt = 0u32;
@@ -791,9 +953,7 @@ impl Api {
             let transport = {
                 let cancelled = |_| ApiError::new(0, "The request was cancelled.");
                 let _parts = match &lane.parts {
-                    Some((semaphore, most)) => {
-                        Some(semaphore.acquire_many((parts as u32).clamp(1, *most)).await.map_err(cancelled)?)
-                    }
+                    Some(lane_parts) => Some(lane_parts.acquire(parts as u32, || self.yielding(priority)).await),
                     None => None,
                 };
                 let _permit = lane.requests.acquire().await.map_err(cancelled)?;
@@ -828,7 +988,13 @@ impl Api {
                 Err(_) => return Err(ApiError::new(0, "The request timed out.")),
             };
             match status {
-                200..=299 => return Ok(Response { status, content_type, body }),
+                200..=299 => {
+                    // A batch's own parts may still be crowded: `batch` judges those.
+                    if parts <= 1 {
+                        self.uncrowded(priority);
+                    }
+                    return Ok(Response { status, content_type, body });
+                }
                 401 if !refreshed => {
                     refreshed = true;
                     self.tokens.reject(&token, &self.account);
@@ -852,7 +1018,8 @@ impl Api {
                     // Too many of the user's requests ran at once: this one alone waits and
                     // goes again; the quota is fine, so other requests carry on (MS-546).
                     Some(Retry::Crowded) => {
-                        let delay = retry_delay(attempt, retry_after, &body);
+                        self.crowded();
+                        let delay = crowded_delay(priority, attempt, retry_after, &body);
                         if attempt >= RATE_LIMIT_ATTEMPTS || throttled + delay > patience {
                             return Err(ApiError::rate_limited(service_for(&request.url, self.service), delay));
                         }
@@ -876,7 +1043,10 @@ impl Api {
     /// (`retry_delay`), until none are left; server errors too when the sub-requests are
     /// `repeatable`. Only quota refusals pause the account's budget, for the longest wait they
     /// ask: sub-requests refused because too many ran at once, unanswered or failed leave the
-    /// account's other requests alone (MS-546). A chunk whose waits would outlast the
+    /// account's other requests alone (MS-546); those refused because too many ran at once
+    /// make the account's background work give way (MS-552), and a background chunk carries
+    /// at most the background lane's current share (`batch_parts`), `size` at most. A chunk
+    /// whose waits would outlast the
     /// `priority`'s patience fails with [`ApiError::rate_limited`]. `answered` takes every other
     /// answer, the successful ones included; its error fails the whole batch.
     #[allow(clippy::too_many_arguments, reason = "each is one aspect of the batch")]
@@ -896,21 +1066,29 @@ impl Api {
         Fut: Future<Output = Result<Vec<Part>, ApiError>>,
     {
         let patience = patience(priority);
-        for chunk in items.chunks(size) {
-            let mut pending: Vec<(usize, Item)> = chunk.iter().cloned().enumerate().map(|(index, item)| (index + 1, item)).collect();
+        let mut items = items.into_iter().peekable();
+        while items.peek().is_some() {
+            let size = self.batch_parts(priority, size.max(1));
+            let mut pending: Vec<(usize, Item)> = items.by_ref().take(size).enumerate().map(|(index, item)| (index + 1, item)).collect();
             let mut attempt = 0;
             let mut throttled = Duration::ZERO;
             while !pending.is_empty() {
                 attempt += 1;
                 let mut delay: Option<Duration> = None;
                 let mut quota: Option<Duration> = None;
+                let mut crowded = false;
                 for part in send(pending.clone()).await? {
                     let Some(index) = pending.iter().position(|(number, _)| *number == part.number) else { continue };
                     let reason = retry(part.status, &part.body);
                     if matches!(reason, Some(Retry::Throttled | Retry::Crowded))
                         || (reason == Some(Retry::ServerError) && repeatable)
                     {
-                        let wait = retry_delay(attempt, part.retry_after, &part.body);
+                        let wait = if reason == Some(Retry::Crowded) {
+                            crowded = true;
+                            crowded_delay(priority, attempt, part.retry_after, &part.body)
+                        } else {
+                            retry_delay(attempt, part.retry_after, &part.body)
+                        };
                         delay = Some(delay.map_or(wait, |longest| longest.max(wait)));
                         if reason == Some(Retry::Throttled) {
                             quota = Some(quota.map_or(wait, |longest| longest.max(wait)));
@@ -919,6 +1097,11 @@ impl Api {
                     }
                     let (_, item) = pending.remove(index);
                     answered(item, part)?;
+                }
+                if crowded {
+                    self.crowded();
+                } else {
+                    self.uncrowded(priority);
                 }
                 if pending.is_empty() {
                     break;
@@ -1572,6 +1755,137 @@ mod tests {
         // ...while requests outside Gmail's quota still go through.
         api.send(Request::get(url("/calendar")), Priority::Interactive, None, 0).await.unwrap();
         assert_eq!(chat_task.await.unwrap().unwrap().status, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MS-552: the background share halves when the account is crowded (once per crowd), stays
+    /// there for `CROWDED_CALM`, then grows a part per uncrowded batch back to its most; while
+    /// interactive requests wait or run it is at most `YIELDING_PARTS`.
+    #[tokio::test(start_paused = true)]
+    async fn background_share_halves_when_crowded_and_grows_back() {
+        let parts = Parts::new(10, true);
+        parts.crowded();
+        parts.crowded();
+        assert_eq!(parts.limit(false), 5, "one crowd halves once");
+        tokio::time::advance(CROWDED_SAME).await;
+        parts.crowded();
+        assert_eq!(parts.limit(false), 2);
+        parts.succeeded();
+        assert_eq!(parts.limit(false), 2, "no growth while calm");
+        tokio::time::advance(CROWDED_CALM).await;
+        for _ in 0..20 {
+            parts.succeeded();
+        }
+        assert_eq!((parts.limit(false), parts.limit(true)), (10, YIELDING_PARTS));
+        // A request larger than the limit takes the whole limit, and the next waits for it.
+        let held = parts.acquire(30, || true).await;
+        assert_eq!(held.taken, YIELDING_PARTS);
+        let next = tokio::time::timeout(Duration::from_secs(1), parts.acquire(1, || true));
+        assert!(next.await.is_err(), "the yielding share is full");
+        drop(held);
+        assert_eq!(parts.acquire(1, || true).await.taken, 1);
+        let fixed = Parts::new(20, false);
+        fixed.crowded();
+        assert_eq!(fixed.limit(false), 20, "the interactive share never shrinks");
+    }
+
+    /// MS-552: two devices on one Gmail account run background batches against a server that
+    /// refuses sub-requests past the user's concurrent limit. An interactive request still gets
+    /// through within a few seconds, and every background item is eventually answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crowded_account_lets_interactive_requests_through_and_finishes_background_work() {
+        use crate::oauth::{OAuth, OAuthClient, OAuthConfig, Provider};
+        use crate::testkit::{FakeServer, Reply};
+        use crate::tokens::SignedIn;
+
+        const USER_LIMIT: usize = 8;
+        const LATENCY: Duration = Duration::from_millis(150);
+        // When each part the server accepted ends: the user's sub-requests in flight are those
+        // not yet ended, whichever device sent them.
+        let running: Arc<std::sync::Mutex<Vec<std::time::Instant>>> = Default::default();
+        let admit = {
+            let running = running.clone();
+            move || {
+                let now = std::time::Instant::now();
+                let mut running = running.lock().unwrap();
+                running.retain(|end| *end > now);
+                let admitted = running.len() < USER_LIMIT;
+                if admitted {
+                    running.push(now + LATENCY);
+                }
+                admitted
+            }
+        };
+        let crowded = serde_json::json!({ "error": { "code": 429, "message": "Too many concurrent requests for user.", "errors": [{ "reason": "rateLimitExceeded" }], "status": "RESOURCE_EXHAUSTED" } });
+        let server = FakeServer::start(move |request| {
+            if request.path == "/first" {
+                return if admit() { Reply::json(serde_json::json!({ "ok": true })) } else { Reply::status(429, crowded.clone()) }
+                    .after(LATENCY);
+            }
+            let numbers: Vec<u64> = serde_json::from_slice(&request.body).unwrap();
+            let responses: Vec<_> = numbers
+                .iter()
+                .map(|number| {
+                    let id = number.to_string();
+                    if admit() {
+                        serde_json::json!({ "id": id, "status": 200, "body": {} })
+                    } else {
+                        serde_json::json!({ "id": id, "status": 429, "body": crowded })
+                    }
+                })
+                .collect();
+            Reply::json(serde_json::json!({ "responses": responses })).after(LATENCY)
+        });
+
+        let name = format!("mailstream-api-crowd-{}-{}", std::process::id(), crate::testkit::unique());
+        let dir = std::env::temp_dir().join(&name);
+        let device = |index: usize| {
+            let keychain = crate::keychain::Keychain::new(format!("dev.mailstream.test.{name}.{index}"), dir.join(index.to_string()));
+            let oauth = Arc::new(OAuth::new(OAuthConfig::default()));
+            let tokens = Arc::new(Tokens::new(keychain, oauth, crate::BuiltInClients::new(), std::collections::HashMap::new()));
+            let signed_in = SignedIn { provider: Provider::Google, scopes: vec![] };
+            tokens.install("me@gmail.com", signed_in, &OAuthClient { id: "c".into(), secret: None }, "rt", "at", 3600).unwrap();
+            Arc::new(Api::gmail("me@gmail.com", tokens))
+        };
+        let devices = [device(0), device(1)];
+
+        let mut background = Vec::new();
+        for api in &devices {
+            for task in 0..3 {
+                let (api, url) = (api.clone(), format!("{}/batch", server.base));
+                background.push(tokio::spawn(async move {
+                    let items: Vec<usize> = (0..20).map(|item| task * 100 + item).collect();
+                    let send = |pending: Vec<(usize, usize)>| {
+                        let (api, url) = (&api, &url);
+                        async move {
+                            let numbers: Vec<usize> = pending.iter().map(|(number, _)| *number).collect();
+                            let request = Request::post(url.clone(), "application/json", serde_json::to_vec(&numbers).unwrap());
+                            let response = api.send_parts(request, Priority::Background, Some(true), 0, pending.len()).await?;
+                            Ok(json_parts(&serde_json::from_slice(&response.body).unwrap()))
+                        }
+                    };
+                    let mut answered = Vec::new();
+                    api.batch(items, 10, "Gmail", true, Priority::Background, send, |item, _| {
+                        answered.push(item);
+                        Ok(())
+                    })
+                    .await
+                    .map(|()| answered.len())
+                }));
+            }
+        }
+
+        // Let the crowd build, then ask for the first page.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let start = std::time::Instant::now();
+        let first = devices[0].send(Request::get(format!("{}/first", server.base)), Priority::Interactive, None, 0).await;
+        let elapsed = start.elapsed();
+        assert_eq!(first.unwrap().status, 200);
+        assert!(elapsed < Duration::from_secs(4), "the interactive request took {elapsed:?}");
+
+        for task in background {
+            assert_eq!(task.await.unwrap().unwrap(), 20, "every background item answered");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

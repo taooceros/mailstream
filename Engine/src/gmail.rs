@@ -1997,16 +1997,17 @@ mod tests {
         let gmail = gmail_for(&config, None, "crowded");
         let ids = |prefix: &str| (0..30).map(|n| format!("{prefix}{n}")).collect::<Vec<String>>();
 
-        // Background: ten parts a batch; the five refused go again by themselves.
+        // Background: ten parts a batch; the five refused go again by themselves, and the
+        // crowded account halves the background share for the batches after (MS-552).
         let found: HashMap<String, Value> =
             batch_get(&gmail.api, &gmail.endpoints, "messages", &ids("b"), "format=metadata", 20, Priority::Background).await.unwrap();
         assert_eq!(found.len(), 30);
-        assert_eq!(*sizes.lock().unwrap(), [10, 5, 10, 10]);
+        assert_eq!(*sizes.lock().unwrap(), [10, 5, 5, 5, 5, 5]);
         // Interactive: twenty.
         let found: HashMap<String, Value> =
             batch_get(&gmail.api, &gmail.endpoints, "messages", &ids("i"), "format=metadata", 20, Priority::Interactive).await.unwrap();
         assert_eq!(found.len(), 30);
-        assert_eq!(sizes.lock().unwrap()[4..], [20, 10]);
+        assert_eq!(sizes.lock().unwrap()[6..], [20, 10]);
 
         // A background lookup Gmail keeps refusing holds "c1" and "c2"; an interactive one
         // fetches them itself instead of waiting out the background one's retries.
