@@ -133,6 +133,17 @@ impl Drop for ConnectingGuard {
     }
 }
 
+/// What a refresh pass of one account fetches (MS-550).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshScope {
+    /// The default list's first pages (and a viewed mailbox's) and the counts.
+    Full,
+    /// The same first pages without the counts: the settle pass after a change.
+    Lists,
+    /// Only the inbox's first page: a background wake looking for new mail to notify.
+    Inbox,
+}
+
 /// RAII guard ensuring `state.immediate_running` / `immediate_queued` are always cleared even if
 /// an IMAP IDLE immediate-refresh task panics or is cancelled (MS-521).
 struct ImmediateGuard {
@@ -222,6 +233,9 @@ struct State {
     immediate_queued: HashSet<String>,
     /// Push passes started per account; only an account's latest one looks again (`PUSH_SETTLE`).
     push_passes: HashMap<String, u64>,
+    /// When each account's latest immediate (`IMAP IDLE`) pass finished: a push notification
+    /// within `PUSH_SETTLE` of it only schedules the settle pass (MS-550).
+    immediate_done: HashMap<String, tokio::time::Instant>,
     /// Dedicated Gmail `INBOX` `IMAP IDLE` watcher task per Google account (MS-507).
     idle_tasks: HashMap<String, tokio::task::AbortHandle>,
     /// Mailboxes of the latest non-search `mail.list` call, refreshed alongside `default_keys` on
@@ -452,7 +466,8 @@ impl Mail {
     /// FCM wake pass).
     pub async fn refresh_accounts_now(self: &Arc<Self>, accounts: &[String]) {
         for account in accounts {
-            if !self.refresh_account_now(account).await {
+            // The wake only needs to know whether the inbox has new mail (MS-550).
+            if !self.refresh_account_pass(account, RefreshScope::Inbox).await {
                 // Account not loaded from cache yet: connect it first.
                 let none = HashSet::new();
                 self.clone().connect_account(account.clone(), &none).await;
@@ -1187,20 +1202,24 @@ impl Mail {
                 () = tokio::time::sleep(PUSH_GATHER) => {}
                 () = wake.notified() => {}
             }
-            let pass = {
+            let (pass, covered) = {
                 let mut state = mail.state();
                 state.refresh_waiters.remove(&account);
+                // An `IMAP IDLE` pass running or just done saw this change already: only the
+                // settle pass is left to take (MS-550).
+                let covered = state.immediate_running.contains(&account)
+                    || state.immediate_done.get(&account).is_some_and(|done| done.elapsed() < PUSH_SETTLE);
                 let passes = state.push_passes.entry(account.clone()).or_default();
                 *passes += 1;
-                *passes
+                (*passes, covered)
             };
-            if !mail.refresh_account_now(&account).await {
+            if !covered && !mail.refresh_account_now(&account).await {
                 return;
             }
             tokio::time::sleep(PUSH_SETTLE).await;
             // A later notification's pass looks again after itself.
             if mail.state().push_passes.get(&account) == Some(&pass) {
-                mail.refresh_account_now(&account).await;
+                mail.refresh_account_pass(&account, RefreshScope::Lists).await;
             }
         });
     }
@@ -1239,6 +1258,7 @@ impl Mail {
                     if ok && state.immediate_queued.remove(&account) {
                         true
                     } else {
+                        state.immediate_done.insert(account.clone(), tokio::time::Instant::now());
                         state.immediate_running.remove(&account);
                         state.immediate_queued.remove(&account);
                         guard.active = false;
@@ -1254,7 +1274,7 @@ impl Mail {
             }
             tokio::time::sleep(PUSH_SETTLE).await;
             if mail.state().push_passes.get(&account) == Some(&last_pass) {
-                mail.refresh_account_now(&account).await;
+                mail.refresh_account_pass(&account, RefreshScope::Lists).await;
             }
         });
     }
@@ -1376,23 +1396,34 @@ impl Mail {
     /// `account`'s mailboxes in the default list (plus any non-default mailbox currently viewed)
     /// and its counts, fetched now; false when the account is gone.
     async fn refresh_account_now(self: &Arc<Self>, account: &str) -> bool {
+        self.refresh_account_pass(account, RefreshScope::Full).await
+    }
+
+    /// `account`'s first pages and counts as far as `scope` asks; false when the account is gone.
+    async fn refresh_account_pass(self: &Arc<Self>, account: &str, scope: RefreshScope) -> bool {
         let keys: Vec<MailboxKey> = {
             let state = self.state();
             if !state.accounts.iter().any(|known| known.name == account) {
                 return false;
             }
-            let mut keys: Vec<MailboxKey> =
-                Self::default_keys(&state).into_iter().filter(|key| key.account == account).collect();
-            for key in &state.active_keys {
-                if key.account == account && !keys.contains(key) {
-                    keys.push(key.clone());
+            if scope == RefreshScope::Inbox {
+                Self::mailbox_with_role(&state, account, MailboxRole::Inbox).map(Mailbox::key).into_iter().collect()
+            } else {
+                let mut keys: Vec<MailboxKey> =
+                    Self::default_keys(&state).into_iter().filter(|key| key.account == account).collect();
+                for key in &state.active_keys {
+                    if key.account == account && !keys.contains(key) {
+                        keys.push(key.clone());
+                    }
                 }
+                keys
             }
-            keys
         };
         self.fetch_first_pages(&keys, true).await;
-        // After the pages, whose history pull tells Gmail which labels' counts changed.
-        self.refresh_account_counts(account.to_string(), false);
+        if scope == RefreshScope::Full {
+            // After the pages, whose history pull tells Gmail which labels' counts changed.
+            self.refresh_account_counts(account.to_string(), false);
+        }
         true
     }
 
@@ -3069,6 +3100,118 @@ mod tests {
         assert!(!state.immediate_running.contains("uw@example.edu"));
         assert!(!state.immediate_queued.contains("uw@example.edu"));
         drop(state);
+        drop(mail);
+        drop(engine);
+        cleanup(&config);
+    }
+
+    /// An `IMAP IDLE` wake followed by the push notification of the same change is one full pass
+    /// (lists, one history pull, counts) and one settle pass that only lists; a background wake
+    /// lists only the inbox (MS-550).
+    #[test]
+    fn idle_and_push_for_one_change_refresh_once_and_settle_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::testkit::{FakeServer, Reply, cleanup, engine_for, token_reply, wait_until};
+
+        #[derive(Default)]
+        struct Asked {
+            inbox: AtomicUsize,
+            sent: AtomicUsize,
+            history: AtomicUsize,
+            counts: AtomicUsize,
+        }
+        let asked = Arc::new(Asked::default());
+        let server = {
+            let (asked, tokens) = (asked.clone(), AtomicUsize::new(0));
+            FakeServer::start(move |request| match request.path.as_str() {
+                "/token" => token_reply(&tokens),
+                "/gmail/v1/users/me/profile" => Reply::json(json!({ "emailAddress": "me@gmail.com", "historyId": "100" })),
+                "/gmail/v1/users/me/settings/sendAs" => Reply::json(json!({ "sendAs": [] })),
+                "/gmail/v1/users/me/labels" => Reply::json(json!({ "labels": [
+                    { "id": "INBOX", "name": "INBOX", "type": "system" },
+                    { "id": "SENT", "name": "SENT", "type": "system" },
+                ]})),
+                "/gmail/v1/users/me/messages" => {
+                    // One inbox message, whose fetch sets the history baseline pulls start from.
+                    match request.param("labelIds") {
+                        Some("INBOX") => {
+                            asked.inbox.fetch_add(1, Ordering::SeqCst);
+                            Reply::json(json!({ "messages": [{ "id": "m1" }], "resultSizeEstimate": 1 }))
+                        }
+                        Some("SENT") => {
+                            asked.sent.fetch_add(1, Ordering::SeqCst);
+                            Reply::json(json!({ "messages": [], "resultSizeEstimate": 0 }))
+                        }
+                        _ => Reply::json(json!({ "messages": [], "resultSizeEstimate": 0 })),
+                    }
+                }
+                // Every pull adds inbox mail, so every count that follows one reads Inbox.
+                "/gmail/v1/users/me/history" => {
+                    asked.history.fetch_add(1, Ordering::SeqCst);
+                    Reply::json(json!({
+                        "historyId": "101",
+                        "history": [{ "messagesAdded": [{ "message": { "labelIds": ["INBOX"] } }] }],
+                    }))
+                }
+                "/batch/gmail/v1" => {
+                    let mut answer = String::new();
+                    let mut number = 0;
+                    for line in request.text().lines() {
+                        if let Some(rest) = line.strip_prefix("Content-ID: <m") {
+                            number = rest.trim_end_matches('>').parse::<usize>().unwrap();
+                        }
+                        let Some(target) = line.strip_prefix("GET ") else { continue };
+                        let body = if target.contains("/labels/") {
+                            asked.counts.fetch_add(1, Ordering::SeqCst);
+                            json!({ "messagesTotal": 4, "messagesUnread": 2 })
+                        } else {
+                            json!({
+                                "id": "m1", "threadId": "t1", "labelIds": ["INBOX"],
+                                "internalDate": "1790000000000", "sizeEstimate": 100,
+                                "payload": { "mimeType": "text/plain", "headers": [
+                                    { "name": "From", "value": "Ann <ann@x.com>" },
+                                    { "name": "Subject", "value": "Hello" },
+                                ]},
+                            })
+                        };
+                        answer.push_str(&format!(
+                            "--resp\r\nContent-Type: application/http\r\nContent-ID: <response-m{number}>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}\r\n"
+                        ));
+                    }
+                    answer.push_str("--resp--\r\n");
+                    Reply::bytes(200, answer.into_bytes()).header("Content-Type", "multipart/mixed; boundary=resp")
+                }
+                _ => Reply::status(404, json!({})),
+            })
+        };
+        let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
+        let mail = engine.core.mail.clone();
+        wait_until("connected and counted", || {
+            let state = mail.state();
+            state.connected && state.passes == 0 && state.counting.is_empty()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let take = || {
+            [&asked.inbox, &asked.sent, &asked.history, &asked.counts].map(|counter| counter.swap(0, Ordering::SeqCst))
+        };
+        take();
+
+        {
+            let _runtime = engine.runtime.enter();
+            mail.refresh_account_immediately("me@gmail.com");
+            mail.refresh_account("me@gmail.com");
+        }
+        // Past the push's gather and settle (0.5 s + 2 s) and the count after the full pass.
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+        // [inbox lists, sent lists, history pulls, label counts]
+        assert_eq!(take(), [2, 2, 2, 1], "one full pass and one list-only settle pass");
+
+        let accounts = vec!["me@gmail.com".to_string()];
+        let waking = mail.clone();
+        engine.runtime.block_on(async move { waking.refresh_accounts_now(&accounts).await });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(take(), [1, 0, 1, 0], "a background wake lists only the inbox");
+
         drop(mail);
         drop(engine);
         cleanup(&config);

@@ -767,6 +767,10 @@ type Pull = Shared<BoxFuture<'static, Result<(), ApiError>>>;
 /// refreshes of the account.
 const CACHE_OP_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long a history pull waits before asking, so the listings of one refresh pass (inbox and
+/// sent start together) share it rather than each pulling (MS-550).
+const PULL_GATHER: Duration = Duration::from_millis(20);
+
 #[derive(Default)]
 struct CacheState {
     loaded: bool,
@@ -785,6 +789,8 @@ struct CacheState {
     /// Callers that asked for a history pull; the running pull answers those up to `covers`.
     tickets: u64,
     running: Option<(u64, Pull)>,
+    /// The running pull has not asked yet (`PULL_GATHER`): callers arriving now join it.
+    gathering: bool,
     /// Label ids whose counts history pulls changed since the counts last took them (nil: not
     /// known, so every count is read again; MS-549).
     changed_labels: Option<HashSet<String>>,
@@ -958,7 +964,7 @@ impl EnvelopeCache {
     }
 
     /// Applies every label change and deletion since the last pull. A pull already running
-    /// answers callers that arrived before it started; later ones get a pull of their own.
+    /// answers callers that arrived before it asked; later ones get a pull of their own.
     async fn synchronize(self: Arc<Self>, priority: Priority) -> Result<(), ApiError> {
         let pull = {
             let mut state = self.state.lock().await;
@@ -967,6 +973,11 @@ impl EnvelopeCache {
             let ticket = state.tickets;
             loop {
                 let Some((covers, running)) = state.running.clone() else { break };
+                if state.gathering {
+                    state.running = Some((ticket, running.clone()));
+                    drop(state);
+                    return running.await;
+                }
                 drop(state);
                 if covers >= ticket {
                     return running.await;
@@ -979,6 +990,8 @@ impl EnvelopeCache {
             }
             let cache = self.clone();
             let task = tokio::spawn(async move {
+                tokio::time::sleep(PULL_GATHER).await;
+                cache.state.lock().await.gathering = false;
                 let inner = cache.clone();
                 let work = tokio::spawn(async move {
                     tokio::time::timeout(CACHE_OP_TIMEOUT, inner.pull_pages(priority))
@@ -998,6 +1011,7 @@ impl EnvelopeCache {
             .boxed()
             .shared();
             state.running = Some((state.tickets, pull.clone()));
+            state.gathering = true;
             pull
         };
         pull.await
@@ -2066,8 +2080,8 @@ mod tests {
         .await;
         assert!(cancelled.is_err(), "first caller should time out before the 80ms server reply");
 
-        // Wait for the detached pull task to finish and clear `state.running`.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait for the detached pull task (`PULL_GATHER`, then the 80 ms reply) to clear `state.running`.
+        tokio::time::sleep(Duration::from_millis(250)).await;
         assert!(
             gmail.cache.state.lock().await.running.is_none(),
             "state.running must be cleared even when the initiating caller was dropped"
@@ -2077,6 +2091,53 @@ mod tests {
         gmail.cache.clone().synchronize(Priority::Interactive).await.unwrap();
         assert_eq!(gmail.cache.state.lock().await.history_id, Some(102));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        cleanup(&config);
+    }
+
+    /// Listings that start together (one refresh pass's inbox and sent) share one history pull;
+    /// one asking after that pull went out gets its own (MS-550).
+    #[tokio::test]
+    async fn listings_started_together_share_one_history_pull() {
+        use std::sync::atomic::AtomicUsize;
+        use serde_json::json;
+        use crate::testkit::{FakeServer, Reply, cleanup, mail_account, server_config, sign_in_all, token_reply};
+
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (pulls, tokens) = (pulls.clone(), AtomicUsize::new(0));
+            FakeServer::start(move |request| match request.path.as_str() {
+                "/token" => token_reply(&tokens),
+                "/gmail/v1/users/me/history" => {
+                    pulls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Reply::json(json!({ "historyId": "100" })).after(Duration::from_millis(200))
+                }
+                _ => Reply::status(404, json!({})),
+            })
+        };
+        let config = server_config(&server);
+        sign_in_all(&config, &[mail_account("me@gmail.com", "google")]);
+        let gmail = gmail_for(&config, None, "pull");
+        {
+            let mut state = gmail.cache.state.lock().await;
+            state.loaded = true;
+            state.history_id = Some(100);
+        }
+        let pull = || gmail.cache.clone().synchronize(Priority::Interactive);
+        let (inbox, sent) = tokio::join!(pull(), pull());
+        inbox.unwrap();
+        sent.unwrap();
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 1, "one pass, one pull");
+
+        // A caller arriving while the pull is out still needs a pull of its own after it.
+        let first = pull();
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pull().await
+        };
+        let (first, later) = tokio::join!(first, later);
+        first.unwrap();
+        later.unwrap();
+        assert_eq!(pulls.load(std::sync::atomic::Ordering::SeqCst), 3);
         cleanup(&config);
     }
 
