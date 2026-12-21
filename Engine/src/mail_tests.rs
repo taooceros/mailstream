@@ -2319,7 +2319,7 @@ fn outlook_html_errors_are_summarized_and_transient_hiccups_do_not_falsely_disco
     *mode.lock().unwrap() = Mode::Html503CountsOnly;
     {
         let _guard = engine.runtime.enter();
-        engine.core.mail.refresh_counts();
+        engine.core.mail.refresh_counts(true);
     }
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(account_status(&engine, "codex@outlook.com"), (true, Value::Null));
@@ -2366,6 +2366,47 @@ fn outlook_html_errors_are_summarized_and_transient_hiccups_do_not_falsely_disco
         line["needsReauth"] == json!(true)
     });
 
+    drop(engine);
+    cleanup(&config);
+}
+
+/// Counts asked for while an account's are being read run once after them, never alongside
+/// (MS-549).
+#[test]
+fn overlapping_count_refreshes_coalesce_into_one_more() {
+    let counters = Arc::new(GmailCounters { tokens: AtomicUsize::new(0), labels: AtomicUsize::new(0), listings: AtomicUsize::new(0) });
+    let (reads, running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let server = {
+        let (counters, reads, running, most) = (counters.clone(), reads.clone(), running.clone(), most.clone());
+        let metadata = gmail_metadata();
+        FakeServer::start(move |request| {
+            if request.path == "/token" {
+                return token_reply(&counters.tokens);
+            }
+            if request.path == "/batch/gmail/v1" && request.text().contains("/labels/") {
+                reads.fetch_add(1, Ordering::SeqCst);
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+            gmail_reply(request, &counters, &metadata)
+        })
+    };
+    let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
+    wait_until("the first counts", || reads.load(Ordering::SeqCst) > 0 && running.load(Ordering::SeqCst) == 0);
+    std::thread::sleep(Duration::from_millis(500));
+    let before = reads.load(Ordering::SeqCst);
+    {
+        let _guard = engine.runtime.enter();
+        for _ in 0..3 {
+            engine.core.mail.refresh_counts(true);
+        }
+    }
+    wait_until("the follow-up count", || reads.load(Ordering::SeqCst) == before + 2 && running.load(Ordering::SeqCst) == 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reads.load(Ordering::SeqCst), before + 2, "three overlapping refreshes read twice");
+    assert_eq!(most.load(Ordering::SeqCst), 1, "one account's counts never run alongside each other");
     drop(engine);
     cleanup(&config);
 }

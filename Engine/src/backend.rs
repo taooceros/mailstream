@@ -36,6 +36,9 @@ impl Default for Endpoints {
     }
 }
 
+/// Unread and total counts by mailbox id; a mailbox left out keeps the counts it had.
+pub type Counts = HashMap<String, (Option<i64>, Option<i64>)>;
+
 /// One page of a mailbox, newest first.
 #[derive(Clone, Debug)]
 pub struct EnvelopePage {
@@ -87,11 +90,25 @@ impl Backend {
         }
     }
 
-    /// Every mailbox, roles resolved; `unread` and `total` only with `counts`.
-    pub async fn mailboxes(&self, counts: bool) -> Result<Vec<Mailbox>, ApiError> {
+    /// Every mailbox, roles resolved, without counts.
+    pub async fn mailboxes(&self) -> Result<Vec<Mailbox>, ApiError> {
         match self {
-            Self::Gmail(gmail) => gmail.mailboxes(counts).await,
-            Self::Graph(graph) => graph.mailboxes(counts).await,
+            Self::Gmail(gmail) => gmail.mailboxes().await,
+            Self::Graph(graph) => graph.mailboxes(false).await,
+        }
+    }
+
+    /// Mailbox counts by id. Gmail reads only the labels changed since its last count unless
+    /// `full` (MS-549); Graph reads every folder's in one listing either way.
+    pub async fn counts(&self, full: bool) -> Result<Counts, ApiError> {
+        match self {
+            Self::Gmail(gmail) => gmail.counts(full).await,
+            Self::Graph(graph) => Ok(graph
+                .mailboxes(true)
+                .await?
+                .into_iter()
+                .map(|mailbox| (mailbox.id, (mailbox.unread, mailbox.total)))
+                .collect()),
         }
     }
 

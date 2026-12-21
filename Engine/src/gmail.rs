@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::api::{self, Api, ApiError, GooglePage, Listing, Priority, Request};
 use crate::assembly::{AttachedMessage, MessageAssembly, Segment, combine};
-use crate::backend::{EnvelopePage, SearchHit};
+use crate::backend::{Counts, EnvelopePage, SearchHit};
 use crate::model::{Address, DISTANT_PAST, Envelope, Mailbox, MailboxRole, MessageContent, ProviderCategory, date_from_unix};
 use crate::text;
 
@@ -98,6 +98,24 @@ const ROLES: [(&str, MailboxRole); 7] = [
     ("STARRED", MailboxRole::Starred),
     ("IMPORTANT", MailboxRole::Important),
 ];
+
+/// System labels whose counts no front end shows (MS-549).
+const UNCOUNTED: [&str; 3] = ["SENT", "SPAM", "TRASH"];
+
+/// The labels a message deleted for good may have left when the cache doesn't know it.
+const DELETED_FROM: [&str; 4] = ["INBOX", "DRAFT", "TRASH", "SPAM"];
+
+/// Whether a front end shows the count of label `id` (`name` for a user label): not Sent, Spam
+/// or Trash and not the old `Mailstream/…` AI labels the sidebars hide (MS-549).
+fn counted(id: &str, name: Option<&str>) -> bool {
+    if UNCOUNTED.contains(&id) {
+        return false;
+    }
+    if ROLES.iter().any(|(role, _)| *role == id) {
+        return true;
+    }
+    name.is_some_and(|name| !name.starts_with("Mailstream/"))
+}
 
 /// Gmail's inbox categories (the tabs), as the system labels it puts on each message and the
 /// search that finds them over IMAP, whose `X-GM-LABELS` leaves them out.
@@ -290,14 +308,7 @@ impl Gmail {
         Ok(crate::backend::Identity { primary, aliases })
     }
 
-    pub async fn mailboxes(&self, counts: bool) -> Result<Vec<Mailbox>, ApiError> {
-        #[derive(Deserialize)]
-        struct Tally {
-            #[serde(rename = "messagesTotal")]
-            messages_total: Option<i64>,
-            #[serde(rename = "messagesUnread")]
-            messages_unread: Option<i64>,
-        }
+    pub async fn mailboxes(&self) -> Result<Vec<Mailbox>, ApiError> {
         let account = &self.api.account;
         let labels = self.cache.labels(Priority::Interactive).await?;
         let mut boxes: Vec<Mailbox> = labels
@@ -323,16 +334,6 @@ impl Gmail {
                 })
             })
             .collect();
-        if counts {
-            let ids: Vec<String> = boxes.iter().map(|mailbox| mailbox.id.clone()).collect();
-            let query = api::form_encoded([("fields", "messagesTotal,messagesUnread")]);
-            let tallies: HashMap<String, Tally> =
-                batch_get(&self.api, &self.endpoints, "labels", &ids, &query, 1, Priority::Background).await?;
-            for mailbox in &mut boxes {
-                mailbox.unread = tallies.get(&mailbox.id).and_then(|tally| tally.messages_unread);
-                mailbox.total = tallies.get(&mailbox.id).and_then(|tally| tally.messages_total);
-            }
-        }
         boxes.push(Mailbox {
             account: account.clone(),
             id: ALL_MAIL.into(),
@@ -342,6 +343,52 @@ impl Gmail {
             total: None,
         });
         Ok(boxes)
+    }
+
+    /// The unread and total counts of the labels a front end shows (`counted`): every one with
+    /// `full` or when it is not known what changed, else only those history pulls changed since
+    /// the last count (MS-549).
+    pub async fn counts(&self, full: bool) -> Result<Counts, ApiError> {
+        #[derive(Deserialize)]
+        struct Tally {
+            #[serde(rename = "messagesTotal")]
+            messages_total: Option<i64>,
+            #[serde(rename = "messagesUnread")]
+            messages_unread: Option<i64>,
+        }
+        let changed = self.cache.take_changed_labels().await;
+        let names = self.cache.known_names();
+        let ids: Vec<String> = match (changed, names) {
+            (Some(changed), Some(names)) if !full => {
+                changed.into_iter().filter(|id| counted(id, names.get(id).map(String::as_str))).collect()
+            }
+            _ => match self.cache.labels(Priority::Background).await {
+                Ok(labels) => labels
+                    .into_iter()
+                    .filter(|label| {
+                        counted(&label.id, (label.kind.as_deref() == Some("user")).then_some(label.name.as_str()))
+                    })
+                    .map(|label| label.id)
+                    .collect(),
+                Err(error) => {
+                    self.cache.forget_changed_labels().await;
+                    return Err(error);
+                }
+            },
+        };
+        if ids.is_empty() {
+            return Ok(Counts::new());
+        }
+        let query = api::form_encoded([("fields", "messagesTotal,messagesUnread")]);
+        let tallies: HashMap<String, Tally> =
+            match batch_get(&self.api, &self.endpoints, "labels", &ids, &query, 1, Priority::Background).await {
+                Ok(tallies) => tallies,
+                Err(error) => {
+                    self.cache.forget_changed_labels().await;
+                    return Err(error);
+                }
+            };
+        Ok(tallies.into_iter().map(|(id, tally)| (id, (tally.messages_unread, tally.messages_total))).collect())
     }
 
     pub async fn envelopes(
@@ -738,6 +785,9 @@ struct CacheState {
     /// Callers that asked for a history pull; the running pull answers those up to `covers`.
     tickets: u64,
     running: Option<(u64, Pull)>,
+    /// Label ids whose counts history pulls changed since the counts last took them (nil: not
+    /// known, so every count is read again; MS-549).
+    changed_labels: Option<HashSet<String>>,
 }
 
 impl CacheState {
@@ -771,6 +821,7 @@ impl CacheState {
         self.entries.clear();
         self.deleted.clear();
         self.history_id = None;
+        self.changed_labels = None;
         self.advance(None);
     }
 }
@@ -828,6 +879,24 @@ impl EnvelopeCache {
             .collect();
         current.missing.extend(still_missing);
         Ok(current.names.clone())
+    }
+
+    /// The label ids whose counts changed since the last call (nil: not known, as without a
+    /// history baseline), starting a new tally.
+    async fn take_changed_labels(&self) -> Option<HashSet<String>> {
+        let mut state = self.state.lock().await;
+        let changed = state.changed_labels.replace(HashSet::new());
+        state.history_id.and(changed)
+    }
+
+    /// Counts that were taken could not be read: the next count reads every label.
+    async fn forget_changed_labels(&self) {
+        self.state.lock().await.changed_labels = None;
+    }
+
+    /// The user labels' names as last read, if read at all.
+    fn known_names(&self) -> Option<Arc<HashMap<String, String>>> {
+        self.names.lock().expect("label names").as_ref().map(|known| known.names.clone())
     }
 
     /// Reads the disk snapshot once, before anything else touches the entries.
@@ -950,6 +1019,17 @@ impl EnvelopeCache {
             labels_removed: Option<Vec<Change>>,
             #[serde(rename = "messagesDeleted")]
             messages_deleted: Option<Vec<Change>>,
+            #[serde(rename = "messagesAdded")]
+            messages_added: Option<Vec<Added>>,
+        }
+        #[derive(Deserialize)]
+        struct Added {
+            message: AddedMessage,
+        }
+        #[derive(Deserialize)]
+        struct AddedMessage {
+            #[serde(rename = "labelIds")]
+            label_ids: Option<Vec<String>>,
         }
         #[derive(Deserialize)]
         struct Change {
@@ -968,10 +1048,11 @@ impl EnvelopeCache {
                 ("historyTypes", "labelAdded"),
                 ("historyTypes", "labelRemoved"),
                 ("historyTypes", "messageDeleted"),
+                ("historyTypes", "messageAdded"),
                 ("maxResults", "500"),
                 (
                     "fields",
-                    "history(labelsAdded(message(id),labelIds),labelsRemoved(message(id),labelIds),messagesDeleted(message(id))),nextPageToken,historyId",
+                    "history(labelsAdded(message(id),labelIds),labelsRemoved(message(id),labelIds),messagesDeleted(message(id)),messagesAdded(message(labelIds))),nextPageToken,historyId",
                 ),
             ];
             if let Some(token) = &page_token {
@@ -995,26 +1076,43 @@ impl EnvelopeCache {
             let Some(next) = next else {
                 let mut state = self.state.lock().await;
                 let mut ids = HashSet::new();
+                // Labels whose counts these changes moved.
+                let mut labels = HashSet::new();
                 for record in records {
                     for change in record.labels_added.unwrap_or_default() {
+                        let added = change.label_ids.unwrap_or_default();
+                        labels.extend(added.iter().cloned());
                         if let Some(entry) = state.entries.get_mut(&change.message.id) {
-                            entry.labels.extend(change.label_ids.unwrap_or_default());
+                            entry.labels.extend(added);
                         }
                         ids.insert(change.message.id);
                     }
                     for change in record.labels_removed.unwrap_or_default() {
+                        let removed = change.label_ids.unwrap_or_default();
                         if let Some(entry) = state.entries.get_mut(&change.message.id) {
-                            for label in change.label_ids.unwrap_or_default() {
-                                entry.labels.remove(&label);
+                            for label in &removed {
+                                entry.labels.remove(label);
                             }
                         }
+                        labels.extend(removed);
                         ids.insert(change.message.id);
                     }
+                    for change in record.messages_added.unwrap_or_default() {
+                        labels.extend(change.message.label_ids.unwrap_or_default());
+                    }
                     for change in record.messages_deleted.unwrap_or_default() {
-                        state.entries.remove(&change.message.id);
+                        match state.entries.remove(&change.message.id) {
+                            Some(entry) => labels.extend(entry.labels),
+                            // Not cached: where mail is deleted for good from (an expired Trash
+                            // or Spam message, a saved draft) or the inbox it may have sat in.
+                            None => labels.extend(DELETED_FROM.iter().map(|id| (*id).to_string())),
+                        }
                         state.deleted.insert(change.message.id.clone());
                         ids.insert(change.message.id);
                     }
+                }
+                if let Some(changed) = &mut state.changed_labels {
+                    changed.extend(labels);
                 }
                 state.history_id = Some(latest);
                 // A pull that changed nothing leaves fetches in flight current.
@@ -1978,6 +2076,97 @@ mod tests {
         gmail.cache.clone().synchronize(Priority::Interactive).await.unwrap();
         assert_eq!(gmail.cache.state.lock().await.history_id, Some(102));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        cleanup(&config);
+    }
+
+    /// Counts read every shown label once, then only those a history pull saw change, and never
+    /// Sent, Spam, Trash or the old `Mailstream/…` labels (MS-549).
+    #[tokio::test]
+    async fn counts_read_only_shown_labels_that_changed() {
+        use std::sync::atomic::AtomicUsize;
+        use serde_json::json;
+        use crate::testkit::{FakeServer, Reply, cleanup, mail_account, server_config, sign_in_all, token_reply};
+
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let lists = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let (asked, lists, tokens) = (asked.clone(), lists.clone(), AtomicUsize::new(0));
+            FakeServer::start(move |request| match request.path.as_str() {
+                "/token" => token_reply(&tokens),
+                "/gmail/v1/users/me/labels" => {
+                    lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Reply::json(json!({ "labels": [
+                        { "id": "INBOX", "name": "INBOX", "type": "system" },
+                        { "id": "SENT", "name": "SENT", "type": "system" },
+                        { "id": "TRASH", "name": "TRASH", "type": "system" },
+                        { "id": "STARRED", "name": "STARRED", "type": "system" },
+                        { "id": "CATEGORY_SOCIAL", "name": "CATEGORY_SOCIAL", "type": "system" },
+                        { "id": "Label_1", "name": "Receipts", "type": "user" },
+                        { "id": "Label_2", "name": "Mailstream/Newsletters", "type": "user" },
+                    ]}))
+                }
+                "/gmail/v1/users/me/history" => Reply::json(json!({
+                    "historyId": "101",
+                    "history": [
+                        { "messagesAdded": [{ "message": { "labelIds": ["INBOX", "UNREAD", "CATEGORY_PERSONAL"] } }] },
+                        { "labelsAdded": [{ "message": { "id": "m1" }, "labelIds": ["SENT", "Label_2"] }] },
+                    ],
+                })),
+                "/batch/gmail/v1" => {
+                    let mut answer = String::new();
+                    let mut number = 0;
+                    for line in request.text().lines() {
+                        if let Some(rest) = line.strip_prefix("Content-ID: <m") {
+                            number = rest.trim_end_matches('>').parse::<usize>().unwrap();
+                        }
+                        let Some(target) = line.strip_prefix("GET ") else { continue };
+                        let id = target.split('?').next().unwrap().rsplit('/').next().unwrap();
+                        asked.lock().unwrap().push(id.to_string());
+                        answer.push_str(&format!(
+                            "--resp\r\nContent-Type: application/http\r\nContent-ID: <response-m{number}>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}\r\n",
+                            json!({ "messagesTotal": 4, "messagesUnread": 2 })
+                        ));
+                    }
+                    answer.push_str("--resp--\r\n");
+                    Reply::bytes(200, answer.into_bytes()).header("Content-Type", "multipart/mixed; boundary=resp")
+                }
+                _ => Reply::status(404, json!({})),
+            })
+        };
+        let config = server_config(&server);
+        sign_in_all(&config, &[mail_account("me@gmail.com", "google")]);
+        let gmail = gmail_for(&config, None, "counts");
+        {
+            let mut state = gmail.cache.state.lock().await;
+            state.loaded = true;
+            state.history_id = Some(100);
+        }
+        let take = || {
+            let mut ids = std::mem::take(&mut *asked.lock().unwrap());
+            ids.sort();
+            ids
+        };
+        let lists_now = || lists.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Nothing known yet: every shown label.
+        let counts = gmail.counts(false).await.unwrap();
+        assert_eq!(take(), ["INBOX", "Label_1", "STARRED"]);
+        assert_eq!(counts.get("INBOX"), Some(&(Some(2), Some(4))));
+        assert_eq!(lists_now(), 1);
+
+        // A pull that added inbox mail and put Sent and an old AI label on another: only Inbox.
+        gmail.cache.clone().synchronize(Priority::Interactive).await.unwrap();
+        gmail.counts(false).await.unwrap();
+        assert_eq!(take(), ["INBOX"]);
+        assert_eq!(lists_now(), 1, "a changed-only count lists no labels");
+
+        // Nothing changed since: nothing asked.
+        assert!(gmail.counts(false).await.unwrap().is_empty());
+        assert!(take().is_empty());
+
+        // A full count reads every shown label again.
+        gmail.counts(true).await.unwrap();
+        assert_eq!(take(), ["INBOX", "Label_1", "STARRED"]);
         cleanup(&config);
     }
 }

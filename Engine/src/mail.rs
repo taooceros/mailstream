@@ -213,6 +213,9 @@ struct State {
     /// Accounts push reported a change of, waiting out the coalescing delay (`PUSH_GATHER`);
     /// notifying the handle wakes the waiter immediately (e.g. on Gmail `IMAP IDLE` `EXISTS`).
     refresh_waiters: HashMap<String, Arc<tokio::sync::Notify>>,
+    /// Accounts whose counts are being read, each with the count asked for meanwhile (`true`:
+    /// full), which runs once that one is done (MS-549).
+    counting: HashMap<String, Option<bool>>,
     /// Accounts currently running an immediate (`IMAP IDLE`) refresh pass.
     immediate_running: HashSet<String>,
     /// Accounts that received another immediate wakeup while a pass was already in flight.
@@ -573,7 +576,7 @@ impl Mail {
             (state.accounts.clone(), keys)
         };
         self.cache.save_accounts(&accounts);
-        self.refresh_account_counts(name);
+        self.refresh_account_counts(name, true);
         self.refresh_keys(keys, false);
     }
 
@@ -814,7 +817,7 @@ impl Mail {
                     .unwrap_or_else(|_| Err(ApiError::new(0, "Loading this account timed out.")))
             },
             async {
-                tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.mailboxes(false))
+                tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.mailboxes())
                     .await
                     .unwrap_or_else(|_| Err(ApiError::new(0, "Loading mailboxes timed out.")))
             },
@@ -868,56 +871,83 @@ impl Mail {
         }
     }
 
-    /// Every account's mailbox counts, fetched now.
-    pub fn refresh_counts(self: &Arc<Self>) {
+    /// Every account's mailbox counts, fetched now: all of them with `full` (start, the
+    /// `refresh` command, the long timer), else Gmail's changed since its last count (MS-549).
+    pub fn refresh_counts(self: &Arc<Self>, full: bool) {
         let names: Vec<String> = self.state().accounts.iter().map(|account| account.name.clone()).collect();
         for name in names {
-            self.refresh_account_counts(name);
+            self.refresh_account_counts(name, full);
         }
     }
 
-    fn refresh_account_counts(self: &Arc<Self>, name: String) {
+    /// `name`'s counts (`Backend::counts`). One read per account at a time: those asked for
+    /// while it runs become one more after it, full if any of them was.
+    fn refresh_account_counts(self: &Arc<Self>, name: String, full: bool) {
         let Some(backend) = self.backend(&name) else { return };
-        let mail = self.clone();
-        tokio::spawn(async move {
-            let started_at = mail.state().overlay.clock();
-            let fresh = match tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.mailboxes(true))
-                .await
-                .unwrap_or_else(|_| Err(ApiError::new(0, "Refreshing mailbox counts timed out.")))
-            {
-                Ok(fresh) => fresh,
-                Err(error) => {
-                    // Background sidebar count polls only surface genuine auth expiry; transient
-                    // gateway/network hiccups on folder counts never mark a working account
-                    // disconnected (MS-522).
-                    if error.needs_reauth() {
-                        mail.account_failed(&name, &error, true);
-                    }
-                    return;
-                }
-            };
-            let counts: HashMap<String, (Option<i64>, Option<i64>)> =
-                fresh.into_iter().map(|mailbox| (mailbox.id, (mailbox.unread, mailbox.total))).collect();
-            let mut state = mail.state();
-            let keep_unread = state.overlay.unread_stale(&name, started_at);
-            let Some(list) = state.mailboxes.get(&name) else { return };
-            let mut updated = list.clone();
-            for mailbox in &mut updated {
-                if let Some((unread, total)) = counts.get(&mailbox.id) {
-                    if !keep_unread {
-                        mailbox.unread = unread.or(mailbox.unread);
-                    }
-                    mailbox.total = total.or(mailbox.total);
-                }
-            }
-            if Some(&updated) == state.mailboxes.get(&name) {
+        {
+            let mut state = self.state();
+            if let Some(queued) = state.counting.get_mut(&name) {
+                *queued = Some(queued.unwrap_or(false) || full);
                 return;
             }
-            mail.cache.save_mailboxes(&updated, &name);
-            state.mailboxes.insert(name, updated);
-            drop(state);
-            mail.events.emit_soon("mailboxes");
+            state.counting.insert(name.clone(), None);
+        }
+        let mail = self.clone();
+        tokio::spawn(async move {
+            let mut full = full;
+            loop {
+                mail.read_counts(&name, &backend, full).await;
+                let mut state = mail.state();
+                match state.counting.get_mut(&name).and_then(Option::take) {
+                    Some(next) => full = next,
+                    None => {
+                        state.counting.remove(&name);
+                        return;
+                    }
+                }
+            }
         });
+    }
+
+    async fn read_counts(self: &Arc<Self>, name: &str, backend: &Backend, full: bool) {
+        let started_at = self.state().overlay.clock();
+        let counts = match tokio::time::timeout(ACCOUNT_LOAD_TIMEOUT, backend.counts(full))
+            .await
+            .unwrap_or_else(|_| Err(ApiError::new(0, "Refreshing mailbox counts timed out.")))
+        {
+            Ok(counts) => counts,
+            Err(error) => {
+                // Background sidebar count polls only surface genuine auth expiry; transient
+                // gateway/network hiccups on folder counts never mark a working account
+                // disconnected (MS-522).
+                if error.needs_reauth() {
+                    self.account_failed(name, &error, true);
+                }
+                return;
+            }
+        };
+        if counts.is_empty() {
+            return;
+        }
+        let mut state = self.state();
+        let keep_unread = state.overlay.unread_stale(name, started_at);
+        let Some(list) = state.mailboxes.get(name) else { return };
+        let mut updated = list.clone();
+        for mailbox in &mut updated {
+            if let Some((unread, total)) = counts.get(&mailbox.id) {
+                if !keep_unread {
+                    mailbox.unread = unread.or(mailbox.unread);
+                }
+                mailbox.total = total.or(mailbox.total);
+            }
+        }
+        if Some(&updated) == state.mailboxes.get(name) {
+            return;
+        }
+        self.cache.save_mailboxes(&updated, name);
+        state.mailboxes.insert(name.to_string(), updated);
+        drop(state);
+        self.events.emit_soon("mailboxes");
     }
 
     /// A refresh of the default list is running.
@@ -1123,6 +1153,18 @@ impl Mail {
             self.load_cached_listings(&keys).await;
             self.fetch_first_pages(&keys, background).await;
             guard.completed = true;
+            // Gmail's labels whose counts the pages' history pull saw change (MS-549); Graph's
+            // counts cost a full folder listing and follow the counts timer.
+            let mut gmail: Vec<&str> = keys
+                .iter()
+                .map(|key| key.account.as_str())
+                .filter(|account| self.backend(account).is_some_and(|backend| matches!(*backend, Backend::Gmail(_))))
+                .collect();
+            gmail.sort_unstable();
+            gmail.dedup();
+            for account in gmail {
+                self.refresh_account_counts(account.to_string(), false);
+            }
         });
     }
 
@@ -1348,8 +1390,9 @@ impl Mail {
             }
             keys
         };
-        self.refresh_account_counts(account.to_string());
         self.fetch_first_pages(&keys, true).await;
+        // After the pages, whose history pull tells Gmail which labels' counts changed.
+        self.refresh_account_counts(account.to_string(), false);
         true
     }
 

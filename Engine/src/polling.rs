@@ -16,8 +16,10 @@ use crate::mail::Mail;
 use crate::push::Push;
 use crate::settings::{Setting, Settings};
 
-/// Between counts refreshes.
+/// Between counts refreshes, which read only what changed (MS-549).
 const COUNTS_INTERVAL: Duration = Duration::from_secs(300);
+/// Every this many counts refreshes reads every count, in case a change went unseen.
+const FULL_COUNTS_EVERY: u32 = 6;
 
 pub struct Polling {
     mail: Arc<Mail>,
@@ -66,6 +68,7 @@ impl Polling {
         let mut fg = self.foreground.clone();
         tokio::spawn(async move {
             let mut was_background = !*fg.borrow_and_update();
+            let mut ticks: u32 = 0;
             loop {
                 if was_background {
                     if !wait_foreground(&mut fg).await {
@@ -73,12 +76,13 @@ impl Polling {
                     }
                     was_background = false;
                     if mail.is_connected() {
-                        mail.refresh_counts();
+                        mail.refresh_counts(false);
                     }
                 }
                 tokio::select! {
                     () = tokio::time::sleep(COUNTS_INTERVAL) => {
-                        mail.refresh_counts();
+                        ticks = (ticks + 1) % FULL_COUNTS_EVERY;
+                        mail.refresh_counts(ticks == 0);
                     }
                     res = fg.changed() => {
                         if res.is_err() {
@@ -102,7 +106,7 @@ impl Polling {
                     if !polling.mail.is_loading() {
                         polling.mail.clone().refresh_background();
                     }
-                    polling.mail.refresh_counts();
+                    polling.mail.refresh_counts(false);
                 }
             }
         });
@@ -121,13 +125,13 @@ impl Polling {
         if !self.mail.is_loading() {
             self.mail.clone().refresh_background();
         }
-        self.mail.refresh_counts();
+        self.mail.refresh_counts(false);
     }
 
     /// The `refresh` command: new mail and counts now.
     pub fn refresh(&self) -> Value {
         self.mail.clone().refresh();
-        self.mail.refresh_counts();
+        self.mail.refresh_counts(true);
         json!({ "started": true })
     }
 

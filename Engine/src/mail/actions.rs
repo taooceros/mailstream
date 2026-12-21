@@ -513,7 +513,7 @@ impl Mail {
         self.report(&error, Some(&account));
         if resync {
             self.clone().refresh();
-            self.refresh_counts();
+            self.refresh_counts(true);
         }
         Err(EngineError::failed(error.message))
     }

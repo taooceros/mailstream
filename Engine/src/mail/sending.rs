@@ -962,9 +962,9 @@ impl Mail {
         let (mail, account) = (self.clone(), account.to_string());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            mail.refresh_counts();
             let keys: Vec<_> = Self::default_keys(&mail.state()).into_iter().filter(|key| key.account == account).collect();
             mail.fetch_first_pages(&keys, true).await;
+            mail.refresh_account_counts(account, false);
 
         });
         Ok(())
