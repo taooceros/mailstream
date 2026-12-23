@@ -30,6 +30,12 @@ jobs:
           # The whole history: the bundle's version counts its commits (below).
           fetch-depth: 0
 
+      # The NSH CLI and its Android and web runtimes, cached by the action (MS-557).
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.9"
+          components: android, web
+
       - name: Toolchain
         run: |
           rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
@@ -94,6 +100,11 @@ jobs:
       - name: Install GTK 4 and Fontconfig dev libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libfontconfig1-dev pkg-config libclang-dev
 
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.9"
+          components: android, web
+
       - name: Toolchain
         run: |
           rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
@@ -136,6 +147,11 @@ jobs:
       - run: git config --global core.autocrlf false
 
       - uses: actions/checkout@v7
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.9"
+          components: android, web
 
       - name: Toolchain
         run: rustup default stable && cargo --version
@@ -181,6 +197,11 @@ jobs:
         run: |
           rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
           rustup target add aarch64-linux-android
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.9"
+          components: android, web
 
       - name: Ensure Android SDK and NDK
         run: |

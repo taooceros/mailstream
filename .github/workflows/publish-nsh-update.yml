@@ -59,6 +59,10 @@ jobs:
           test "$HAS_CERTIFICATE" = true || { echo 'Missing shared Apple signing certificate'; exit 1; }
           test "$HAS_CERTIFICATE_PASSWORD" = true || { echo 'Missing Apple signing certificate password'; exit 1; }
           test "$HAS_UPDATE_KEY" = true || { echo 'Missing update signing seed'; exit 1; }
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.9"
+          components: android, web
       - name: Toolchain
         run: |
           rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
