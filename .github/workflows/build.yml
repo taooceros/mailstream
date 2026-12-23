@@ -77,10 +77,11 @@ jobs:
 
   # NSH Linux desktop app + bundled CLI (glibc + GTK 4.14, MS-519).
   # Built on Ubuntu 24.04 (glibc 2.39, GTK 4.14 — the minimum GTK version nsh-platform-linux requires).
-  # The x86_64 runner also cross-builds the Android APK, with the NSH CLI and its android and web
-  # runtimes from setup-nsh (MS-557). macOS and Windows keep runners of their own: NSH packages
-  # those only on their own OS (AppKit/codesign, Win32/MSVC), and the desktop runner is built for
-  # the processor it runs on, hence the aarch64 runner.
+  # The x86_64 runner also cross-builds Windows (cargo-xwin with the MSVC SDK it downloads, llvm's
+  # clang, lld and llvm-rc) and the Android APK, with the NSH CLI and its android and web runtimes
+  # from setup-nsh (MS-557). macOS keeps its own runner: on Linux nsh builds no Mac executable
+  # (no Apple SDK or linker), and signing and updates need the Mac's keychain. The desktop runner
+  # is built for the processor it runs on, hence the aarch64 runner.
   linux:
     if: github.event_name != 'pull_request'
     strategy:
@@ -95,8 +96,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install GTK 4 and Fontconfig dev libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev libfontconfig1-dev pkg-config libclang-dev
+      - name: Install GTK 4 and Fontconfig dev libraries (and llvm for the Windows cross build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libfontconfig1-dev pkg-config libclang-dev \
+            ${{ matrix.arch == 'x86_64' && 'llvm clang lld zip' || '' }}
 
       - uses: native-shell/setup-nsh@v1
         if: matrix.arch == 'x86_64'
@@ -109,9 +113,15 @@ jobs:
           rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
           cargo --version
 
-      - name: Android Rust target
+      - name: Android and Windows cross toolchains
         if: matrix.arch == 'x86_64'
-        run: rustup target add aarch64-linux-android
+        run: |
+          rustup target add aarch64-linux-android x86_64-pc-windows-msvc
+          cargo install --locked cargo-xwin
+          # turso_sdk_kit's build script runs `rc.exe` with MSVC arguments, which llvm-rc takes.
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(command -v llvm-rc)" "$RUNNER_TEMP/bin/rc.exe"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - uses: actions/cache@v4
         with:
@@ -120,6 +130,7 @@ jobs:
             ~/.cargo/git
             target
             ~/.cache/mailstream-android-deps
+            ~/.cache/cargo-xwin
           key: nsh-linux-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/android/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml', 'AndroidPoc/fetch-fcm-deps.py') }}
           restore-keys: nsh-linux-${{ matrix.arch }}-
 
@@ -137,6 +148,22 @@ jobs:
         with:
           name: Mailstream-NSH-Linux-${{ matrix.arch }}-${{ github.sha }}
           path: Mailstream-NSH-linux-${{ matrix.arch }}.tar.gz
+          retention-days: 14
+
+      # NSH Windows x64 desktop app + bundled CLI (MS-519), cross-built here (MS-557).
+      - name: Build NSH and CLI (release, x86_64-pc-windows-msvc)
+        if: matrix.arch == 'x86_64'
+        run: cargo xwin build --release --target x86_64-pc-windows-msvc -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
+
+      - name: Package Windows zip
+        if: matrix.arch == 'x86_64'
+        run: zip -j Mailstream-NSH-windows-x86_64.zip target/x86_64-pc-windows-msvc/release/mailstream-nsh.exe target/x86_64-pc-windows-msvc/release/mailstream.exe
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x86_64'
+        with:
+          name: Mailstream-NSH-Windows-${{ github.sha }}
+          path: Mailstream-NSH-windows-x86_64.zip
           retention-days: 14
 
       # NSH Android arm64-v8a APK (MS-519). Uses shared release keystore secrets when configured,
@@ -192,48 +219,6 @@ jobs:
         with:
           name: Mailstream-NSH-Android-${{ github.sha }}
           path: target/apk-release/mailstream-nsh-arm64-release.apk
-          retention-days: 14
-
-  # NSH Windows x64 desktop app + bundled CLI (MS-519).
-  windows:
-    if: github.event_name != 'pull_request'
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - run: git config --global core.autocrlf false
-
-      - uses: actions/checkout@v7
-
-      - name: Toolchain
-        run: rustup default stable && cargo --version
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: nsh-windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'NSH/Cargo.toml', 'NSH/crates/*/Cargo.toml', 'FFI/Cargo.toml', 'Engine/Cargo.toml') }}
-          restore-keys: nsh-windows-
-
-      - name: Build NSH and CLI (release, x86_64-pc-windows-msvc)
-        run: cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
-
-      - name: Package Windows zip
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\mailstream-nsh.exe dist\
-          Copy-Item target\release\mailstream.exe dist\
-          Compress-Archive -Path dist\mailstream-nsh.exe, dist\mailstream.exe -DestinationPath Mailstream-NSH-windows-x86_64.zip -Force
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Mailstream-NSH-Windows-${{ github.sha }}
-          path: Mailstream-NSH-windows-x86_64.zip
           retention-days: 14
 
   # The engine's slow tests (`#[ignore = "slow: …"]`, named `slow_…`), which a local `cargo test`
@@ -316,7 +301,7 @@ jobs:
           retention-days: 14
   # One rolling prerelease, "nightly", replaced by every build of main.
   prerelease:
-    needs: [macos, linux, windows, cli-linux]
+    needs: [macos, linux, cli-linux]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
