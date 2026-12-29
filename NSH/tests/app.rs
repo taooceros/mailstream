@@ -666,6 +666,51 @@ fn compose_move_quick_reply_attachments_drop_format_and_send() {
 }
 
 #[test]
+fn quick_reply_supports_newlines_and_enter_sends() {
+    let (mut app, _guard) = start_app();
+
+    app.wait_for("Waiting on you").expect("inbox loads");
+    app.press("Benchmark numbers from MacBook Pro M4")
+        .expect("open thread");
+    app.wait_for("id:quick-reply-input")
+        .expect("quick reply bar renders");
+
+    app.type_text("id:quick-reply-input", "Line one")
+        .expect("type first line");
+    app.press_key("shift+enter")
+        .expect("Shift+Enter inserts a newline");
+    app.type_text("id:quick-reply-input", "Line two")
+        .expect("type second line");
+    let text = app
+        .screen()
+        .input_text("id:quick-reply-input")
+        .expect("read quick reply text")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        text, "Line one\nLine two",
+        "Shift+Enter should insert a newline in quick reply"
+    );
+    assert!(
+        app.screen().layout("id:reader-pane").unwrap().is_some(),
+        "a newline in quick reply must not send or close the reader"
+    );
+
+    app.press_key("enter").expect("Enter sends quick reply");
+    app.wait_for("Reply sent").expect("sent toast appears");
+    let after = app
+        .screen()
+        .input_text("id:quick-reply-input")
+        .expect("read quick reply text after send")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        after.is_empty(),
+        "Enter should send and clear the quick reply, got {after:?}"
+    );
+}
+
+#[test]
 fn chat_search_thread_island_media_reactions_mail_with_and_compact_flow() {
     let (mut app, _guard) = start_app();
 

@@ -2144,6 +2144,7 @@ fn quick_reply_bar() -> View {
     let input_handle = element_ref();
     qr.input_ref.set(Some(input_handle));
     let has_text = computed(move || s.quick_reply.with(|q| !q.trim().is_empty()));
+    let composing = signal(false);
 
     view()
         .px(px(14.0))
@@ -2152,7 +2153,7 @@ fn quick_reply_bar() -> View {
         .border_color(Colors::line())
         .bg(Colors::background())
         .flex_row()
-        .items_center()
+        .items_end()
         .gap(px(8.0))
         // Bind ReplyBox send & Markdown formatting shortcuts only while Quick Reply has focus.
         .child(dynamic(move || {
@@ -2174,8 +2175,10 @@ fn quick_reply_bar() -> View {
             input()
                 .element_ref(&input_handle)
                 .flex_1()
-                .h(px(34.0))
+                .min_h(px(34.0))
+                .max_h(px(120.0))
                 .px(px(11.0))
+                .py(px(7.0))
                 .rounded(px(9.0))
                 .bg(Colors::fill())
                 .border_1()
@@ -2184,6 +2187,8 @@ fn quick_reply_bar() -> View {
                 .text_color(Colors::text())
                 .placeholder_color(Colors::placeholder_hsla)
                 .placeholder("Quick reply…")
+                .multiline(true)
+                .submit_behavior(SubmitBehavior::Submit)
                 .return_key_type(ReturnKeyType::Send)
                 .value(move || s.quick_reply.get())
                 .on_focus(move || s.quick_reply_focused.set(true))
@@ -2192,7 +2197,14 @@ fn quick_reply_bar() -> View {
                 .on_selection_change(move |sel: &Selection| {
                     qr.selection.set((sel.start, sel.end));
                 })
-                .on_submit(move |_: &str| store::send_quick_reply())
+                .on_composition_change(move |comp: &Composition| {
+                    composing.set(comp.composing);
+                })
+                .on_submit(move |_: &str| {
+                    if !composing.get_untracked() {
+                        store::send_quick_reply();
+                    }
+                })
                 .test_id("quick-reply-input"),
         )
         .child(

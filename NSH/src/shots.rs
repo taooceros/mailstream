@@ -21,8 +21,8 @@ use nsh_platform_macos::{
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
         NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
         NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSEvent,
-        NSEventModifierFlags, NSEventType, NSScreen, NSView, NSWindow, NSWindowOrderingMode,
-        NSWindowStyleMask,
+        NSEventModifierFlags, NSEventType, NSScreen, NSTextField, NSTextView, NSView, NSWindow,
+        NSWindowOrderingMode, NSWindowStyleMask,
     },
     objc2_foundation::{
         NSArray, NSDate, NSDictionary, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
@@ -244,6 +244,13 @@ fn exec_line(
             let content = window.contentView().ok_or("window has no contentView")?;
             let view = find_view(&content, &target)
                 .ok_or_else(|| format!("target `{target}` not found"))?;
+            // A native text view's `mouseDown:` tracks the mouse in a nested loop until the
+            // matching mouse-up; a synchronous `sendEvent` runs it before the up is sent and
+            // blocks there. Focus the field directly instead, as a click would.
+            if focus_text_input(&view, window) {
+                pump(120);
+                return Ok(());
+            }
             let pt = window_point_in(&view, 0.5, 0.5);
             click_point(window, pt, false, 1, NSEventModifierFlags::empty());
             pump(250);
@@ -460,6 +467,48 @@ fn is_visible_in_window(view: &NSView) -> bool {
         && in_c.x <= cb.origin.x + cb.size.width
         && in_c.y >= cb.origin.y
         && in_c.y <= cb.origin.y + cb.size.height
+}
+
+/// Focuses the native text field or text view hosted under `view`'s center, if there is one.
+///
+/// A native input's editor sits in a pad, which may be hosted above the element's own view
+/// rather than in its subtree, and its `mouseDown:` tracks the mouse in a nested loop until the
+/// matching mouse-up; a synchronous `sendEvent` runs that loop before the up is sent and blocks
+/// there. Focus the editor directly instead, as a click would.
+fn focus_text_input(view: &NSView, window: &NSWindow) -> bool {
+    let b = view.bounds();
+    let center = NSPoint::new(b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5);
+    let point = view.convertPoint_toView(center, None);
+    let Some(content) = window.contentView() else {
+        return false;
+    };
+    focus_text_input_at(&content, point, window)
+}
+
+fn focus_text_input_at(view: &NSView, point: NSPoint, window: &NSWindow) -> bool {
+    let editable = view
+        .downcast_ref::<NSTextField>()
+        .is_some_and(|field| field.isEditable())
+        || view
+            .downcast_ref::<NSTextView>()
+            .is_some_and(|text| text.isEditable());
+    if editable && !view.isHiddenOrHasHiddenAncestor() {
+        let r = view.convertRect_toView(view.bounds(), None);
+        if point.x >= r.origin.x
+            && point.x < r.origin.x + r.size.width
+            && point.y >= r.origin.y
+            && point.y < r.origin.y + r.size.height
+        {
+            return window.makeFirstResponder(Some(view));
+        }
+    }
+    let subs = view.subviews();
+    for idx in 0..subs.count() {
+        if focus_text_input_at(&subs.objectAtIndex(idx), point, window) {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_view(root: &NSView, target: &str) -> Option<Retained<NSView>> {
