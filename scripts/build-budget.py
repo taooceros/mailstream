@@ -44,8 +44,10 @@ Usage:
   build-budget.py status           running jobs, waiting jobs, slots, outside compile processes
   build-budget.py sample [SECONDS] every 0.5 s: time, compile RSS sum (MB), compile CPU (cores),
                                    jobs, waiting, CPU slots held
-BUILD_BUDGET_GB and BUILD_BUDGET_CPUS override 8 and 6. Off the Mac, `run` and the wrapper only
-run their command: the rule is the Mac's, and only the Mac installs the wrapper."""
+BUILD_BUDGET_GB and BUILD_BUDGET_CPUS override 8 and 6; so does this machine's own
+~/.config/build-budget (`BUILD_BUDGET_GB=16`), which the environment overrides. Off the Mac,
+`run` and the wrapper only run their command: the rule is the Mac's, and only the Mac installs
+the wrapper."""
 import ctypes
 import fcntl
 import json
@@ -62,9 +64,28 @@ from pathlib import Path
 
 GB = 1000 ** 3
 MB = 1000 ** 2
-BUDGET = float(os.environ.get("BUILD_BUDGET_GB", "8")) * GB
+CONFIG = Path.home() / ".config" / "build-budget"
+
+
+def setting(name, default):
+    """A budget setting: the environment, else a KEY=VALUE line in this machine's
+    ~/.config/build-budget, else default."""
+    if name in os.environ:
+        return os.environ[name]
+    value = None
+    try:
+        for line in CONFIG.read_text(encoding="utf-8").splitlines():
+            key, sep, rest = line.partition("=")
+            if sep and key.strip() == name:
+                value = rest.strip()
+    except OSError:
+        pass
+    return value if value is not None else default
+
+
+BUDGET = float(setting("BUILD_BUDGET_GB", "8")) * GB
 LIMIT = 0.9 * BUDGET
-CPUS = int(os.environ.get("BUILD_BUDGET_CPUS", "6"))
+CPUS = int(setting("BUILD_BUDGET_CPUS", "6"))
 DEFAULT_RUSTC = 1 * GB
 DEFAULT_RUN = 3 * GB
 STATE = Path.home() / ".local/state/build-budget"
