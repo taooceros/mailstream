@@ -2370,6 +2370,175 @@ fn outlook_html_errors_are_summarized_and_transient_hiccups_do_not_falsely_disco
     cleanup(&config);
 }
 
+/// A transient background hiccup hidden by the grace retry (MS-522) must not show as a sync
+/// error, while a surfaced failure does and a later successful sync clears it (MS-559).
+#[test]
+fn transient_background_failure_does_not_set_sync_error_until_surfaced() {
+    let tokens = AtomicUsize::new(0);
+    let fail_remaining = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let inbox_requests = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (fail_remaining, failed, inbox_requests) =
+            (fail_remaining.clone(), failed.clone(), inbox_requests.clone());
+        FakeServer::start(move |request| {
+            if request.path == "/token" {
+                return token_reply(&tokens);
+            }
+            if request.path == "/v1.0/me/mailFolders/F-inbox/messages" {
+                inbox_requests.fetch_add(1, Ordering::SeqCst);
+                if fail_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    failed.fetch_add(1, Ordering::SeqCst);
+                    return Reply::status(503, json!({ "error": { "message": "Service unavailable" } }));
+                }
+            }
+            graph_reply(request)
+        })
+    };
+    let (engine, config) = engine_for(&server, &[("me@outlook.com", "microsoft")]);
+    wait_until("initial inbox", || {
+        !held(&engine, 25).is_empty()
+            && call(&engine, "status", json!({})).unwrap()["sync"]["loading"] == json!(false)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+
+    // One transient background hiccup (all four attempts of the pass fail): the grace retry hides
+    // the account problem and the sync error must stay hidden too.
+    let before = inbox_requests.load(Ordering::SeqCst);
+    fail_remaining.store(4, Ordering::SeqCst);
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("transient failure answered", || failed.load(Ordering::SeqCst) >= 4);
+    wait_until("background pass ends", || call(&engine, "status", json!({})).unwrap()["sync"]["loading"] == json!(false));
+    let status = call(&engine, "status", json!({})).unwrap();
+    assert_eq!(status["sync"]["lastError"], Value::Null);
+    assert_eq!(status["accounts"][0]["problem"], Value::Null);
+    // The grace retry makes one successful request after the failing pass; wait for it to be
+    // handled before the next phase so it cannot consume the next failure.
+    wait_until("grace retry answered", || inbox_requests.load(Ordering::SeqCst) >= before + 5);
+    std::thread::sleep(Duration::from_millis(100));
+
+    // An explicit refresh surfaces the failure; a later successful background pass clears it.
+    fail_remaining.store(4, Ordering::SeqCst);
+    call(&engine, "refresh", json!({})).unwrap();
+    wait_until("surfaced sync error", || {
+        call(&engine, "status", json!({})).unwrap()["sync"]["lastError"]
+            .as_str()
+            .is_some_and(|text| text.contains("Service unavailable"))
+    });
+    wait_until("explicit refresh ends", || call(&engine, "status", json!({})).unwrap()["sync"]["loading"] == json!(false));
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("successful sync clears error", || {
+        let status = call(&engine, "status", json!({})).unwrap();
+        status["sync"]["lastError"] == Value::Null && status["accounts"][0]["problem"] == Value::Null
+    });
+    drop(engine);
+    cleanup(&config);
+}
+
+/// An older overlapping first-page request that fails after a newer pass already succeeded must
+/// not set a sync error or an account problem (MS-559).
+#[test]
+fn an_older_passes_failure_after_a_newer_sync_success_is_ignored() {
+    let tokens = AtomicUsize::new(0);
+    let phase = Arc::new(AtomicBool::new(false));
+    let inbox_calls = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (phase, inbox_calls) = (phase.clone(), inbox_calls.clone());
+        FakeServer::start(move |request| {
+            if request.path == "/token" {
+                return token_reply(&tokens);
+            }
+            if phase.load(Ordering::SeqCst) && request.path == "/v1.0/me/mailFolders/F-inbox/messages" {
+                let call_number = inbox_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call_number == 1 {
+                    return Reply::status(403, json!({ "error": { "message": "Forbidden" } }))
+                        .after(Duration::from_millis(1200));
+                }
+            }
+            graph_reply(request)
+        })
+    };
+    let (engine, config) = engine_for(&server, &[("me@outlook.com", "microsoft")]);
+    wait_until("initial inbox", || {
+        !held(&engine, 25).is_empty()
+            && call(&engine, "status", json!({})).unwrap()["sync"]["loading"] == json!(false)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    phase.store(true, Ordering::SeqCst);
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("older inbox request in flight", || inbox_calls.load(Ordering::SeqCst) == 1);
+    {
+        let _guard = engine.runtime.enter();
+        engine.core.mail.clone().refresh_background();
+    }
+    wait_until("newer pass answered", || inbox_calls.load(Ordering::SeqCst) == 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let status = call(&engine, "status", json!({})).unwrap();
+    assert_eq!(status["sync"]["lastError"], Value::Null, "the newer pass succeeded cleanly");
+    wait_until("older pass finished", || {
+        call(&engine, "status", json!({})).unwrap()["sync"]["loading"] == json!(false)
+    });
+    let status = call(&engine, "status", json!({})).unwrap();
+    assert_eq!(status["sync"]["lastError"], Value::Null);
+    assert_eq!(status["accounts"][0]["problem"], Value::Null);
+    drop(engine);
+    cleanup(&config);
+}
+
+/// A request-specific 4xx failure (a stale page token) is reported by the listing that asked,
+/// not as a sync error on the sidebar (MS-559).
+#[test]
+fn a_request_specific_failure_is_not_a_sync_error() {
+    let counters = Arc::new(GmailCounters {
+        tokens: AtomicUsize::new(0),
+        labels: AtomicUsize::new(0),
+        listings: AtomicUsize::new(0),
+    });
+    let metadata = gmail_metadata();
+    let server = {
+        let counters = counters.clone();
+        FakeServer::start(move |request| {
+            if request.path == "/token" {
+                return token_reply(&counters.tokens);
+            }
+            if request.path == "/gmail/v1/users/me/messages"
+                && request.param("labelIds") == Some("INBOX")
+                && request.param("pageToken") == Some("p2")
+            {
+                return Reply::status(400, json!({ "error": { "message": "Invalid page token" } }));
+            }
+            gmail_reply(request, &counters, &metadata)
+        })
+    };
+    let (engine, config) = engine_for(&server, &[("me@gmail.com", "google")]);
+    wait_until("initial inbox", || {
+        !held(&engine, 25).is_empty()
+            && call(&engine, "status", json!({})).unwrap()["sync"]["loading"] == json!(false)
+    });
+    let listing = call(&engine, "mail.list", json!({ "limit": 100 })).unwrap();
+    assert!(
+        listing["failures"].as_array().unwrap().iter().any(|failure| failure.as_str().is_some_and(|text| text.contains("Invalid page token"))),
+        "{listing}"
+    );
+    let status = call(&engine, "status", json!({})).unwrap();
+    assert_eq!(status["sync"]["lastError"], Value::Null);
+    assert_eq!(status["accounts"][0]["problem"], Value::Null);
+    drop(engine);
+    cleanup(&config);
+}
+
 /// Counts asked for while an account's are being read run once after them, never alongside
 /// (MS-549).
 #[test]

@@ -195,13 +195,18 @@ struct State {
     listings: HashMap<MailboxKey, Listing>,
     /// First-page requests made per mailbox; only the latest one's answer is applied.
     first_page_requests: HashMap<MailboxKey, u64>,
+    /// Highest first-page request ticket that succeeded per mailbox: an older pass's failure
+    /// arriving after a newer successful answer is stale and changes nothing (MS-559).
+    first_page_success: HashMap<MailboxKey, u64>,
     apis: HashMap<String, Arc<Api>>,
     backends: HashMap<String, Arc<Backend>>,
     /// Conversations handed out by commands, so later ones can address them by id.
     known: HashMap<String, Known>,
     known_order: VecDeque<String>,
-    /// The latest failure, until a refresh clears it.
-    problem: Option<String>,
+    /// The latest surfaced connection failure (its account, its message), until that account
+    /// loads again. Request-specific failures (400/404, a stale cursor or a folder gone) are not
+    /// sync errors: the list or action that asked reports them.
+    problem: Option<(String, String)>,
     /// Why each account's mail could not load (`ApiError::cuts_off`), until it loads again: the
     /// account's own "can't connect", which `status` hands every front end.
     account_problems: HashMap<String, AccountProblem>,
@@ -673,9 +678,9 @@ impl Mail {
             .collect()
     }
 
-    /// The latest failure, until a refresh clears it.
+    /// The latest surfaced failure, until that account's next successful load clears it.
     pub(crate) fn problem(&self) -> Option<String> {
-        self.state().problem.clone()
+        self.state().problem.as_ref().map(|(_, message)| message.clone())
     }
 
     /// The signed-in accounts in sidebar order, with the identities `known` has, else the name
@@ -710,7 +715,7 @@ impl Mail {
     /// Follows sign-ins, removals and renames: added accounts load, removed ones drop their
     /// mailboxes, listings, content and backends. An account without mailboxes loads again.
     pub fn accounts_changed(self: &Arc<Self>) {
-        let (load, removed) = {
+        let (load, removed, problem_removed) = {
             let mut state = self.state();
             let next = self.signed_in_accounts(&state.accounts);
             let before: HashSet<String> = state.accounts.iter().map(|account| account.name.clone()).collect();
@@ -720,6 +725,7 @@ impl Mail {
                 .filter(|name| !before.contains(name) || state.mailboxes.get(name).is_none_or(Vec::is_empty))
                 .collect();
             let mut removed = HashSet::new();
+            let mut problem_removed = false;
             if next != state.accounts {
                 removed = before.into_iter().filter(|name| !next.iter().any(|account| &account.name == name)).collect();
                 state.accounts = next;
@@ -741,7 +747,12 @@ impl Mail {
                 state.listings.retain(|key, _| !removed.contains(&key.account));
                 state.pending.retain(|pending| !removed.contains(&pending.key.account));
                 state.first_page_requests.retain(|key, _| !removed.contains(&key.account));
+                state.first_page_success.retain(|key, _| !removed.contains(&key.account));
                 state.active_keys.retain(|key| !removed.contains(&key.account));
+                if state.problem.as_ref().is_some_and(|(owner, _)| removed.contains(owner)) {
+                    state.problem = None;
+                    problem_removed = true;
+                }
                 state.overlay.forget_accounts(&removed);
                 state.inbox_seeded.retain(|key| !removed.contains(&key.account));
                 state.inbox_floor.retain(|key, _| !removed.contains(&key.account));
@@ -753,8 +764,11 @@ impl Mail {
                 let order: VecDeque<String> = state.known_order.iter().filter(|id| known.contains_key(*id)).cloned().collect();
                 state.known_order = order;
             }
-            (load, removed)
+            (load, removed, problem_removed)
         };
+        if problem_removed {
+            self.events.emit_soon("problems");
+        }
         if !removed.is_empty() {
             self.cache_reads.lock().expect("cache reads").retain(|key, _| !removed.contains(&key.account));
             self.contents.forget(&removed);
@@ -865,9 +879,9 @@ impl Mail {
                 self.events.emit_soon("mailboxes");
             }
             Err(error) => {
-                self.report(&error, Some(name));
+                self.report(name, &error);
                 if error.cuts_off() {
-                    self.account_failed(name, &error, false);
+                    let _ = self.account_failed(name, &error, false);
                 }
             }
         }
@@ -936,7 +950,7 @@ impl Mail {
                 // gateway/network hiccups on folder counts never mark a working account
                 // disconnected (MS-522).
                 if error.needs_reauth() {
-                    self.account_failed(name, &error, true);
+                    let _ = self.account_failed(name, &error, true);
                 }
                 return;
             }
@@ -1497,14 +1511,22 @@ impl Mail {
                 _ => HashMap::new(),
             };
             // Only the latest request's page is taken in; any answer says whether the account
-            // connects.
+            // connects, unless a newer request for the mailbox already succeeded.
+            let ticket = tickets[&key];
             let mut notifications = Vec::new();
+            let mut superseded = false;
             let result = {
                 let mut state = self.state();
                 if !state.accounts.iter().any(|account| account.name == key.account) {
                     continue;
                 }
-                let latest = state.first_page_requests.get(&key) == tickets.get(&key);
+                if result.is_ok() {
+                    let done = state.first_page_success.entry(key.clone()).or_insert(0);
+                    *done = (*done).max(ticket);
+                } else if state.first_page_success.get(&key).is_some_and(|done| *done > ticket) {
+                    superseded = true;
+                }
+                let latest = state.first_page_requests.get(&key) == Some(&ticket);
                 result.map(|page| {
                     if latest {
                         let (merged, arrived) =
@@ -1527,15 +1549,21 @@ impl Mail {
             let tally = accounts.get_mut(&key.account).expect("every asked account is counted");
             tally.0 -= 1;
             if let Err(error) = result {
-                self.report(&error, Some(&key.account));
-                // Said at once: the account's other pages may wait out their own timeouts.
-                // Count at most one transient failure per account per pass so an account with
-                // multiple mailboxes in `keys` still gets its single-pass grace retry.
-                if error.cuts_off() {
-                    let already_failed = tally.1;
-                    tally.1 = true;
-                    if !already_failed || error.needs_reauth() {
-                        self.account_failed(&key.account, &error, background);
+                if !superseded {
+                    // Said at once: the account's other pages may wait out their own timeouts.
+                    // Count at most one transient failure per account per pass so an account
+                    // with multiple mailboxes in `keys` still gets its single-pass grace retry.
+                    let surfaced = error.cuts_off() && {
+                        let already_failed = tally.1;
+                        tally.1 = true;
+                        if !already_failed || error.needs_reauth() {
+                            self.account_failed(&key.account, &error, background)
+                        } else {
+                            false
+                        }
+                    };
+                    if surfaced {
+                        self.report(&key.account, &error);
                     }
                 }
                 failures.insert(key.clone(), error);
@@ -1863,9 +1891,9 @@ impl Mail {
                         }
                     }
                     drop(state);
-                    self.report(&error, Some(&key.account));
+                    self.report(&key.account, &error);
                     if error.cuts_off() {
-                        self.account_failed(&key.account, &error, false);
+                        let _ = self.account_failed(&key.account, &error, false);
                     }
                     failures.insert(key, error);
                 }
@@ -1919,9 +1947,9 @@ impl Mail {
                         grew |= self.settle_pending(&mut state, &key);
                     }
                     Err(error) => {
-                        self.report(&error, Some(&key.account));
+                        self.report(&key.account, &error);
                         if error.cuts_off() {
-                            self.account_failed(&key.account, &error, false);
+                            let _ = self.account_failed(&key.account, &error, false);
                         }
                         failures.insert(key, error);
                     }
@@ -2678,12 +2706,11 @@ impl Mail {
 
     // MARK: - Reporting
 
-    fn report(&self, error: &ApiError, context: Option<&str>) {
-        let message = match context {
-            Some(context) => format!("{context}: {}", error.message),
-            None => error.message.clone(),
-        };
-        self.state().problem = Some(message);
+    fn report(&self, account: &str, error: &ApiError) {
+        if !error.cuts_off() {
+            return;
+        }
+        self.state().problem = Some((account.to_string(), format!("{account}: {}", error.message)));
         self.events.emit_soon("problems");
     }
 
@@ -2696,11 +2723,11 @@ impl Mail {
     /// the retry also fails (or on explicit refresh / startup), the problem is surfaced and
     /// foreground recovery retries continue with bounded backoff so the account self-heals without
     /// waiting out `sync.pushPollSeconds` (MS-522).
-    fn account_failed(self: &Arc<Self>, account: &str, error: &ApiError, background: bool) {
-        let (emit, schedule_delay) = {
+    fn account_failed(self: &Arc<Self>, account: &str, error: &ApiError, background: bool) -> bool {
+        let (emit, schedule_delay, surfaced) = {
             let mut state = self.state();
             if !state.accounts.iter().any(|known| known.name == account) {
-                return;
+                return false;
             }
             if error.needs_reauth() || !error.is_transient() {
                 state.transient_failures.remove(account);
@@ -2709,7 +2736,7 @@ impl Mail {
                 }
                 let next = AccountProblem { message: error.message.clone(), needs_reauth: error.needs_reauth() };
                 let changed = state.account_problems.insert(account.into(), next.clone()).as_ref() != Some(&next);
-                (changed, None)
+                (changed, None, true)
             } else {
                 let count = state.transient_failures.entry(account.into()).or_insert(0);
                 *count = count.saturating_add(1);
@@ -2734,7 +2761,7 @@ impl Mail {
                     let max_ms = TRANSIENT_RECOVERY_MAX.as_millis() as u64;
                     Some(std::time::Duration::from_millis((base_ms << shift).min(max_ms)))
                 };
-                (changed, delay)
+                (changed, delay, !suppress)
             }
         };
         if emit {
@@ -2743,6 +2770,7 @@ impl Mail {
         if let Some(delay) = schedule_delay {
             self.schedule_transient_retry(account, delay);
         }
+        surfaced
     }
 
     /// Schedules one foreground-only retry for `account` after `delay`.
@@ -2803,7 +2831,7 @@ impl Mail {
                 handle.abort();
             }
             let mut cleared = state.account_problems.remove(account).is_some();
-            if state.problem.as_deref().is_some_and(|msg| msg.starts_with(account)) {
+            if state.problem.as_ref().is_some_and(|(owner, _)| owner == account) {
                 state.problem = None;
                 cleared = true;
             }
@@ -2827,7 +2855,7 @@ impl Mail {
                 handle.abort();
             }
             let mut cleared = state.account_problems.remove(account).is_some();
-            if state.problem.as_deref().is_some_and(|msg| msg.starts_with(account)) {
+            if state.problem.as_ref().is_some_and(|(owner, _)| owner == account) {
                 state.problem = None;
                 cleared = true;
             }

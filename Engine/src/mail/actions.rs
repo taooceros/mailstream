@@ -249,7 +249,6 @@ impl Mail {
                 let trash = Self::mailbox_with_role(&self.state(), &conversation.account, MailboxRole::Trash).cloned();
                 let Some(trash) = trash else {
                     let error = ApiError::new(0, "No trash mailbox found.");
-                    self.report(&error, Some(&conversation.account));
                     return Err(EngineError::failed(error.message));
                 };
                 let (in_trash, elsewhere): (Vec<MailMessage>, Vec<MailMessage>) =
@@ -510,7 +509,7 @@ impl Mail {
             self.contents.peers().notify_changed(&account);
             return Ok(());
         };
-        self.report(&error, Some(&account));
+        self.report(&account, &error);
         if resync {
             self.clone().refresh();
             self.refresh_counts(true);
