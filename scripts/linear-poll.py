@@ -189,6 +189,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import poll_ledger
+import repo
 import source_lock
 
 LABEL = os.environ.get("LABEL", "omp")
@@ -348,13 +349,21 @@ def activity(session, content):
 
 
 def relock():
-    """Locks the default checkout again when its source is writable (source_lock.py, MS-156)."""
+    """Locks the default checkout again when its source is writable (source_lock.py, MS-156),
+    skipping while `scripts/checkout.py` is moving it onto `main` (update_default holds the same
+    repo.UPDATE_LOCK)."""
     if sys.platform != "darwin":
         return
     try:
-        if source_lock.is_default_checkout() and (open_paths := source_lock.writable()):
-            source_lock.lock()
-            log(f"locked the default checkout again: {len(open_paths)} tracked files or folders were writable")
+        lock = repo.try_lock_file(repo.UPDATE_LOCK)
+        if lock is None:
+            return
+        try:
+            if source_lock.is_default_checkout() and (open_paths := source_lock.writable()):
+                source_lock.lock()
+                log(f"locked the default checkout again: {len(open_paths)} tracked files or folders were writable")
+        finally:
+            repo.unlock_file(lock)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         detail = (getattr(error, "stderr", None) or "").strip()
         log(f"could not check the default checkout's lock: {error}" + (f": {detail}" if detail else ""))

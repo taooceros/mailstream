@@ -95,7 +95,7 @@ def update_default(source):
     (scripts/source_lock.py) for the write and locks it again afterwards. A default checkout with
     changes or a described working copy, or one another opener is updating, is left alone
     (set_up() still brings the new checkout to `main`)."""
-    lock = try_lock_file(source / ".jj" / "checkout.lock")
+    lock = try_lock_file(source / ".jj" / "checkout.lock")  # repo.UPDATE_LOCK in the default
     if lock is None:
         return
     try:

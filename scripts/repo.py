@@ -70,6 +70,12 @@ def default_checkout():
     return ROOT
 
 
+# Held while `scripts/checkout.py` updates the default checkout (unlocks its source, moves the
+# working copy onto `main`, unlocks/locks); `linear-poll.py`'s relock() takes the same lock so it
+# never re-locks the source mid-write.
+UPDATE_LOCK = ROOT / ".jj" / "checkout.lock"
+
+
 def try_lock_file(path):
     """Non-blocking exclusive lock on `path`. Returns an open file handle holding the lock, or
     None if another process holds it. Released when closed or when the process exits."""
