@@ -2424,6 +2424,7 @@ fn down(
     let mut candidates = Vec::new();
     let mut pressed = Vec::new();
     let mut gate = None;
+    let mut drag_taken = false;
     // An edge pan's edges are those of the root the pointer is measured in.
     let root_size = event_root(surface).state().frame.size;
     for v in &views {
@@ -2436,21 +2437,29 @@ fn down(
         }
         // A pointer away from an edge pan's edge starts neither of its pans.
         let activation = s.props().pan_activation;
-        if activation.is_some_and(|a| !a.starts_at(point(Points(x), Points(y)), root_size)) {
-            continue;
-        }
-        let values = gesture_values(surface, v, s.id);
-        if !native
-            && selecting.is_none()
-            && let Some(pan) = Candidate::pan(&values, s.events, activation)
+        if !drag_taken
+            && !activation.is_some_and(|a| !a.starts_at(point(Points(x), Points(y)), root_size))
         {
-            candidates.push((v.clone(), pan));
+            let values = gesture_values(surface, v, s.id);
+            if !native
+                && selecting.is_none()
+                && let Some(pan) = Candidate::pan(&values, s.events, activation)
+            {
+                candidates.push((v.clone(), pan));
+            }
+            if gate.is_none()
+                && !native
+                && let Some(activation) = input::gate_activation(&values, s.events, activation)
+            {
+                gate = Some(Gate::new(s.id, activation, candidates.len()));
+            }
         }
-        if gate.is_none()
-            && !native
-            && let Some(activation) = input::gate_activation(&values, s.events, activation)
-        {
-            gate = Some(Gate::new(s.id, activation, candidates.len()));
+        // A view that tracks the mouse while a press is down (a mail
+        // body's own text selection) takes the drag: pans and gates around
+        // it, such as a page's swipe back, wait for it as for selectable
+        // text.
+        if takes_drag(s.events) {
+            drag_taken = true;
         }
     }
     // A click that stops a glide is no press, as a finger catching one on
@@ -2617,6 +2626,14 @@ fn motion(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
         _ => {}
     }
     put(surface, p);
+}
+
+/// Whether a view takes the pointer's drag for itself: it listens to
+/// presses and to the mouse moving while pressed (a mail body's own text
+/// selection). Pans around it do not start; selectable text already
+/// opts out through [`down`]'s `selecting`.
+fn takes_drag(events: nsh_core::EventMask) -> bool {
+    has_press(events) && events.contains(EventKind::MouseMove)
 }
 
 /// A left press on a drag region: it waits for the mouse ([`window_press_drag`],
