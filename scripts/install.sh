@@ -65,14 +65,14 @@ for frontend in "$@"; do
     gpui)
       name='Mailstream GPUI'
       executable=mailstream-gpui
-      ./scripts/capped cargo build --release -p mailstream-gpui -p mailstream-engine --bin mailstream-gpui --bin mailstream
+      cargo build --release -p mailstream-gpui -p mailstream-engine --bin mailstream-gpui --bin mailstream
       ./scripts/gpui-bundle.sh
       app="build/$name.app"
       ;;
     nsh)
       name='Mailstream NSH'
       executable=mailstream-nsh
-      ./scripts/capped cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
+      cargo build --release -p mailstream-nsh -p mailstream-engine --bin mailstream-nsh --bin mailstream
       ./scripts/nsh-bundle.sh
       app="build/$name.app"
       ;;

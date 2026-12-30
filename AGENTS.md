@@ -60,11 +60,10 @@ Colocated jj repo (`.jj` + `.git`), pushed to `github.com/taooceros/mailstream` 
   the tool; reads, `jj st`, `jj git fetch` and opening checkouts work, and its `.jj` (the
   repository every checkout shares) stays writable.   `Permission denied` under
   `~/projects/mailstream` means a path missed your checkout: redo it with the checkout's absolute
-  path or `cwd`, and never unlock it. Only `warm-build.py` unlocks it, for its run (skipping the
-  unlock when already at `main` and still warm); `linear-poll.py watch` locks it again whenever
-  anything there is writable, skipping while `warm-build.py` holds its lock (MS-468). A `jj` command that
-  rewrites its working copy fails there and leaves it stale; the script's header says how to
-  recover.
+  path or `cwd`, and never unlock it. `scripts/checkout.py` unlocks it briefly to move the
+  default checkout onto `main` when it opens a checkout, and `linear-poll.py watch` locks it
+  again whenever anything there is writable. A `jj` command that rewrites its working copy fails
+  there and leaves it stale; the script's header says how to recover.
 - One line: every front end (`NSH/` + `NSH/android` for Android APK via `NSH/build-apk.sh`,
   `GPUI/`, the AppKit app, Android's `AndroidPoc/` which reuses `GPUI/` over `gpui-mobile` +
   `gpui-fast`, and the paused `Flutter/`) and the engine they share (`Engine/`,
@@ -222,10 +221,7 @@ one starts or finishes;
 the script re-reads it each pass. The script's header says what it claims and how the session
 picks the agent. A `stop` line means the user pressed stop in an agent session: the session
 stops the agent working on that issue (`proc://<id>/kill`); the script has already answered the
-session. `linear-poll.py watch` itself refreshes the warm build in the background every
-`WARM_BUILD_EVERY` seconds (default 1800, logging to `~/.local/state/linear-poll/warm-build.log`,
-MS-468), so the session does not run `scripts/warm-build.py` itself ([Building](#building)).
-`python3 scripts/linear-omp.py MS-12` opens one issue in a new Tern tab instead. The scripts are
+session. `python3 scripts/linear-omp.py MS-12` opens one issue in a new Tern tab instead. The scripts are
 Python (standard library only) so every machine runs the same ones; on Windows the command is
 `python`. Off the Mac the poller also needs `LINEAR_TOKEN_FILE=~/.config/linear/token.json
 LINEAR_CREDENTIALS=~/.config/linear/credentials`. Nothing in the command names the machine: the
@@ -261,10 +257,9 @@ claims it. `context`, which the task tool requires, is one line. For example:
 "MS173BlitzLinear", "task": "MS-173. MS164BlitzFonts is changing the Blitz page code: coordinate
 via write agent://MS164BlitzFonts first.", "solutionSpace": "cause open"}]}`. omp reads the
 definitions from the session's folder, so a change to them reaches the session once
-`warm-build.py` moves the default checkout to `main`.
+`scripts/checkout.py` moves the default checkout to `main` (it does when it opens a checkout).
 
-Cost rules (MS-157, MS-363): there is no cap on the total number of running agents; compiles
-instead queue through `scripts/capped` (at most 3 at once on Linux, `build-budget.py` on the Mac).
+Cost rules (MS-157, MS-363): there is no cap on the total number of running agents.
 Keep one agent limit: at most three agents on the expensive planning model at once (an `m1` agent
 counts until its prewalk hands off to the cheaper model at its first edit). Other claimed issues
 wait in the queue of `~/.local/state/linear-poll/session.md`, stay in Todo with a comment saying
@@ -322,34 +317,16 @@ it is not moved mid-way.
 
 ## Building
 
-- Rust builds (the workspace's crates, Turso) run plain rustc: the repo's
-  `.cargo/config.toml` sets `RCACHE_DISABLE=1`, so the rcache wrapper in `~/.cargo/config.toml`
-  (it handed out corrupt artifacts in ovnfs checkouts, MS-131) passes rustc through untouched.
-  Don't set `RUSTC_WRAPPER` or `build.rustc-wrapper`: on the Mac the compile budget below is the
-  wrapper.
-- Every compile runs under the machine's limit for all agents together. Prefix builds and tests
-  you run yourself with `scripts/capped` (from the repo root: `scripts/capped cargo test`,
-  `scripts/capped devenv shell -- cargo test`);
-  `ffi.py`, `warm-build.py`, `shots.py`, `install.sh`, `install-linux.py`, `bundle.sh` and
-  `GPUI/run.sh` already build through it, and a `capped` inside a capped build runs straight
-  through. Cheap commands (jj, rg, reading files) don't need it.
-  - Linux (MS-268, MS-363): at most 3 compile commands at once (`MAILSTREAM_BUILD_SLOTS`), queued
-    with `flock` lock files in `$XDG_RUNTIME_DIR/mailstream-build/`, and together at most 16 GB
-    RAM and 4 GB swap. `capped` runs the command in the shared systemd user slice
-    `mailstream-build.slice` (`CPUQuota=800%`, `MemoryHigh=15G`, `MemoryMax=16G`,
-    `MemorySwapMax=4G`) and pins it with `taskset` to
-    `MAILSTREAM_BUILD_CPUS` (default `12-23`, the SMT second thread of every core so the desktop
-    keeps the first thread, since the kernel's `scx_lavd` scheduler ignores `cpu.max`), where
-    cargo sees 8 CPUs, so don't pass a larger `-j`. Waiters print `waiting for a build slot`
-    once to stderr and retry every 3 s; nested `capped` calls inside the slice run directly.
-  - Mac (MS-260): at most 6 CPU cores and 8 GB, kept by `scripts/build-budget.py` (its header
-    has the rules). Every rustc, in any checkout or folder, waits in the rustc wrapper
-    `build-budget.py install` puts in `~/.cargo/config.toml` (`warm-build.py` runs it) for a CPU
-    slot and the memory its crate took last time, and its codegen threads take further slots;
-    `capped` makes `swift build`/`swift test`, `xcodebuild` and `flutter build` one job of 4
-    slots and passes `-j 4` on. Builds queue rather than fail, so a slow build may just be
-    waiting: `python3 scripts/build-budget.py status` shows who holds what. Don't pass cargo a
-    `-j` or add a build lock of your own.
+- Cargo is [huacnlee/cargo](https://github.com/huacnlee/cargo) (installed as `~/.cargo/bin/cargo`,
+  the rustup proxy kept as `cargo.rustup`; `cargo -V` names the fork): every checkout of this
+  repository shares one build directory, `~/.cargo/targets/<project>-<hash>` (keyed by the
+  repository's `origin` remote), with dependencies shared across projects, so a new checkout only
+  links what it changed and nothing needs a warm build or a per-checkout target. Binaries still
+  appear in the checkout's `target/`. Don't set
+  `RUSTC_WRAPPER`/`build.rustc-wrapper`, `--target-dir`, `CARGO_TARGET_DIR` or
+  `build.target-dir` (the fork ignores them with a warning). `.cargo/config.toml` sets
+  `RCACHE_DISABLE=1`, so the rcache wrapper some Macs have in `~/.cargo/config.toml` (it handed
+  out corrupt artifacts in ovnfs checkouts, MS-131) passes rustc through untouched.
 - Every Rust crate is a member of one cargo workspace (the root `Cargo.toml`: `Engine`, `FFI`,
   `FFI/bindgen`, `GPUI`, `AndroidPoc`; MS-279, MS-416) with one `Cargo.lock` and one `target/` at
   the root. `AndroidPoc` stays out of `default-members` and is cross-compiled for
@@ -357,27 +334,10 @@ it is not moved mid-way.
   as before from a member's folder or with `-p` from the root, and builds land in the root `target/`
   (`target/release/mailstream-gpui`, `target/release/libmailstream.dylib`). Flutter's Linux runner
   (`Flutter/linux/runner`) stays outside it: only Flutter's CMake build compiles it.
-- The default checkout keeps a warm `target/` (and `.turso/`) that every new checkout starts from
-  and keeps (MS-151, MS-152, MS-159), so a checkout's first build of any configuration below
-  recompiles only the repo's crates that changed since that build (cargo goes by modification
-  times, which a checkout keeps for files it didn't change). `warm-build.py` builds `ffi.py`'s
-  release, and on the Mac every member's tests (`cargo test -p MEMBER --no-run`, found from the
-  workspace, so a new crate is covered) and GPUI in release, release with `shots` and debug
-  (MS-273); on Linux the engine's tests and GPUI in release and with `shots`, in `devenv shell`
-  as install-linux.py and shots.py build it (MS-294; `ffi.py` enters it by itself there). Cargo
-  builds a dependency once per set of features the build asks of it, so these configurations
-  share what they can. The FFI crate's `cdylib` has no
-  hash in its name, so building another configuration that includes it (ffi.py after a GPUI
-  build, or GPUI release after `shots`) recompiles it and what depends on it (~30 s). `ffi.py`
-  builds the library and the command line in one cargo run and drops `SDKROOT`/`CPATH`-style
-  variables: C build scripts rebuild everything above them when those differ from the warm
-  build's. Run release engine builds through `ffi.py`. Never delete the default checkout's build
-  folders. Only `python3 scripts/warm-build.py` builds there: it fetches `main`, moves the default
-  checkout's empty change onto it (unlocking its source for the run on the Mac) and builds, but
-  only when what the dependencies are built from (lock file, manifests, vendored crates,
-  toolchain, its own build scripts) changed since its last build or that build is 12 hours old
-  (MS-325; `--force`
-  builds anyway).
+- `ffi.py` builds the library and the command line in one cargo run and drops `SDKROOT`/`CPATH`-style
+  variables (`scripts/repo.py`): on macOS Apple's `/usr/bin/python3` shim injects CommandLineTools's
+  SDK and those variables, and C build scripts rebuild everything above them when they differ
+  (MS-159, MS-485). Run release engine builds through `ffi.py`.
 - Run anything that may take over a minute (a cold cargo build, `ffi.py`, `install.sh`, a Swift
   release build, `bench.sh`) as one blocking eval cell, not `bash`: Python
   `subprocess.run(…, capture_output=True, text=True)` with the cell's `timeout` set (up to 3600),
@@ -487,9 +447,8 @@ The batch install agent (one per `install` line of the poller, [Polling session]
    ([Building](#building)): it refuses a checkout that differs from `main`, checks signing and
    the deploy lock itself and stops only the installed copy. On Linux it runs
    `scripts/install-linux.py` (its header: what goes where, the launcher, the nix GC root, the
-   desktop entry), which builds in `devenv shell` with cargo targets outside the ovnfs mount
-   (`scripts/checkout.py`'s header). Never an area workspace or the default checkout; never
-   delete another agent's lock or kill its processes.
+   desktop entry), which builds in `devenv shell`. Never an area workspace or the default
+   checkout; never delete another agent's lock or kill its processes.
 3. Checks each installed `/Applications/…app` from the shell, nothing more: its Info.plist
    `MSInstalledRevision` is the commit it built; `codesign --verify --deep --strict` passes;
    `open` launches it and its `/Applications/…app/Contents/MacOS/` executable is still running

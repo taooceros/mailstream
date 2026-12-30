@@ -190,7 +190,6 @@ jobs:
       - name: Build NSH Android APK (arm64-v8a)
         if: matrix.arch == 'x86_64'
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}

@@ -6,9 +6,8 @@ Mac and on Linux. Run it in your own checkout.
 Usage: python3 scripts/shots.py SCRIPT [--out DIR] [--size WxH] [--only light|dark]
                                 [--upload] [--no-build] [--keep]
 
-It builds `GPUI/` in release with the `shots` feature (Linux: in `devenv shell`, the cargo target
-outside the ovnfs mount as scripts/checkout.py and install-linux.py keep it, MS-201; a first build
-starts from a reflink copy of the newest other checkout's), then runs `mailstream-gpui --shots`
+It builds `GPUI/` in release with the `shots` feature (Linux: in `devenv shell`; huacnlee/cargo
+shares the dependency builds across checkouts), then runs `mailstream-gpui --shots`
 (`GPUI/src/shots.rs`) once light and once dark. Each run is the app's real window, views and
 engine, drawn headless by GPUI's offscreen renderer over the synthetic mail of
 `GPUI/src/shots/seed.rs` in a fresh data folder: a Gmail and an Outlook account, threads, a
@@ -83,7 +82,7 @@ import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from repo import build_env, clone_tree  # noqa: E402
+from repo import build_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 LINUX = platform.system() == "Linux"
@@ -94,27 +93,6 @@ BINARY = "target/release/mailstream-gpui-shots.exe" if WINDOWS else "target/rele
 
 def fail(message):
     sys.exit(f"shots: {message}")
-
-
-def target_outside():
-    """The workspace's target as a symlink outside the ovnfs mount (MS-201, MS-320) when the
-    checkout has none yet, seeded from the newest other checkout's build so a first build doesn't
-    start cold."""
-    inside = ROOT / "target"
-    if inside.is_symlink() or inside.exists():
-        return
-    outside = Path.home() / ".cache/mailstream-checkouts" / ROOT.name / "target"
-    if not outside.exists():
-        others = [path for path in (Path.home() / ".cache/mailstream-checkouts").glob("*/target")
-                  if (path / "release").is_dir() and path != outside]
-        outside.parent.mkdir(parents=True, exist_ok=True)
-        if others:
-            newest = max(others, key=lambda path: (path / "release").stat().st_mtime)
-            print(f"shots: starting the build from {newest}", file=sys.stderr)
-            clone_tree(newest, outside)
-        else:
-            outside.mkdir(parents=True)
-    inside.symlink_to(outside, target_is_directory=True)
 
 
 def run(commands):
@@ -207,10 +185,7 @@ def main():
     else:
         commands = []
         if not args.no_build:
-            target_outside()
-            # Under the machine's compile limit (scripts/capped: Linux's capped slice, MS-268; the
-            # Mac's compile budget, MS-260).
-            commands.append("(cd GPUI && ../scripts/capped cargo build --release --features shots)")
+            commands.append("(cd GPUI && cargo build --release --features shots)")
             commands.append(f"cp target/release/mailstream-gpui {BINARY}")
         elif not (ROOT / BINARY).exists():
             fail(f"no {BINARY} yet: run it once without --no-build")

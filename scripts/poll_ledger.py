@@ -29,7 +29,7 @@ Checkpoint and rewind (the user's idea): STATE/checkpoint holds the start of the
 whose lines were all handed out and recorded. Each full pass rewinds to it less 10 minutes (at most
 7 days back; on a machine's first pass, 10 minutes back from now) and fetches every comment
 written since, page by page, skipping by id those already handed out; only once every line is
-handled does the checkpoint move. So a timeout, restart, warm build or crash replays its window
+handled does the checkpoint move. So a timeout, restart or crash replays its window
 instead of losing it, and a comment never falls out of a fixed-size page.
 
 An item is open from its first `handed` until `answered` or `closed`. Each full pass reads the

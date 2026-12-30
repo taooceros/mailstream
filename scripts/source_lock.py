@@ -13,9 +13,9 @@ checkout copies the source's file modes, so read-only files there would drop wri
 
 Usage: python3 scripts/source_lock.py lock|unlock|status
 
-Runs only in the default checkout, on macOS. warm-build.py unlocks it for its run (moving the
-working copy onto `main` writes files) and locks it again after; `linear-poll.py watch` locks it
-again before each pass when anything there is writable. status exits 1 when anything is.
+Runs only in the default checkout, on macOS. `scripts/checkout.py` unlocks it briefly to move the
+working copy onto `main` (update_default()) and locks it again after; `linear-poll.py watch` locks
+it again before each pass when anything there is writable. status exits 1 when anything is.
 
 A jj command that rewrites the working copy there (`jj new`, `jj edit`, `jj restore`) fails while
 it is locked and leaves the working copy stale; `unlock`, which doesn't need jj, then `jj

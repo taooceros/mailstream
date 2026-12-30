@@ -1,7 +1,6 @@
 # Every Rust crate in the repo is one cargo workspace with one Cargo.lock and one `target/` here
-# (MS-279): a library the engine, FFI and GPUI share compiles once per configuration, and the
-# warm build (scripts/warm-build.py) covers every member without naming it. New crates go in
-# `members`.
+# (MS-279): a library the engine, FFI and GPUI share compiles once per configuration. New crates
+# go in `members`.
 [workspace]
 members = [
     "Engine",

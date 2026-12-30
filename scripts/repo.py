@@ -1,6 +1,6 @@
 """Helpers the repo's Python scripts share (MS-239): running commands, jj and ovnfs in the
 repository, telling the default checkout (~/projects/mailstream) from an ovnfs checkout of it,
-and the environment and limit cargo builds run in. Standard library only, like every script here."""
+and the environment cargo builds run in. Standard library only, like every script here."""
 import json
 import os
 import subprocess
@@ -15,10 +15,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # `xcrun --sdk macosx` and `swift` all resolve the active Xcode macOS SDK automatically when
 # SDKROOT is unset. Apple's `/usr/bin/python3` shim injects CommandLineTools's `SDKROOT`, `CPATH`
 # and `LIBRARY_PATH` whenever SDKROOT is unset (which on macOS beta CLT can point at an SDK
-# Xcode's ld/swiftc rejects, MS-485). Dropping DRIFTING here and undoing the shim's injection in
-# `scripts/build-budget.py` keeps warm builds, script builds and bare checkout `cargo` commands on
-# the same SDK environment without triggering C/sys crate rebuilds (MS-159, MS-485). Elsewhere
-# (nix on Linux) the toolchain needs them, so they stay.
+# Xcode's ld/swiftc rejects, MS-485). Dropping DRIFTING here and in `macos_sdk()` keeps script
+# builds and bare checkout `cargo` commands on the same SDK environment without triggering C/sys
+# crate rebuilds (MS-159, MS-485). Elsewhere (nix on Linux) the toolchain needs them, so they stay.
 DRIFTING = ["SDKROOT", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH"]
 
 
@@ -44,12 +43,6 @@ def build_env(**extra):
     drop = DRIFTING if sys.platform == "darwin" else []
     return {**{k: v for k, v in os.environ.items() if k not in drop}, **extra}
 
-def capped(argv):
-    """argv run under the machine's compile limit (`scripts/capped`, MS-268); unchanged on Windows,
-    which has no bash to run it."""
-    return argv if sys.platform == "win32" else [str(ROOT / "scripts/capped"), *argv]
-
-
 def run(*args, cwd=ROOT):
     """Runs a command, raising CalledProcessError (stderr captured) on failure; returns stdout."""
     return subprocess.run(args, cwd=cwd, check=True, text=True, capture_output=True).stdout
@@ -57,13 +50,6 @@ def run(*args, cwd=ROOT):
 
 def jj(*args, cwd=ROOT):
     return run("jj", "--no-pager", *args, cwd=cwd)
-
-
-def clone_tree(source, destination):
-    """Copies folder `source` to `destination` (which must not exist) as a copy-on-write clone,
-    modification times kept for cargo: APFS clones on macOS, reflinks (btrfs) on Linux."""
-    flags = ["-c", "-R", "-p"] if sys.platform == "darwin" else ["-a", "--reflink=auto"]
-    run("cp", *flags, str(source), str(destination))
 
 
 def ovnfs(*args):
@@ -82,14 +68,6 @@ def default_checkout():
         if Path(checkout["path"]).resolve() == ROOT:
             return Path(checkout["source"])
     return ROOT
-
-
-def checkouts_of(source):
-    """The open ovnfs checkouts of `source` (`ovnfs --json ls` entries)."""
-    return [c for c in ovnfs("ls").get("checkouts") or [] if Path(c["source"]).resolve() == source]
-
-
-WARM_BUILD_LOCK = ROOT / ".jj" / "warm-build.lock"
 
 
 def try_lock_file(path):
@@ -134,13 +112,3 @@ def unlock_file(handle):
         handle.close()
 
 
-def warm_build_locked(path=None):
-    """Whether `warm-build.py` currently holds its lock file."""
-    lock_path = Path(path) if path is not None else WARM_BUILD_LOCK
-    if not lock_path.exists():
-        return False
-    handle = try_lock_file(lock_path)
-    if handle is None:
-        return True
-    unlock_file(handle)
-    return False

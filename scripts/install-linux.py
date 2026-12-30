@@ -23,10 +23,7 @@ Installed front ends, each a folder under ~/.local/opt:
 The folder keeps its config.json (OAuth clients; the engine reads it beside the executable) and
 AppIcon.png, gets the built commit in `revision`, and a `nix-env` profile holding the devenv shell
 the build used, so a nix garbage collection keeps the libraries the binaries load.
-Builds run in `devenv shell`. The cargo workspace's `target` (MS-279) stays outside the ovnfs
-mount (scripts/checkout.py's header: MS-201, MS-320, MS-323): it becomes a symlink to
-~/.cache/mailstream-checkouts/<checkout>/target (where scripts/checkout.py puts it; `checkout.py
-rm` deletes it) unless it is a symlink already.
+Builds run in `devenv shell`.
 The running installed copy is stopped (SIGTERM, never forced) and the folder swapped; the previous
 one stays in ~/.cache/mailstream-install/previous-<folder> until the next install. Then check each
 install: `revision` equals main, and the binary stays up 30 s in a scripts/vhypr.py desktop
@@ -43,7 +40,6 @@ ROOT = Path(__file__).resolve().parent.parent
 HOME = Path.home()
 OPT = HOME / ".local/opt"
 PREVIOUS = HOME / ".cache/mailstream-install"
-OUTSIDE = HOME / ".cache/mailstream-checkouts" / ROOT.name
 LOCK = Path("/tmp/mailstream-release-install.lock")
 FRONTENDS = {
     "gpui": {
@@ -56,7 +52,6 @@ FRONTENDS = {
         "comment": "Mail, chat and calendar for Gmail and Outlook (GPUI)",
         "desktop": HOME / ".local/share/applications/dev.mailstream.MailstreamGPUI.desktop",
         "wm_class": "dev.mailstream.MailstreamGPUI",
-        "outside": ["target"],
         "icon": "GPUI/assets/AppIcon.png",
     },
     "nsh": {
@@ -69,7 +64,6 @@ FRONTENDS = {
         "comment": "Mail, chat and calendar for Gmail and Outlook (NSH)",
         "desktop": HOME / ".local/share/applications/dev.mailstream.nsh.desktop",
         "wm_class": "dev.mailstream.nsh",
-        "outside": ["target"],
         "icon": "GPUI/assets/AppIcon.png",
     },
 }
@@ -87,24 +81,11 @@ def run(*args, capture=False):
 
 
 def devenv(script, capture=False):
-    # Under the machine's compile limit (scripts/capped, MS-268).
-    return run(str(ROOT / "scripts/capped"), "devenv", "shell", "--", "sh", "-euc", script, capture=capture)
+    return run("devenv", "shell", "--", "sh", "-euc", script, capture=capture)
 
 
 def main_revision():
     return run("jj", "--no-pager", "log", "--no-graph", "-r", "main", "-T", "commit_id", capture=True).strip()
-
-
-def move_outside(relative):
-    """Keeps a cargo target outside the ovnfs mount (scripts/checkout.py's header)."""
-    inside = ROOT / relative
-    if inside.is_symlink():
-        return
-    target = OUTSIDE / relative
-    target.mkdir(parents=True, exist_ok=True)
-    if inside.exists():
-        shutil.rmtree(inside)
-    inside.symlink_to(target, target_is_directory=True)
 
 
 def build(frontend):
@@ -113,7 +94,7 @@ def build(frontend):
     pkg = spec["package"]
     exe = spec["executable"]
     devenv(f"cargo build --release -p {pkg} -p mailstream-engine --bin {exe} --bin mailstream")
-    staged = Path(os.path.realpath(ROOT / "target")) / f"release/{exe}-install"
+    staged = ROOT / "target" / f"release/{exe}-install"
     shutil.rmtree(staged, ignore_errors=True)
     staged.mkdir()
     shutil.copy2(ROOT / "target/release/mailstream", staged / "mailstream")
@@ -287,9 +268,6 @@ def main():
     except FileExistsError:
         fail(f"another release deployment holds {LOCK}; coordinate before retrying")
     try:
-        for frontend in dict.fromkeys(targets):
-            for relative in FRONTENDS[frontend]["outside"]:
-                move_outside(relative)
         env_paths, shell = resolve_devenv_env()
         for frontend in dict.fromkeys(targets):
             built = build(frontend)

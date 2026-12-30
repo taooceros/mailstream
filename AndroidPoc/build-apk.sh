@@ -124,16 +124,6 @@ else
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="$ANDROID_RUSTFLAGS"
 fi
 
-# Keep cargo build output outside ovnfs checkouts.
-if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
-  if [[ "$ROOT" == "$HOME/checkouts/"* ]]; then
-    CHECKOUT_NAME="$(basename "$ROOT")"
-    export CARGO_TARGET_DIR="$HOME/.cache/mailstream-checkouts/$CHECKOUT_NAME/android-poc-target"
-  else
-    export CARGO_TARGET_DIR="$POC/target"
-  fi
-fi
-
 CARGO_FLAGS=(--manifest-path "$ROOT/Cargo.toml" -p mailstream-android-poc --target aarch64-linux-android --lib)
 if [[ "$PROFILE" == "release" ]]; then
   CARGO_FLAGS+=(--profile android-release)
@@ -143,12 +133,12 @@ else
 fi
 
 echo "==> Building libmailstream_android_poc.so ($PROFILE, aarch64-linux-android)"
-"$ROOT/scripts/capped" cargo build "${CARGO_FLAGS[@]}"
+cargo build "${CARGO_FLAGS[@]}"
 
-SO="$CARGO_TARGET_DIR/aarch64-linux-android/$TARGET_PROFILE/libmailstream_android_poc.so"
+SO="$ROOT/target/aarch64-linux-android/$TARGET_PROFILE/libmailstream_android_poc.so"
 [[ -f "$SO" ]] || { echo "error: missing $SO" >&2; exit 1; }
 
-OUT_DIR="$CARGO_TARGET_DIR/apk-$PROFILE"
+OUT_DIR="$ROOT/target/apk-$PROFILE"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/classes" "$OUT_DIR/gen" "$OUT_DIR/res" "$OUT_DIR/stage/lib/arm64-v8a"
 

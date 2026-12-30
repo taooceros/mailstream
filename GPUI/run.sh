@@ -10,13 +10,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 CONFIG=${CONFIG:-debug}
-TARGET=${CARGO_TARGET_DIR:-target}
+TARGET=target
 
 if [ "$CONFIG" = release ]; then
-  (cd GPUI && ../scripts/capped cargo build --release)
+  (cd GPUI && cargo build --release)
   BINARY=$TARGET/release/mailstream-gpui
 else
-  (cd GPUI && ../scripts/capped cargo build)
+  (cd GPUI && cargo build)
   BINARY=$TARGET/debug/mailstream-gpui
 fi
 

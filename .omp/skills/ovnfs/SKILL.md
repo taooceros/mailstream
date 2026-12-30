@@ -32,24 +32,16 @@ until the new daemon is up, so restart when no agent works in one.
   disk), and later builds or deletes there don't reach it (MS-152). ovnfs v0.3.0 ignores that in
   `--rev` checkouts: their ignored files stay live, whatever the rules say. The same file hides
   the default checkout's `.jj` from the capture; `checkout.py` puts the workspace's own there.
-- The cargo workspace's `target` is outside the mount on every machine (MS-201, MS-279, MS-320):
-  `checkout.py` makes the checkout's `target` a symlink to
-  `~/.cache/mailstream-checkouts/NAME/target`, a copy-on-write clone (APFS on the Mac, reflink on
-  Linux; seconds, no extra disk) of the default checkout's warm build taken as the checkout opens,
-  so cargo can't take artifacts built from other source for the checkout's own; `checkout.py rm`
-  deletes it. On Linux, ovnfs's FUSE mount handed a process that lists a folder the sizes its
-  files had when the folder was opened, so a file written meanwhile read as empty for a second
-  (https://github.com/stencil-hq/ovnfs/issues/48) and cargo builds in the mount failed. On the
-  Mac, the warm build's ~50,000 files as `source` made up most of every capture and grew the
-  daemon to 6-9 GB of memory. v0.5.2 fixed the FUSE bug (MS-323), and the target stays outside
-  anyway: in the mount a build starts cold, goes through FUSE and grows the daemon (one cold
-  engine test build took it to ~740 MB). Other build output (Flutter's `build/`, Swift's
+- Cargo is huacnlee/cargo: every checkout of the repository builds into one shared directory,
+  `~/.cargo/targets/<project>-<hash>` (keyed by the repository's `origin` remote; shared
+  dependencies in `~/.cargo/targets/shared-deps`), so a new checkout reuses every crate another
+  checkout built and only leaves its binaries in the checkout's `target/` (hidden from ovnfs, so
+  the capture stays small); no per-checkout target lives outside the mount. Don't set `CARGO_TARGET_DIR` or
+  `--target-dir`, the fork ignores them. Other build output (Flutter's `build/`, Swift's
   `.build`) stays in the mount.
-- The default checkout stays clean on `main` (it is locked; only `scripts/warm-build.py` moves
-  it), so a checkout of it starts at `main` as of the last warm build, and `jj new main` takes it
-  to `origin`'s tip. The first release `scripts/ffi.py` in a new checkout rebuilds only the repo's
-  2 crates (~30 s) on that warm build. `warm-build.py` always moves the default checkout to
-  `main`, but builds nothing while a checkout of it that isn't frozen this way is open.
+- The default checkout stays clean on `main` (it is locked); `checkout.py` fetches and moves it
+  onto `main` each time it opens a checkout (unlocking its source for that write), so a new
+  checkout captures `main`'s files and `jj new main` starts it at `origin`'s tip.
 - Work leaves a checkout through jj (commit to `ms-<n>`, `scripts/land.py`; AGENTS.md, Version
   control), not `ovnfs apply`. Don't use `ovnfs diff`, `snap` or `fork` here: they count the build
   folders as source, so `diff` lists build output and a snapshot hashes gigabytes of it.
@@ -57,10 +49,8 @@ until the new daemon is up, so restart when no agent works in one.
   part is done (landed and handed over): it forgets the jj workspace, then runs `ovnfs rm NAME`
   (plain `ovnfs rm` would leave `NAME@` in every `jj log`). A woken agent opens a fresh one. Never
   remove a checkout you didn't open, and never `prune`.
-- Free disk by deleting your own checkout's build output or removing the checkout, never the
-  default checkout's build folders. Nothing builds Swift in the default checkout, so a checkout's
-  `.build` is its own. Don't share one `CARGO_TARGET_DIR` between checkouts: cargo locks it for one
-  build at a time, and each checkout's source rebuilds the repo's crates over the others'.
+- Free disk by removing your own checkout (or its Swift `.build`); cargo's shared build directory
+  cleans itself (huacnlee/cargo).
 
 # ovnfs
 

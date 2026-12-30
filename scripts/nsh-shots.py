@@ -9,8 +9,8 @@ Usage: python3 scripts/nsh-shots.py [SCRIPT] [--out DIR] [--size WxH] [--only li
 When SCRIPT is omitted, runs the built-in core suite covering all 7 main views:
     inbox, bundle, reader, compose, chat, calendar, settings
 
-It builds `mailstream-nsh` with `--features seed` through `scripts/capped` (release by default, or
-`--debug` for faster incremental UI iteration), copies the binary aside to
+It builds `mailstream-nsh` with `--features seed` (release by default, or `--debug` for faster
+incremental UI iteration), copies the binary aside to
 `target/{release|debug}/mailstream-nsh-shots`, and runs it once in light mode and once in dark mode
 over isolated synthetic mail, chat and calendar data (`NSH/src/seed.rs`). On macOS the window runs
 under `NSApplicationActivationPolicy::Prohibited` and ordered behind other windows (`orderBack`),
@@ -51,7 +51,7 @@ import urllib.request
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from repo import build_env, clone_tree  # noqa: E402
+from repo import build_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MACOS = platform.system() == "Darwin"
@@ -111,25 +111,6 @@ shot settings
 
 def fail(message):
     sys.exit(f"nsh-shots: {message}")
-
-
-def target_outside():
-    """Keep the workspace's target outside the ovnfs mount (MS-201, MS-320)."""
-    inside = ROOT / "target"
-    if inside.is_symlink() or inside.exists():
-        return
-    outside = Path.home() / ".cache/mailstream-checkouts" / ROOT.name / "target"
-    if not outside.exists():
-        others = [path for path in (Path.home() / ".cache/mailstream-checkouts").glob("*/target")
-                  if (path / "release").is_dir() and path != outside]
-        outside.parent.mkdir(parents=True, exist_ok=True)
-        if others:
-            newest = max(others, key=lambda path: (path / "release").stat().st_mtime)
-            print(f"nsh-shots: starting the build from {newest}", file=sys.stderr)
-            clone_tree(newest, outside)
-        else:
-            outside.mkdir(parents=True)
-    inside.symlink_to(outside, target_is_directory=True)
 
 
 def linear():
@@ -213,8 +194,7 @@ def main():
     t0 = time.monotonic()
     try:
         if not args.no_build:
-            target_outside()
-            cmd = [str(ROOT / "scripts/capped"), "cargo", "build", "-p", "mailstream-nsh", "--features", "seed"]
+            cmd = ["cargo", "build", "-p", "mailstream-nsh", "--features", "seed"]
             if not args.debug:
                 cmd.append("--release")
             res = subprocess.run(cmd, cwd=ROOT, env=build_env())
