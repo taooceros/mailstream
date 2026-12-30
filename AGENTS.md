@@ -154,10 +154,11 @@ or a role (`@task`, `@smol`) names: config overrides change what actually runs. 
 - Label, place and prioritize issues you file when creating them. Issues the user files often
   lack these: the agent that claims one adds what is missing (a priority only if it has none)
   before its start comment (the polling session leaves this to it).
-- File your own issues in Backlog and delegated to nobody; only the user starts them, by
-  delegating one to a machine's app (or adding `omp` to one delegated already). Problems found
-  outside the current change get their own Backlog issue; don't fix them in passing. The
-  `windows` and `linux` labels no longer route anything (MS-386).
+- File your own issues delegated to nobody; only the user starts them, by delegating one to a
+  machine's app (or adding `omp` to one delegated already). Put an issue you file in Todo when
+  you think it should be fixed soon, else in Backlog; problems found outside the current change
+  get their own issue, and don't fix them in passing (MS-562). The `windows` and `linux` labels
+  no longer route anything (MS-386).
 
 ### Working an issue
 
